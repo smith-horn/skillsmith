@@ -30,7 +30,7 @@ import {
 const DIR_GONE_OR_NOT_OURS = ['ENOENT', 'ENOTEMPTY', 'EEXIST'] as const
 
 /** A file this call created: its path, its (dev, ino), and (staged mode) its full bound identity. */
-export interface CreatedFile {
+interface CreatedFile {
   path: string
   identity?: { dev: number; ino: number }
   /** Staged mode only: bigint (dev, ino, birthtime, type), bound right after the exclusive create. */
@@ -210,7 +210,7 @@ export async function performRollback(
 }
 
 /** What the companion write needs from its call. */
-export interface CompanionWrite {
+interface CompanionWrite {
   skillName: string
   subagentContent: string
   client: ClientId

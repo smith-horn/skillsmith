@@ -40,7 +40,7 @@ import { mkdirNoFollow } from './skill-installation.io.dirs.js'
  * install as fresh for the companion rule, and its rollback (in-call or
  * returned) never restores, unlinks or removes anything under `dir`.
  */
-export interface WriteInstallOptions {
+interface WriteInstallOptions {
   staged?: { dir: string; beforeCreate: () => void }
 }
 
@@ -50,7 +50,7 @@ export interface WriteInstallOptions {
  * bind failed). The companion's agents directory and its ancestors are not
  * entries (see `WriteInstallResult.stagedCreated`).
  */
-export interface StagedCreated {
+interface StagedCreated {
   path: string
   type: 'file' | 'dir'
   identity: BoundIdentity | null

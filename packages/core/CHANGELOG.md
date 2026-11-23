@@ -5,7 +5,7 @@ All notable changes to `@skillsmith/core` are documented here.
 ## [Unreleased]
 
 - **Changed**: SMI-6531 -- A1 step 8-i-a-3a: doctor classifies an install's set-aside copy (FI4:
-  the skill path empty, nothing left in the op dir) whenever the manifest entry is not the
+  nothing at the skill path, nothing left in the op dir) whenever the manifest entry is not the
   installed one, `pre` or changed by another writer, where it required `pre`. FI4's `--apply` and
   `--undo` touch no manifest entry, so another writer's entry is kept, and FI4's note then says
   another writer changed the entry and that `skillsmith restore` does not change it. Update rows

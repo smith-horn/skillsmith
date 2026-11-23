@@ -75,7 +75,7 @@ async function ensureDirNoFollow(
 }
 
 /** SMI-6531 8-i-a-3a (staged mode): a check before each `mkdir`, and a report of each one this call made. */
-export interface MkdirHooks {
+interface MkdirHooks {
   beforeCreate: () => void
   onCreated: (dir: string) => void
 }

@@ -6,8 +6,10 @@
  *  2. `check`; claim `realDir` with `mkdir`; sync R; `rename(O, realDir)`; sync
  *     R, then OP. `claimPublish` makes the claim, syncs R, renames, syncs R
  *     again, then syncs OP, the source parent (`syncs.source`); this module
- *     adds the `check` before the rename (claimPublish's `afterClaim`) and
- *     refuses a failed publish or source sync with `write-failed`. Its own
+ *     adds the `check` immediately before the rename (claimPublish's
+ *     production `beforeRename`, not its test seam), traces the four syncs
+ *     and the moves from what claimPublish reports, and refuses a failed
+ *     publish or source sync with `write-failed`. Its own
  *     `syncDir(OP)` afterwards runs on a fresh descriptor, which can report
  *     success after an earlier fsync error, so it does not stand in for the
  *     source sync.
@@ -103,11 +105,12 @@ async function restoreOld(st: SwapState, oldDir: string, realDir: string): Promi
     await recreateEntry(st, oldDir, realDir, o)
     return
   }
-  // `check` between the claim and the rename it guards. The claim's own mkdir,
-  // sync, rename and sync are traced afterwards from what claimPublish
-  // reports (it makes them in that order; its claim-sync handling is pinned
-  // by skill-tree.claim.sync.test.ts), so the trace does not observe them.
-  const r = await claimPublish(oldDir, realDir, { afterClaim: () => check(st) })
+  // `check` between the claim and the rename it guards, in claimPublish's
+  // production `beforeRename`. The claim's own mkdir, sync, rename and syncs
+  // (R, R, then OP) are traced afterwards from what claimPublish reports (it
+  // makes them in that order; skill-tree.claim.source.test.ts pins it), so
+  // the trace records each sync claimPublish attempted, failed or not.
+  const r = await claimPublish(oldDir, realDir, undefined, { beforeRename: () => check(st) })
   if (!r.ok) {
     throw new SwapFault(
       r.reason === 'target-exists' ? 'target-changed' : 'write-failed',
@@ -126,6 +129,7 @@ async function restoreOld(st: SwapState, oldDir: string, realDir: string): Promi
   // descriptor can report success after the failed write-back (Linux reports
   // an fsync error once), so the sync below cannot stand in for it.
   const source = r.syncs.source
+  trace(st, { op: 'dirsync', path: path.dirname(oldDir) })
   if (source.outcome === 'failed') {
     throw new SwapFault(
       'write-failed',

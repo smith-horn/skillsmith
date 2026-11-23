@@ -180,15 +180,17 @@ describe('writeInstallFiles staged mode: what it creates', () => {
 })
 
 describe('writeInstallFiles staged mode: the check before every create', () => {
-  it('a check that refuses from its k-th call on: never more creates than passed checks; nothing under N removed', async () => {
-    // The success run's check count is the number of creates plus the agents directory's.
-    const total = await (async () => {
+  it('a check that refuses from its k-th call on: exactly the creates whose check passed stay in N', async () => {
+    // The success run: its check count (the creates plus the agents
+    // directory's), and how many entries it made in N.
+    const { total, inNTotal } = await (async () => {
       const l = layout()
       let n = 0
       await write(l, () => n++)
-      return n
+      return { total: n, inNTotal: listUnder(l.newDir).length }
     })()
     expect(total).toBeGreaterThan(3)
+    expect(inNTotal).toBeGreaterThan(1)
     removals.calls = []
     for (let k = 1; k <= total; k++) {
       const l = layout()
@@ -199,9 +201,12 @@ describe('writeInstallFiles staged mode: the check before every create', () => {
       }).catch((e: unknown) => e)
       expect(err, `k=${k}`).toBeInstanceOf(Error)
       const inN = listUnder(l.newDir)
-      // Each create in N needed its own passing check, so at most k-1 exist.
-      expect(inN.length, `k=${k}`).toBeLessThanOrEqual(k - 1)
-      // The companion is rolled back (identity-checked) or never made; N's own entries all stay.
+      // N's entries are made first, one check each, so the k-1 passed checks
+      // made exactly k-1 of them (all of them once k-1 reaches past N's), and
+      // the rollback removed none: the passed creates survive.
+      expect(inN.length, `k=${k}`).toBe(Math.min(k - 1, inNTotal))
+      // The companion file is the last create, so its own check is the last
+      // one (k = total): a refused run never made it.
       expect(fs.existsSync(l.companion), `k=${k}`).toBe(false)
       expect(
         removals.calls.filter((c) => under(l.newDir, c.path)),

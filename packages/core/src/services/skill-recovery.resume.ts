@@ -8,8 +8,9 @@
  *    (doctor's callers; it throws). `installAtReporting`, same arguments,
  *    never throws: it returns `{ ok: true }` or the original error with
  *    whether the claim may be left (the staged install, 8-i-a-3b).
- *    Without a claim, claim-publish (`mkdir` T, sync R, `check`, `rename`,
- *    sync R), then sync OP. With an existing empty claim (UN1, an S1 or FI1
+ *    Without a claim, `check`, then claim-publish (`mkdir` T, sync R, `check`,
+ *    `rename`, sync R, sync OP: the parent `src` left), then its own sync of
+ *    OP. With an existing empty claim (UN1, an S1 or FI1
  *    resume): its identity must be the one the re-plan observed and it must
  *    still be empty; `check`, `rename(src, T)` over it, sync R, then OP. Either
  *    way, immediately before the publishing rename, `src` must still have the
@@ -141,7 +142,7 @@ function assertSourceAsPlanned(src: string, expect: SourceExpect): void {
  * (the re-check, the source re-check), the rename, every sync after it, and
  * any failure with a claim passed in (that claim exists already).
  */
-export type InstallAtResult = { ok: true } | { ok: false; error: unknown; claimLeft: boolean }
+type InstallAtResult = { ok: true } | { ok: false; error: unknown; claimLeft: boolean }
 
 /** Where a failure of one call happened, as far as the claim goes. */
 interface ClaimPhase {
@@ -235,11 +236,13 @@ async function installAtUnreported(
     trace(st, { op: 'dirsync', path: root })
     trace(st, { op: 'rename', path: src, dest: t })
     trace(st, { op: 'dirsync', path: root })
-    // The parent `src` left (OP), synced by claimPublish (destination, then
-    // source): a failure is this function's own OP sync failing, as below.
+    // The parent `src` left (OP), synced by claimPublish after the
+    // destination: traced as attempted, and a failure stops here (a later sync
+    // of OP on a new descriptor can report success after a failed write-back).
     const source = r.syncs.source
+    const from = path.dirname(src)
+    trace(st, { op: 'dirsync', path: from })
     if (source.outcome === 'failed') {
-      const from = path.dirname(src)
       throw new SwapFault(
         'write-failed',
         `${from} could not be synced (${source.code})`,
