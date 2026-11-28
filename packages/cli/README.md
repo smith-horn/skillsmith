@@ -21,7 +21,7 @@ Part of Skillsmith: a registry for sharing, scanning, and tracking agent skills 
 - **The CLI ships the native SQLite driver:** `better-sqlite3` 13.0.3, prebuilt for darwin, linux, linuxmusl and win32 on x64 and arm64. Before, every CLI install ran on the WASM driver, whose saves could lose the MCP server's writes and corrupt the shared database (SMI-7260).
 - **A read-only fallback that names the right fix:** where the native driver still can't load (optional dependencies skipped, an unsupported platform, Linux with glibc older than 2.34, or a damaged binary), the CLI reads your skills but can't save, and says what fixes your install.
 - **`skillsmith list` reports a database it can't open,** in one warning, even with no skills installed, and still exits 0.
-- **`~/.skillsmith` is created private (0700);** a `-d` path in a directory that doesn't exist is refused, not created.
+- **`~/.skillsmith` is created private (0700);** a `-d` path in a directory that doesn't exist is not created (the native driver refuses it; the WASM driver serves it in memory and saves nothing).
 
 **From 0.8.16:**
 
