@@ -345,7 +345,8 @@ jobs:
   validate:
     name: Validate
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    # SMI-7276: budget for setup + per-package tests + checks; timings in SMI-7276 / SMI-7277.
+    timeout-minutes: 30
     needs: [pre-publish-check, docker-build]
     if: |
       needs.pre-publish-check.outputs.any-to-publish == 'true' ||
