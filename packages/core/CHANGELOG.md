@@ -285,7 +285,7 @@ All notable changes to `@skillsmith/core` are documented here.
   healthy. Every mock vector, including a deliberately configured fallback (`useFallback: true`),
   is reported, since it is a mock either way. With no flag, behaviour is unchanged. New optional
   `EmbeddingServiceOptions.tierBFlagPath` (the flag's location; for tests).
-- **Changed (internal, unreleased)**: SMI-6531 -- #3213 retro: `skill-recovery.plan.ts` no
+- **Changed (internal)**: SMI-6531 -- #3213 retro: `skill-recovery.plan.ts` no
   longer re-exports the `PlanOptions` type, which nothing imported from it (it is declared in
   `skill-recovery.types.ts`; the package's public exports are unchanged), and the docblocks of
   `skill-recovery.plan.abandon.ts` and `skill-recovery.plan.actions.ts` now say that no waiver
@@ -354,7 +354,7 @@ All notable changes to `@skillsmith/core` are documented here.
   `--undo`) with that rename, instead of leaving a sidecar with no tree that no action could
   pass. Only a one-to-one pair is finished: when several sidecars name one copy temp, or one
   names several, every action refuses before any change, naming the ambiguity.
-- **Removed (internal, unreleased)**: SMI-6531 -- `PERFORMED` is gone: every recovery action is
+- **Removed (internal)**: SMI-6531 -- `PERFORMED` is gone: every recovery action is
   performed, so the set equalled `RECOVERY_ACTIONS`.
 - **Fixed**: SMI-7205 -- a state root deep enough that a park intent passed 4096 bytes no longer
   strands an operation. The cap on `park-intent.json` (`INTENT_CAP`, shared by the writer and

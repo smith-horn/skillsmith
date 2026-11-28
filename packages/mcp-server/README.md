@@ -8,6 +8,12 @@ Part of Skillsmith: a registry for sharing, scanning, and tracking agent skills 
 
 ## What's New in v0.8.1
 
+- **The WASM fallback can no longer corrupt your database:** when the native SQLite driver can't load, the server opens the database read-only instead of saving over it, which could lose another Skillsmith process's work and corrupt the search index (SMI-7260). It says so once, with the fix for your install, and doesn't start background sync. Reads and the API-backed tools work; tools that record something return a clear error, and `skill_rescan` still returns every finding.
+- **Startup advice names the real fix:** it now says `npm rebuild better-sqlite3` (or reinstall with install scripts enabled) and no longer suggests `SKILLSMITH_FORCE_WASM`, which now gives a read-only database.
+- **`~/.skillsmith` is created private (0700).**
+
+**From 0.8.0:**
+
 - **Skills outside the allowlisted tiers need confirmation (behaviour change):** `install_skill` now needs `confirmed: true` for any registry skill whose trust tier is not official, verified, curated, community or local (for example `unverified`). Without it you get `CONFIRMATION_REQUIRED` with the tier and the reason. These skills can't use `skipScan`, and the security scan always runs. Clients that never send `confirmed` can't install them.
 - **`official` skills are now recognised:** an `official` registry skill was treated as `unknown`. All eight trust tiers are now accepted.
 - **Executable frontmatter is refused:** the security scan rejects a skill whose SKILL.md, or a bundled non-doc file other than `package.json`, opens with `---js` or `---javascript`, so `install_skill` refuses it unless the scan is skipped (allowed only for the official, verified, curated, community or local tiers). `skill_rescan` quarantines an installed skill whose SKILL.md does.
