@@ -50,12 +50,13 @@ const temp = (fx: Fixture) => path.join(areaOf(fx), `.tmp-${OP_ID}`)
 const dest = (fx: Fixture) => path.join(areaOf(fx), OP_ID)
 
 /** `code` at the Nth file create under the copy temp (the copy's own write). */
-function failCopyCreate(fx: Fixture, code: string, nth = 2) {
+function failCopyCreate(fx: Fixture, code: string, nth = 2, onFire?: () => void) {
   const hit = counter()
   let creates = 0
   stub(fs.promises, 'open', (orig) => async (...a: unknown[]) => {
     if (isCreateUnder(a, temp(fx)) && ++creates === nth) {
       hit.fired++
+      onFire?.()
       throw errnoError(code)
     }
     return orig(...a)
@@ -485,12 +486,19 @@ describe('the marker rewrite starts from the record step 5 sealed (PR #3164 and 
     const calls: Counts = { pre: 0, post: 0 }
     // 'early' for step 5's own serializations and 'late' for any after them,
     // wherever they happen: no hook, so no window for a rewrite to slip into.
+    // Each entry carries its own tag, so a rewrite that swapped them, or wrote
+    // one where the other belongs, can't pass as a correct one.
     const changing = (k: keyof Counts) => ({
-      toJSON: () => ({ n: ++calls[k] > sealCalls[k] ? 'late' : 'early' }),
+      toJSON: () => ({ entry: k, n: ++calls[k] > sealCalls[k] ? 'late' : 'early' }),
     })
     // Both entries, so a rewrite that took either from the live input would show it.
     p.input = { ...p.input, preEntry: changing('pre'), postEntry: changing('post') }
-    const copy = failCopyCreate(fx, 'ENOSPC')
+    // The copy fails after step 5 wrote its sealed record and before the
+    // rewrite, so the record on disk at that moment is the one to preserve.
+    let sealed: ReturnType<typeof recordOf> | undefined
+    const copy = failCopyCreate(fx, 'ENOSPC', 2, () => {
+      sealed = recordOf(fx)
+    })
     const run = await runSpied(p, ALL_DELETES)
     expect(copy.fired).toBe(1)
     stoppedAtPublish(fx, run.result)
@@ -499,7 +507,14 @@ describe('the marker rewrite starts from the record step 5 sealed (PR #3164 and 
     expect(rec.fullDevice).toEqual(markerFor(fx, 'ENOSPC', 'copy'))
     expect(calls.pre).toBeGreaterThanOrEqual(sealCalls.pre)
     expect(calls.post).toBeGreaterThanOrEqual(sealCalls.post)
-    expect(rec.preEntry).toEqual({ n: 'early' })
-    expect(rec.postEntry).toEqual({ n: 'early' })
+    expect(rec.preEntry).toEqual({ entry: 'pre', n: 'early' })
+    expect(rec.postEntry).toEqual({ entry: 'post', n: 'early' })
+    // Every field of step 5's record survives the rewrite except the marker
+    // and the hash, which the rewrite must change.
+    expect(sealed).toBeDefined()
+    const { fullDevice: _m0, recordSha256: _h0, ...sealedBody } = sealed!
+    const { fullDevice: _m1, recordSha256: _h1, ...markedBody } = rec
+    expect(sealedBody.preEntry).toEqual({ entry: 'pre', n: 'early' })
+    expect(markedBody).toEqual(sealedBody)
   })
 })
