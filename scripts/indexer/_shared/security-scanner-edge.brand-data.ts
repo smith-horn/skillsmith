@@ -40,6 +40,32 @@ export const BRAND_ALIASES: Readonly<Record<string, string>> = {
   salesforce: 'SalesforceCommerceCloud',
 }
 
+/**
+ * SMI-7279 D2: well-known names no source query can be relied on to return —
+ * the four document skills `anthropics/skills` deliberately doesn't index, and
+ * common brand names. Kept in sync with core's `PINNED_REFERENCE_NAMES`
+ * (`typosquat-reference-list.ts`).
+ *
+ * The brands are pinned here rather than added to `BRAND_ALIASES` on purpose:
+ * the decoy detector reads `BRAND_ALIASES` keys and needs a canonical-domain
+ * entry for each (`BRAND_CANONICAL_DOMAINS`), so a new alias would change a
+ * second detector's behaviour.
+ */
+export const PINNED_REFERENCE_NAMES: readonly string[] = [
+  'docx',
+  'pdf',
+  'pptx',
+  'xlsx',
+  'github',
+  'slack',
+  'discord',
+  'openai',
+  'notion',
+  'stripe',
+  'supabase',
+  '1password',
+]
+
 /** Kept in sync with core's `AUTHORITY_CLAIMING_AFFIXES`. */
 export const AUTHORITY_CLAIMING_AFFIXES: ReadonlySet<string> = new Set([
   'official',

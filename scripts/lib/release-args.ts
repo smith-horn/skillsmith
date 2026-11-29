@@ -19,6 +19,20 @@ export interface Options {
   check: boolean
   /** SMI-6033 Wave 1 (Gap 7): skip the typosquat-snapshot refresh/gate (Step 6.4). */
   noTyposquatSnapshot: boolean
+  /** SMI-7279 D5: count-exact override for the snapshot shrink guard (dropped names). */
+  allowShrink?: number
+  /** SMI-7279 D5: count-exact override for the snapshot growth guard (net names added). */
+  allowGrowth?: number
+}
+
+/** Parse the non-negative integer after `--flag=`; exits with a usage error otherwise. */
+function parseCount(arg: string): number {
+  const raw = arg.slice(arg.indexOf('=') + 1)
+  if (!/^\d+$/.test(raw)) {
+    console.error(`Error: ${arg.split('=')[0]} needs a non-negative integer, got "${raw}"`)
+    process.exit(1)
+  }
+  return Number(raw)
 }
 
 export function parseArgs(): Options {
@@ -31,6 +45,8 @@ export function parseArgs(): Options {
   let allowDowngrade = false
   let check = false
   let noTyposquatSnapshot = false
+  let allowShrink: number | undefined
+  let allowGrowth: number | undefined
 
   for (const arg of args) {
     if (arg === '--dry-run') {
@@ -47,6 +63,10 @@ export function parseArgs(): Options {
       check = true
     } else if (arg === '--no-typosquat-snapshot') {
       noTyposquatSnapshot = true
+    } else if (arg.startsWith('--allow-shrink=')) {
+      allowShrink = parseCount(arg)
+    } else if (arg.startsWith('--allow-growth=')) {
+      allowGrowth = parseCount(arg)
     } else if (arg.startsWith('--all=')) {
       const type = arg.split('=')[1]
       for (const spec of PACKAGE_SPECS) {
@@ -92,6 +112,8 @@ export function parseArgs(): Options {
     allowDowngrade,
     check,
     noTyposquatSnapshot,
+    allowShrink,
+    allowGrowth,
   }
 }
 
@@ -114,6 +136,8 @@ Options:
   --no-typosquat-snapshot
                         Skip the typosquat reference-snapshot refresh/staleness gate (SMI-6033).
                         Emergency use only: ships whatever snapshot is checked in.
+  --allow-shrink=<N>    Let the typosquat snapshot drop exactly N names (SMI-7279 guard; N must equal the actual count)
+  --allow-growth=<N>    Let the typosquat snapshot grow by exactly N names (SMI-7279 guard; N must equal the actual count)
   --check               Audit-only: run npm collision check, no writes, exit non-zero on conflict
   --allow-downgrade     Permit bumping to a semver <= highest published (rare; never overrides equals-published)
   --help                Show this help

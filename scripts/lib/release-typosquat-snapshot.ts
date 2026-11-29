@@ -167,14 +167,16 @@ export interface EnsureSnapshotResult {
  *
  * - `skip: true` → warn loudly and do nothing (the `--no-typosquat-snapshot`
  *   escape hatch, for an emergency release with no Supabase access).
- * - Credentials present → regenerate in-process and stage the result.
+ * - Credentials present → regenerate in-process and stage the result. The
+ *   generator's size guards (SMI-7279 D5) apply; `allowShrink` / `allowGrowth`
+ *   are the count-exact overrides, passed through from the CLI.
  * - Credentials absent → audit the checked-in snapshot. A healthy snapshot
  *   passes with a note; an empty / missing / unparseable / stale one THROWS,
  *   naming the exact regeneration command. Failing the release is the point:
  *   the pre-SMI-6033 behaviour was to ship the empty asset silently.
  */
 export async function ensureTyposquatSnapshot(
-  options: { skip?: boolean } = {}
+  options: { skip?: boolean; allowShrink?: number; allowGrowth?: number } = {}
 ): Promise<EnsureSnapshotResult> {
   const log: string[] = []
 
@@ -185,7 +187,10 @@ export async function ensureTyposquatSnapshot(
   }
 
   if (hasSnapshotCredentials()) {
-    const { count, generatedAt } = await generateTyposquatSnapshot()
+    const { count, generatedAt } = await generateTyposquatSnapshot({
+      allowShrink: options.allowShrink,
+      allowGrowth: options.allowGrowth,
+    })
     log.push(`  ✓ Typosquat snapshot regenerated: ${count} names (${generatedAt})`)
     return { filesToStage: [TYPOSQUAT_SNAPSHOT_REL_PATH], log }
   }

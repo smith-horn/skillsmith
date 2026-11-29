@@ -1,0 +1,157 @@
+/**
+ * SMI-7279 D5: the snapshot generator refuses to write a list whose size moved
+ * past the guards, unless the matching count-exact override is given. Every
+ * case uses an injected client, a temp output path and injected previous
+ * names: it never touches the network or the shipped asset.
+ */
+import { describe, it, expect, beforeEach, afterEach } from 'vitest'
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'fs'
+import { tmpdir } from 'os'
+import { join } from 'path'
+import { generateTyposquatSnapshot } from '../generate-typosquat-snapshot.ts'
+import { fetchTyposquatReferenceSet } from '../indexer/typosquat-reference.ts'
+import { HIGH_TRUST_AUTHORS } from '../indexer/high-trust-authors.ts'
+import {
+  createFakeSkillsClient,
+  makeRow,
+  verifiedSeed,
+  type FakeSkillRow,
+} from './indexer/typosquat-reference.fake.ts'
+
+const VERIFIED = HIGH_TRUST_AUTHORS[0]
+
+function verifiedRows(n: number): FakeSkillRow[] {
+  return Array.from({ length: n }, (_, i) =>
+    makeRow(i, {
+      author: VERIFIED.owner,
+      name: `ref-name-${String(i).padStart(5, '0')}`,
+      repo_url: `https://github.com/${VERIFIED.owner}/${VERIFIED.repo}/tree/main/s${i}`,
+    })
+  )
+}
+
+let dir: string
+let out: string
+beforeEach(() => {
+  dir = mkdtempSync(join(tmpdir(), 'typosquat-guard-'))
+  out = join(dir, 'snapshot.json')
+})
+afterEach(() => rmSync(dir, { recursive: true, force: true }))
+
+async function fixture(rowCount: number) {
+  const { client } = createFakeSkillsClient([...verifiedSeed(), ...verifiedRows(rowCount)])
+  const current = [...(await fetchTyposquatReferenceSet(client))].sort()
+  return { client, current }
+}
+
+/** `current` plus enough extra names that the new list drops ~`ratio` of previous. */
+function withExtras(current: string[], ratio: number): { previous: string[]; extras: number } {
+  const extras = Math.round((current.length * ratio) / (1 - ratio))
+  return {
+    previous: [...current, ...Array.from({ length: extras }, (_, i) => `gone-name-${i}`)],
+    extras,
+  }
+}
+
+describe('generateTyposquatSnapshot size guards (SMI-7279 D5)', () => {
+  it('writes when the list is unchanged', async () => {
+    const { client, current } = await fixture(200)
+    const res = await generateTyposquatSnapshot({
+      client,
+      outputPath: out,
+      previousNames: current,
+    })
+    expect(res.count).toBe(current.length)
+    expect(JSON.parse(readFileSync(out, 'utf-8')).names).toEqual(current)
+  })
+
+  it('refuses a 6% shrink and writes nothing', async () => {
+    const { client, current } = await fixture(200)
+    const { previous } = withExtras(current, 0.06)
+    await expect(
+      generateTyposquatSnapshot({ client, outputPath: out, previousNames: previous })
+    ).rejects.toThrow(/shrink/i)
+    expect(existsSync(out)).toBe(false)
+  })
+
+  it('writes a 4% shrink', async () => {
+    const { client, current } = await fixture(200)
+    const { previous } = withExtras(current, 0.04)
+    const res = await generateTyposquatSnapshot({
+      client,
+      outputPath: out,
+      previousNames: previous,
+    })
+    expect(res.count).toBe(current.length)
+    expect(existsSync(out)).toBe(true)
+  })
+
+  it('writes a 6% shrink when allowShrink equals the exact number of dropped names', async () => {
+    const { client, current } = await fixture(200)
+    const { previous, extras } = withExtras(current, 0.06)
+    await generateTyposquatSnapshot({
+      client,
+      outputPath: out,
+      previousNames: previous,
+      allowShrink: extras,
+    })
+    expect(existsSync(out)).toBe(true)
+  })
+
+  it('refuses a 6% shrink when allowShrink is not the exact count', async () => {
+    const { client, current } = await fixture(200)
+    const { previous, extras } = withExtras(current, 0.06)
+    for (const wrong of [extras - 1, extras + 1, 0]) {
+      await expect(
+        generateTyposquatSnapshot({
+          client,
+          outputPath: out,
+          previousNames: previous,
+          allowShrink: wrong,
+        })
+      ).rejects.toThrow(new RegExp(`allow-shrink=${extras}\\b`))
+    }
+    expect(existsSync(out)).toBe(false)
+  })
+
+  it('refuses growth of more than 100% and honours an exact allowGrowth', async () => {
+    const { client, current } = await fixture(200)
+    const previous = current.slice(0, 20)
+    const growth = current.length - previous.length
+    await expect(
+      generateTyposquatSnapshot({ client, outputPath: out, previousNames: previous })
+    ).rejects.toThrow(/growth/i)
+    expect(existsSync(out)).toBe(false)
+    await expect(
+      generateTyposquatSnapshot({
+        client,
+        outputPath: out,
+        previousNames: previous,
+        allowGrowth: growth + 1,
+      })
+    ).rejects.toThrow(/allow-growth/i)
+    await generateTyposquatSnapshot({
+      client,
+      outputPath: out,
+      previousNames: previous,
+      allowGrowth: growth,
+    })
+    expect(existsSync(out)).toBe(true)
+  })
+
+  it('refuses a list past 5,000 names even when it grew by less than 100%', async () => {
+    const { client, current } = await fixture(5100)
+    expect(current.length).toBeGreaterThan(5000)
+    await expect(
+      generateTyposquatSnapshot({ client, outputPath: out, previousNames: current.slice(1) })
+    ).rejects.toThrow(/5,?000/)
+    expect(existsSync(out)).toBe(false)
+  })
+
+  it('writes when there is no previous snapshot to compare with', async () => {
+    const { client, current } = await fixture(50)
+    const res = await generateTyposquatSnapshot({ client, outputPath: out, previousNames: [] })
+    expect(res.count).toBe(current.length)
+    expect(existsSync(out)).toBe(true)
+  })
+})

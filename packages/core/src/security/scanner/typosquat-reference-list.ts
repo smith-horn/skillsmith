@@ -42,6 +42,34 @@ export interface InstalledSkillEntry extends ReferenceSkillEntry {
 /** SMI-595 §2: default top-N cutoff for installed skills folded into the list. */
 export const DEFAULT_TOP_INSTALLED_LIMIT = 200
 
+/**
+ * SMI-7279 D2: well-known names no source query can be relied on to return.
+ * `anthropics/skills` excludes the four document skills from indexing for
+ * license reasons, and common brand names aren't guaranteed to be any
+ * verified repo's skill name. Pinned so the detector always compares against
+ * them. Mirrored in `supabase/functions/_shared/security-scanner-edge.brand-data.ts`
+ * and `scripts/indexer/_shared/security-scanner-edge.brand-data.ts`.
+ *
+ * The brands are pinned rather than added to `BRAND_ALIASES` on purpose: the
+ * decoy detector (`SecurityScanner.decoy.ts`) reads `BRAND_ALIASES` keys and
+ * needs a `BRAND_CANONICAL_DOMAINS` entry for each, so a new alias would
+ * change a second detector's behaviour.
+ */
+export const PINNED_REFERENCE_NAMES: readonly string[] = [
+  'docx',
+  'pdf',
+  'pptx',
+  'xlsx',
+  'github',
+  'slack',
+  'discord',
+  'openai',
+  'notion',
+  'stripe',
+  'supabase',
+  '1password',
+]
+
 export interface BuildTyposquatReferenceListOptions {
   /** Skills published by an owner in `HIGH_TRUST_OWNERS`. */
   highTrustOwnerSkills?: ReferenceSkillEntry[]
@@ -50,12 +78,19 @@ export interface BuildTyposquatReferenceListOptions {
   installedSkills?: InstalledSkillEntry[]
   /** Max number of installed skills to fold in. Default: `DEFAULT_TOP_INSTALLED_LIMIT` (200). */
   topInstalledLimit?: number
+  /** Names folded in unconditionally (lowercased); see `PINNED_REFERENCE_NAMES`. */
+  pinnedNames?: readonly string[]
 }
 
 /**
  * Build the lowercase reference-name set used by `scanTyposquat()`. Combines
  * HIGH_TRUST_OWNERS-published skill names, the top-N installed skills by
- * install count, and the bare brand tokens from `BRAND_ALIASES`.
+ * install count, any pinned names, and the bare brand tokens from
+ * `BRAND_ALIASES`.
+ *
+ * SMI-7279: the top-N step sorts and slices `installedSkills`. Callers that
+ * apply their own per-repository cap pass at most N rows, so the slice cuts
+ * nothing; the builder's test pins that it can't undo that cap.
  */
 export function buildTyposquatReferenceList(
   options: BuildTyposquatReferenceListOptions = {}
@@ -64,6 +99,7 @@ export function buildTyposquatReferenceList(
     highTrustOwnerSkills = [],
     installedSkills = [],
     topInstalledLimit = DEFAULT_TOP_INSTALLED_LIMIT,
+    pinnedNames = [],
   } = options
 
   const names = new Set<string>()
@@ -77,6 +113,10 @@ export function buildTyposquatReferenceList(
     .slice(0, Math.max(0, topInstalledLimit))
   for (const entry of topInstalled) {
     if (entry.name) names.add(entry.name.toLowerCase())
+  }
+
+  for (const pinned of pinnedNames) {
+    if (pinned) names.add(pinned.toLowerCase())
   }
 
   for (const brand of Object.keys(BRAND_ALIASES)) {

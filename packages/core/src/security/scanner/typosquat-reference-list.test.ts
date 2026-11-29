@@ -6,6 +6,7 @@ import { describe, it, expect } from 'vitest'
 import {
   buildTyposquatReferenceList,
   DEFAULT_TOP_INSTALLED_LIMIT,
+  PINNED_REFERENCE_NAMES,
 } from './typosquat-reference-list.js'
 import { BRAND_ALIASES } from './typosquat.js'
 
@@ -56,5 +57,45 @@ describe('buildTyposquatReferenceList (SMI-595 §2)', () => {
     // A Set naturally dedupes; just confirm the entry is present exactly once
     // (Set semantics already guarantee this, this is a readability check).
     expect([...list].filter((n) => n === 'shared-skill')).toHaveLength(1)
+  })
+
+  // SMI-7279 D2: the four document names anthropics/skills doesn't index, plus
+  // common brand names, pinned instead of added to BRAND_ALIASES (see the
+  // BRAND_CANONICAL_DOMAINS key-set test in decoy-misdirection.test.ts).
+  it('exports the pinned document and brand names', () => {
+    expect(PINNED_REFERENCE_NAMES).toEqual([
+      'docx',
+      'pdf',
+      'pptx',
+      'xlsx',
+      'github',
+      'slack',
+      'discord',
+      'openai',
+      'notion',
+      'stripe',
+      'supabase',
+      '1password',
+    ])
+  })
+
+  it('unions pinnedNames, lowercased, with no other sources', () => {
+    const list = buildTyposquatReferenceList({ pinnedNames: ['DocX', 'pdf'] })
+    expect(list.has('docx')).toBe(true)
+    expect(list.has('pdf')).toBe(true)
+    expect(list.has('pptx')).toBe(false) // only what the caller passed
+  })
+
+  // SMI-7279 D4: callers pass the per-repository-capped rows (at most the limit).
+  // The builder's own sort-and-slice must not drop any of them.
+  it('does not undo the caller-side per-repository cap: every capped row survives', () => {
+    const capped = Array.from({ length: DEFAULT_TOP_INSTALLED_LIMIT }, (_, i) => ({
+      author: 'a',
+      name: 'kept-' + i,
+      // Deliberately not monotone in i, and with ties, so a re-sort reorders them.
+      installCount: (i * 37) % 11,
+    }))
+    const list = buildTyposquatReferenceList({ installedSkills: capped })
+    for (const row of capped) expect(list.has(row.name)).toBe(true)
   })
 })
