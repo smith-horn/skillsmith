@@ -272,6 +272,59 @@ describe.each(twins)('typosquat reference builder (%s twin)', (_label, twin) => 
     expect(fake.requests.filter((r) => r.source === 'stars')).toHaveLength(2)
   })
 
+  describe('a stars page whose data is not an array is a throw, never a smaller set', () => {
+    const hog = () =>
+      Array.from({ length: 1200 }, (_, i) =>
+        makeRow(i, { name: 'na-hog-' + i, repo_url: 'https://github.com/na/hog', stars: 500 })
+      )
+
+    it('first page data: null', async () => {
+      const { run } = build(hog(), {
+        dataOn: (r) => (r.source === 'stars' && !r.isLaterPage ? { data: null } : null),
+      })
+      await expect(run()).rejects.toThrow(/page 1.*no data array/i)
+    })
+
+    it('later page data: null, even after a full first page', async () => {
+      const { run } = build(hog(), {
+        dataOn: (r) => (r.source === 'stars' && r.isLaterPage ? { data: null } : null),
+      })
+      await expect(run()).rejects.toThrow(/page 2.*no data array/i)
+    })
+
+    it.each([
+      ['an object', { rows: [] }],
+      ['a string', 'oops'],
+      ['undefined', undefined],
+    ])('a later page whose data is %s', async (_what, data) => {
+      const { run } = build(hog(), {
+        dataOn: (r) => (r.source === 'stars' && r.isLaterPage ? { data } : null),
+      })
+      await expect(run()).rejects.toThrow(/no data array/i)
+    })
+
+    it('Safe wrapper: a later-page null emits typosquat_reference_failed and returns undefined', async () => {
+      const err = vi.spyOn(console, 'error').mockImplementation(() => {})
+      vi.spyOn(console, 'warn').mockImplementation(() => {})
+      const log = vi.spyOn(console, 'log').mockImplementation(() => {})
+      const fake = createFakeSkillsClient([...verifiedSeed(), ...hog()], {
+        dataOn: (r) => (r.source === 'stars' && r.isLaterPage ? { data: null } : null),
+      })
+      expect(await twin.fetchTyposquatReferenceSetSafe(fake.client)).toBeUndefined()
+      const events = (calls: unknown[][]) =>
+        calls
+          .map((c) => String(c[0]))
+          .filter((l) => l.startsWith('{'))
+          .map((l) => JSON.parse(l) as Record<string, unknown>)
+      expect(events(err.mock.calls).some((e) => e.event === 'typosquat_reference_failed')).toBe(
+        true
+      )
+      expect(events(log.mock.calls).some((e) => e.event === 'typosquat_reference_built')).toBe(
+        false
+      )
+    })
+  })
+
   it('throws when the stars source cannot fill 200 names within the page ceiling', async () => {
     // 21,000 rows from ONE repo: five names at most, so the ceiling (20 pages)
     // is reached with the set unfilled.

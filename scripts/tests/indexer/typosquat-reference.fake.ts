@@ -58,6 +58,8 @@ export interface FakeOptions {
   rpcThrow?: (fn: string, args: Record<string, unknown>) => string | null
   /** Return a message to make this request reply with `{ data: null, error }`. */
   errorOn?: (req: RecordedRequest) => string | null
+  /** Replace this request's `data` with the given value (`error` stays null): a malformed reply. */
+  dataOn?: (req: RecordedRequest) => { data: unknown } | null
   /** Return a message to make this request reject (a thrown network failure). */
   throwOn?: (req: RecordedRequest) => string | null
 }
@@ -120,6 +122,8 @@ export function createFakeSkillsClient(
     if (thrown) return Promise.reject(new Error(thrown))
     const errored = options.errorOn?.(req)
     if (errored) return Promise.resolve({ data: null, error: { message: errored } })
+    const malformed = options.dataOn?.(req)
+    if (malformed) return Promise.resolve({ data: malformed.data, error: null })
     let out = rows.filter((r) => preds.every((p) => p(r)))
     for (const o of [...req.orders].reverse()) {
       out = [...out].sort((a, b) => {

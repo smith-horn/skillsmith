@@ -79,7 +79,7 @@ export const REFERENCE_PAGE_SIZE = 1000
 export const MIN_MATCHED_REPO_RATIO = 0.9
 
 interface PageResult<T> {
-  data: T[] | null
+  data: T[] | null | undefined
   error: { message: string } | null
 }
 
@@ -169,7 +169,13 @@ async function readPages<T extends IdRow>(opts: {
     }
     const res: PageResult<T> = await opts.fetchPage(after)
     if (res.error) throw new Error(`${opts.label}: ${res.error.message}`)
-    const data = res.data ?? []
+    // A successful reply MUST carry an array. `null`/`undefined`/anything else is a
+    // malformed reply, not an empty result: treating it as "end of read" would
+    // return a smaller set without a throw.
+    if (!Array.isArray(res.data)) {
+      throw new Error(`${opts.label}: page ${page + 1} returned no data array`)
+    }
+    const data = res.data
     if (data.length === 0) {
       // An empty FIRST page is a broken filter, not an empty registry: throw, so the
       // stars source can't silently vanish from every run. An empty page after

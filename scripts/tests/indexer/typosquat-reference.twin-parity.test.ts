@@ -163,4 +163,30 @@ describe('typosquat-reference twins: Node vs Deno', () => {
     expect(a).not.toBe('resolved')
     expect(await run(denoTwin as typeof nodeTwin)).toBe(a)
   })
+
+  it('reject a stars page with no data array with the same message', async () => {
+    const rows = () => [
+      ...verifiedSeed(),
+      ...Array.from({ length: 1200 }, (_, i) =>
+        makeRow(i, { name: 'par-hog-' + i, repo_url: 'https://github.com/par/hog', stars: 500 })
+      ),
+    ]
+    for (const later of [false, true]) {
+      const run = (twin: typeof nodeTwin) =>
+        twin
+          .fetchTyposquatReferenceSet(
+            createFakeSkillsClient(rows(), {
+              dataOn: (r) =>
+                r.source === 'stars' && r.isLaterPage === later ? { data: null } : null,
+            }).client
+          )
+          .then(
+            () => 'resolved',
+            (e: Error) => e.message
+          )
+      const a = await run(nodeTwin)
+      expect(a).not.toBe('resolved')
+      expect(await run(denoTwin as typeof nodeTwin)).toBe(a)
+    }
+  })
 })
