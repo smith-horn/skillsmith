@@ -26,9 +26,10 @@
  * The invariant (SMI-7279): the set is either COMPLETE or ABSENT, never
  * silently partial. The verified-repo rpc returns one row, so no row cap can
  * truncate it; the stars query is keyset-paged (`order stars, id`, `limit
- * 1000`) and checked against an exact count. The strict builder throws on any
- * query or rpc error, any malformed or empty rpc reply, any short stars read
- * and on the stars page ceiling. `fetchTyposquatReferenceSetSafe` turns a throw
+ * 1000`) until an empty page, which is complete whatever `max_rows` is, so it
+ * needs no exact count (and an exact count over `skills` times out on prod).
+ * The strict builder throws on any query or rpc error, any malformed or empty
+ * rpc reply and on the stars page ceiling. `fetchTyposquatReferenceSetSafe` turns a throw
  * into `undefined` plus a structured `typosquat_reference_failed` event; the
  * release-time generator calls the strict builder, so a partial list can never
  * be written.
@@ -80,7 +81,6 @@ export const MIN_MATCHED_REPO_RATIO = 0.9
 interface PageResult<T> {
   data: T[] | null
   error: { message: string } | null
-  count?: number | null
 }
 
 interface IdRow {
@@ -143,19 +143,23 @@ export function capPerRepository<
 }
 
 /**
- * Keyset-page one query to completion. Throws on an error reply, on a missing
- * exact count, on a short read (collected < exact count) and on the page
+ * Keyset-page one query to completion. Throws on an error reply and on the page
  * ceiling — never returns a partial read. `isDone` lets the stars source stop
  * once it has what it needs.
+ *
+ * Deliberately NO exact count. Keyset paging (`gt` the last row's key, `limit`
+ * one page) until an EMPTY page is complete whatever PostgREST's `max_rows`
+ * is: a short page cannot end the read early, only an empty one can. A count
+ * would add nothing, and `count: 'exact'` over the filtered `skills` table
+ * takes ~19 s on prod, past PostgREST's 8 s statement timeout.
  */
 async function readPages<T extends IdRow>(opts: {
   label: string
   maxPages: number
-  fetchPage: (after: T | null, first: boolean) => PromiseLike<PageResult<T>>
+  fetchPage: (after: T | null) => PromiseLike<PageResult<T>>
   isDone?: (rows: T[]) => boolean
 }): Promise<T[]> {
   const rows: T[] = []
-  let expected = 0
   let after: T | null = null
   for (let page = 0; ; page++) {
     if (page >= opts.maxPages) {
@@ -163,25 +167,14 @@ async function readPages<T extends IdRow>(opts: {
         `${opts.label}: page ceiling reached (${opts.maxPages} pages, ${rows.length} rows) before the read completed`
       )
     }
-    const res: PageResult<T> = await opts.fetchPage(after, page === 0)
+    const res: PageResult<T> = await opts.fetchPage(after)
     if (res.error) throw new Error(`${opts.label}: ${res.error.message}`)
-    if (page === 0) {
-      if (typeof res.count !== 'number') throw new Error(`${opts.label}: no exact count returned`)
-      expected = res.count
-    }
     const data = res.data ?? []
-    if (data.length === 0) break
+    if (data.length === 0) return rows
     rows.push(...data)
     after = data[data.length - 1]
     if (opts.isDone?.(rows)) return rows
-    if (rows.length >= expected) break
   }
-  if (rows.length < expected) {
-    throw new Error(
-      `${opts.label}: short read — collected ${rows.length} rows, exact count is ${expected}`
-    )
-  }
-  return rows
 }
 
 /**
@@ -251,10 +244,10 @@ async function fetchStarredRows(sb: any): Promise<StarredRow[]> {
     isDone: (collected) =>
       capPerRepository(collected, TOP_STARRED_PER_REPOSITORY, TOP_STARRED_REFERENCE_LIMIT).length >=
       TOP_STARRED_REFERENCE_LIMIT,
-    fetchPage: (after, first) => {
+    fetchPage: (after) => {
       let query = sb
         .from('skills')
-        .select('id, author, name, stars, repo_url', first ? { count: 'exact' } : undefined)
+        .select('id, author, name, stars, repo_url')
         .eq('quarantined', false)
         .eq('installable', true)
         .not('stars', 'is', null)
@@ -273,7 +266,7 @@ async function fetchStarredRows(sb: any): Promise<StarredRow[]> {
 /**
  * Query `skills` for the reference-list source sets and build the combined
  * typosquat reference set, with the per-source counts. STRICT: throws on any
- * query error, short read or page ceiling. Call ONCE per indexer batch run.
+ * query or rpc error, malformed rpc reply or page ceiling. Call ONCE per indexer batch run.
  */
 export async function buildTyposquatReference(
   supabase: SupabaseClient

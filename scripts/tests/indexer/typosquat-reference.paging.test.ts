@@ -235,6 +235,31 @@ describe.each(twins)('typosquat reference builder (%s twin)', (_label, twin) => 
     expect([...names].filter((n) => n.startsWith('tie-rest-')).length).toBe(195)
   })
 
+  it('never asks the stars query for an exact count (it times out on prod: 18.7 s > 8 s)', async () => {
+    // Two pages: the first request is where a count would be requested.
+    const rows = Array.from({ length: 1400 }, (_, i) =>
+      makeRow(i, { name: 'cnt-hog-' + i, repo_url: 'https://github.com/cnt/hog', stars: 500 })
+    )
+    const { run, fake } = build(rows)
+    await run()
+    const stars = fake.requests.filter((r) => r.source === 'stars')
+    expect(stars.length).toBeGreaterThanOrEqual(2)
+    expect(stars.filter((r) => r.countExact)).toEqual([])
+  })
+
+  it('keeps paging past short pages when max_rows is below the page size (no count needed)', async () => {
+    // max_rows 300 < page size 1000: every reply is "short". Only an empty page may end the read.
+    const hog = Array.from({ length: 700 }, (_, i) =>
+      makeRow(i, { name: 'short-hog-' + i, repo_url: 'https://github.com/short/hog', stars: 800 })
+    )
+    const rest = Array.from({ length: 300 }, (_, i) =>
+      makeRow(2000 + i, { name: 'short-rest-' + i, stars: 700 - i })
+    )
+    const { run } = build([...hog, ...rest], { maxRows: 300 })
+    const names = await run()
+    expect([...names].filter((n) => n.startsWith('short-rest-')).length).toBe(195)
+  })
+
   it('throws when the stars source cannot fill 200 names within the page ceiling', async () => {
     // 21,000 rows from ONE repo: five names at most, so the ceiling (20 pages)
     // is reached with the set unfilled.
