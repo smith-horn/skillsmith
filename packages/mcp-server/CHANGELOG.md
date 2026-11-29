@@ -4,6 +4,13 @@ All notable changes to `@skillsmith/mcp-server` are documented here.
 
 ## [Unreleased]
 
+- **Fixed**: SMI-7282 -- the server no longer writes log lines into the MCP protocol stream.
+  Installing a `verified` skill used to print `[install] Trust tier "verified" accepted ...` to
+  stdout, where a strict client reads it as a broken JSON-RPC message; LLM-failover and
+  degradation debug lines could do the same. Every console method that writes to stdout now goes
+  to stderr, so stdout carries only JSON-RPC, and `--version`, `--help` and `--docs` still answer
+  on stdout.
+
 ## v0.8.1
 
 - **Fixed**: SMI-7271 -- (#3290 retro) on the WASM driver, the read-only notice and the error a

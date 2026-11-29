@@ -32,12 +32,13 @@ export function handleDocsFlag(): void {
     const cmd =
       process.platform === 'darwin' ? 'open' : process.platform === 'win32' ? 'start' : 'xdg-open'
     exec(`${cmd} "${userGuidePath}"`)
-    console.log(`Opening documentation: ${userGuidePath}`)
+    // SMI-7282: a flag's answer goes to stdout explicitly (console.log is stderr here).
+    process.stdout.write(`Opening documentation: ${userGuidePath}\n`)
   } else {
     const cmd =
       process.platform === 'darwin' ? 'open' : process.platform === 'win32' ? 'start' : 'xdg-open'
     exec(`${cmd} "${onlineDocsUrl}"`)
-    console.log(`Opening online documentation: ${onlineDocsUrl}`)
+    process.stdout.write(`Opening online documentation: ${onlineDocsUrl}\n`)
   }
   process.exit(0)
 }

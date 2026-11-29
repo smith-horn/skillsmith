@@ -7,6 +7,11 @@
  * @see SMI-XXXX: First-run integration and documentation delivery
  */
 
+// SMI-7282: MUST stay the first import. It points every stdout-writing console
+// method at stderr before any other module's top-level code runs, so nothing
+// but JSON-RPC reaches stdout. core's stdout-guard.entrypoints.test.ts pins this.
+import '@skillsmith/core/stdio/install'
+
 import { Server } from '@modelcontextprotocol/sdk/server/index.js'
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import {
@@ -323,7 +328,9 @@ async function main() {
   // MCP SDK's stdio mode and the server runs instead of printing + exiting.
   const startupFlagOutput = resolveStartupFlag(process.argv.slice(2), PACKAGE_VERSION)
   if (startupFlagOutput !== null) {
-    console.log(startupFlagOutput)
+    // SMI-7282: console.log goes to stderr (the core stdout guard); a flag's answer
+    // belongs on stdout, so write it there explicitly.
+    process.stdout.write(`${startupFlagOutput}\n`)
     return
   }
 
@@ -438,6 +445,17 @@ async function main() {
     setTimeout(() => {
       void Promise.reject(new Error('SKILLSMITH_TEST_FORCE_UNHANDLED_REJECTION'))
     }, 50)
+  }
+  // SMI-7282: test-only seam. While the server is serving, call the console
+  // methods that write to stdout by default, so a spawn test can assert they
+  // reach stderr and stdout carries only JSON-RPC. No-op unless set to '1'.
+  if (process.env.SKILLSMITH_TEST_CONSOLE_PROBE === '1') {
+    /* eslint-disable no-console -- deliberate: these calls are what the probe tests */
+    console.log('SMI7282-PROBE-log')
+    console.info('SMI7282-PROBE-info')
+    console.debug('SMI7282-PROBE-debug')
+    console.dir('SMI7282-PROBE-dir')
+    /* eslint-enable no-console */
   }
 }
 

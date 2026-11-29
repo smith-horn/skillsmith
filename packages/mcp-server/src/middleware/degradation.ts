@@ -148,7 +148,7 @@ export const consoleDegradationLogger: DegradationLogger = {
   log: (event: DegradationLogEvent) => {
     const prefix =
       event.action === 'degraded' ? '[UPGRADE REQUIRED]' : `[${event.action.toUpperCase()}]`
-    console.log(`${prefix} ${event.toolName}: ${event.message || 'No message'}`)
+    console.error(`${prefix} ${event.toolName}: ${event.message || 'No message'}`)
   },
 }
 
