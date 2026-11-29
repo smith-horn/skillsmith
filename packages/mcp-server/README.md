@@ -6,7 +6,7 @@ MCP (Model Context Protocol) server for agent skill publishing, installation, an
 
 Part of Skillsmith: a registry for sharing, scanning, and tracking agent skills across teams.
 
-## What's New in v0.8.1
+## What's New in v0.8.2
 
 - **The WASM fallback can no longer corrupt your database:** when the native SQLite driver can't load, the server opens the database read-only instead of saving over it, which could lose another Skillsmith process's work and corrupt the search index (SMI-7260). It says so once, with the fix for your install, and doesn't start background sync. Reads and the API-backed tools work; tools that record something return a clear error, and `skill_rescan` still returns every finding.
 - **Startup advice names the real fix:** it now says `npm rebuild better-sqlite3` (or reinstall with install scripts enabled) and no longer suggests `SKILLSMITH_FORCE_WASM`, which now gives a read-only database.

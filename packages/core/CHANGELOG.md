@@ -4,6 +4,10 @@ All notable changes to `@skillsmith/core` are documented here.
 
 ## [Unreleased]
 
+## v0.15.1
+
+- **Cadence**: Mechanical cadence alignment (no changes since v0.15.0).
+
 ## v0.15.0
 
 - **Fixed**: SMI-7271 -- (#3290 retro) the WASM read-only notice and `DatabaseReadOnlyDriverError`

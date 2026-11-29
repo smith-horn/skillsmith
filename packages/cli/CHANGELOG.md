@@ -4,6 +4,10 @@ All notable changes to `@skillsmith/cli` are documented here.
 
 ## [Unreleased]
 
+## v0.8.18
+
+- **Cadence**: Mechanical cadence alignment (no changes since v0.8.17).
+
 ## v0.8.17
 
 - **Fixed**: SMI-7271 -- (#3290 retro) the read-only notice and the write refusal on the WASM

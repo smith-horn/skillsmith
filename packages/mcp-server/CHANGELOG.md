@@ -4,6 +4,10 @@ All notable changes to `@skillsmith/mcp-server` are documented here.
 
 ## [Unreleased]
 
+## v0.8.2
+
+- **Cadence**: Mechanical cadence alignment (no changes since v0.8.1).
+
 ## v0.8.1
 
 - **Fixed**: SMI-7271 -- (#3290 retro) on the WASM driver, the read-only notice and the error a

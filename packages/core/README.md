@@ -6,13 +6,13 @@ Part of Skillsmith: a registry for sharing, scanning, and tracking agent skills 
 
 ## Contents
 
-- [What's New](#whats-new-in-v0150)
+- [What's New](#whats-new-in-v0151)
 - [Installation](#installation)
 - [Quick Start](#quick-start)
 - [Features](#features)
 - [Exports](#exports)
 
-## What's New in v0.15.0
+## What's New in v0.15.1
 
 - **The WASM SQLite driver never writes the database file (behaviour change):** when `better-sqlite3` can't load, core falls back to sql.js, which now opens a file-backed database read-only. Before, its saves replaced the whole file, which could lose a native Skillsmith process's writes and corrupt the search index (SMI-7260). A first run with no database works in memory. Writes fail with `DatabaseReadOnlyDriverError` (`SKILLSMITH_DB_WASM_READ_ONLY`), and the one-line notice names a fix that suits the installed driver.
 - **Only the native driver declares a database corrupt:** sql.js reports a file it can't read consistently as `DatabaseReadUnstableError` (`SKILLSMITH_DB_READ_UNSTABLE`), never with advice to move the database aside.
