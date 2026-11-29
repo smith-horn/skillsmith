@@ -87,17 +87,38 @@ export const MAX_GROWTH_FRACTION = 1
 /** SMI-7279 D5: refuse a list longer than this (a lost filter returns every registry name). */
 export const MAX_SNAPSHOT_NAMES = 5000
 
-/** Names in the checked-in snapshot; empty when it is missing or unreadable. */
-function readPreviousNames(): string[] {
-  if (!existsSync(SNAPSHOT_PATH)) return []
-  try {
-    const parsed = JSON.parse(readFileSync(SNAPSHOT_PATH, 'utf-8')) as { names?: unknown }
-    return Array.isArray(parsed.names)
-      ? parsed.names.filter((n): n is string => typeof n === 'string')
-      : []
-  } catch {
-    return []
+/**
+ * Names in the snapshot being replaced. A MISSING file is a legitimate first run
+ * (`[]`). A file that is present but unreadable, unparseable or without a string
+ * `names` array THROWS: returning `[]` there would switch both size guards off
+ * on exactly the corrupt input they exist to catch.
+ */
+function readPreviousNames(path: string): string[] {
+  if (!existsSync(path)) return []
+  const fail = (cause: string): never => {
+    throw new Error(`Cannot read the previous typosquat snapshot at ${path}: ${cause}`)
   }
+  let raw: string
+  try {
+    raw = readFileSync(path, 'utf-8')
+  } catch (err) {
+    return fail(`unreadable (${err instanceof Error ? err.message : String(err)})`)
+  }
+  let parsed: { names?: unknown }
+  try {
+    parsed = JSON.parse(raw) as { names?: unknown }
+  } catch (err) {
+    return fail(`not valid JSON (${err instanceof Error ? err.message : String(err)})`)
+  }
+  if (
+    parsed === null ||
+    typeof parsed !== 'object' ||
+    !Array.isArray(parsed.names) ||
+    !parsed.names.every((n) => typeof n === 'string')
+  ) {
+    return fail('`names` is not an array of strings')
+  }
+  return parsed.names as string[]
 }
 
 /**
@@ -146,8 +167,10 @@ export interface GenerateTyposquatSnapshotOptions {
   client?: SupabaseClient
   /** Where to write the snapshot. Default: `SNAPSHOT_PATH`. */
   outputPath?: string
-  /** Names of the list being replaced. Default: read from `outputPath` when it exists. */
+  /** Names of the list being replaced. Default: read from `previousPath`. */
   previousNames?: readonly string[]
+  /** Snapshot file to read the previous names from. Default: `SNAPSHOT_PATH`. */
+  previousPath?: string
   /** Scoped override: pass only when the number of dropped names equals this. */
   allowShrink?: number
   /** Scoped override: pass only when the net growth in names equals this. */
@@ -190,10 +213,14 @@ export async function generateTyposquatSnapshot(
     )
   }
 
-  const problems = checkSnapshotSizeGuards(options.previousNames ?? readPreviousNames(), names, {
-    allowShrink: options.allowShrink,
-    allowGrowth: options.allowGrowth,
-  })
+  const problems = checkSnapshotSizeGuards(
+    options.previousNames ?? readPreviousNames(options.previousPath ?? SNAPSHOT_PATH),
+    names,
+    {
+      allowShrink: options.allowShrink,
+      allowGrowth: options.allowGrowth,
+    }
+  )
   if (problems.length > 0) {
     throw new Error(
       `Refusing to write the typosquat snapshot (SMI-7279):\n  ${problems.join('\n  ')}`

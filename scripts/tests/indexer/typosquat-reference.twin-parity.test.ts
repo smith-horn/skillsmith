@@ -5,6 +5,9 @@
  */
 import { describe, it, expect } from 'vitest'
 import * as nodeTwin from '../../indexer/typosquat-reference.ts'
+import { PINNED_REFERENCE_NAMES as CORE_PINNED } from '../../../packages/core/src/security/scanner/typosquat-reference-list.ts'
+import { PINNED_REFERENCE_NAMES as NODE_MIRROR_PINNED } from '../../indexer/_shared/security-scanner-edge.brand-data.ts'
+import { PINNED_REFERENCE_NAMES as DENO_MIRROR_PINNED } from '../../../supabase/functions/_shared/security-scanner-edge.brand-data.ts'
 import * as denoTwin from '../../../supabase/functions/indexer/typosquat-reference.ts'
 import { HIGH_TRUST_AUTHORS } from '../../indexer/high-trust-authors.ts'
 import {
@@ -122,6 +125,7 @@ describe('typosquat-reference twins: Node vs Deno', () => {
         data: [{ names: ['x'], row_count: '1', matched_repos: VERIFIED_URL_COUNT }],
         error: null,
       },
+      { data: [{ names: [], row_count: 5, matched_repos: VERIFIED_URL_COUNT }], error: null },
       { data: [{ names: ['x'], row_count: 5 }], error: null },
       { data: [{ names: ['x'], row_count: 5, matched_repos: '50' }], error: null },
       { data: [{ names: ['x'], row_count: 5, matched_repos: 44 }], error: null },
@@ -140,5 +144,11 @@ describe('typosquat-reference twins: Node vs Deno', () => {
       expect(a).not.toBe('resolved')
       expect(await run(denoTwin as typeof nodeTwin)).toBe(a)
     }
+  })
+
+  it('core PINNED_REFERENCE_NAMES equals both brand-data mirrors (order included)', () => {
+    expect(CORE_PINNED.length).toBeGreaterThan(0)
+    expect([...NODE_MIRROR_PINNED]).toEqual([...CORE_PINNED])
+    expect([...DENO_MIRROR_PINNED]).toEqual([...CORE_PINNED])
   })
 })

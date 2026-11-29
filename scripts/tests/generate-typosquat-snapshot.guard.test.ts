@@ -5,7 +5,7 @@
  * names: it never touches the network or the shipped asset.
  */
 import { describe, it, expect, beforeEach, afterEach } from 'vitest'
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
 import { generateTyposquatSnapshot } from '../generate-typosquat-snapshot.ts'
@@ -146,6 +146,49 @@ describe('generateTyposquatSnapshot size guards (SMI-7279 D5)', () => {
       generateTyposquatSnapshot({ client, outputPath: out, previousNames: current.slice(1) })
     ).rejects.toThrow(/5,?000/)
     expect(existsSync(out)).toBe(false)
+  })
+
+  describe('the previous snapshot file (a corrupt one must not switch the guards off)', () => {
+    const prev = () => join(dir, 'previous.json')
+
+    it('a missing previous snapshot is a legitimate first run: writes', async () => {
+      const { client, current } = await fixture(50)
+      const res = await generateTyposquatSnapshot({
+        client,
+        outputPath: out,
+        previousPath: prev(),
+      })
+      expect(res.count).toBe(current.length)
+    })
+
+    it('a valid previous snapshot still drives the shrink guard', async () => {
+      const { client, current } = await fixture(200)
+      const { previous } = withExtras(current, 0.06)
+      writeFileSync(prev(), JSON.stringify({ names: previous }))
+      await expect(
+        generateTyposquatSnapshot({ client, outputPath: out, previousPath: prev() })
+      ).rejects.toThrow(/shrink/i)
+    })
+
+    const corrupt: Array<[string, () => void, RegExp]> = [
+      ['unparseable JSON', () => writeFileSync(prev(), '{ not json'), /parse|JSON/i],
+      ['names that is not an array', () => writeFileSync(prev(), '{"names":"x"}'), /names/i],
+      ['names holding a non-string', () => writeFileSync(prev(), '{"names":["a",1]}'), /names/i],
+      ['no names key', () => writeFileSync(prev(), '{}'), /names/i],
+      ['a path that cannot be read as a file', () => mkdirSync(prev()), /read|EISDIR/i],
+    ]
+
+    it.each(corrupt)(
+      'refuses to write when the previous snapshot has %s',
+      async (_what, make, cause) => {
+        const { client } = await fixture(50)
+        make()
+        const attempt = generateTyposquatSnapshot({ client, outputPath: out, previousPath: prev() })
+        await expect(attempt).rejects.toThrow(cause)
+        await expect(attempt).rejects.toThrow(prev())
+        expect(existsSync(out)).toBe(false)
+      }
+    )
   })
 
   it('writes when there is no previous snapshot to compare with', async () => {

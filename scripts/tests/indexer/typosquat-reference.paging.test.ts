@@ -7,6 +7,7 @@ import type { SupabaseClient } from '@supabase/supabase-js'
 import * as nodeTwin from '../../indexer/typosquat-reference.ts'
 import * as denoTwin from '../../../supabase/functions/indexer/typosquat-reference.ts'
 import { HIGH_TRUST_AUTHORS } from '../../indexer/high-trust-authors.ts'
+import { PINNED_REFERENCE_NAMES } from '../../../packages/core/src/security/scanner/typosquat-reference-list.ts'
 import {
   createFakeSkillsClient,
   makeRow,
@@ -143,6 +144,14 @@ describe.each(twins)('typosquat reference builder (%s twin)', (_label, twin) => 
       /row_count/i,
     ],
     [
+      'rows matched but no names (a broken function)',
+      () => ({
+        data: [{ names: [], row_count: 5, matched_repos: VERIFIED_URL_COUNT }],
+        error: null,
+      }),
+      /no names/i,
+    ],
+    [
       'matched_repos missing',
       () => ({ data: [{ names: ['a-name'], row_count: 5 }], error: null }),
       /matched_repos/i,
@@ -256,12 +265,11 @@ describe.each(twins)('typosquat reference builder (%s twin)', (_label, twin) => 
         .filter((l) => l.startsWith('{'))
         .map((l) => JSON.parse(l) as Record<string, unknown>)
       const built = events.find((e) => e.event === 'typosquat_reference_built')
-      // 12 pinned = 4 document names + 8 brand names (PINNED_REFERENCE_NAMES).
       expect(built).toMatchObject({
         names: names!.size,
         high_trust: verifiedSeed().length + 3,
         matched_repos: VERIFIED_URL_COUNT,
-        pinned: 12,
+        pinned: PINNED_REFERENCE_NAMES.length,
       })
       expect(typeof built?.stars).toBe('number')
     })

@@ -225,6 +225,11 @@ async function fetchHighTrustNames(sb: any): Promise<{ names: string[]; matchedR
   if (row.row_count === 0) {
     throw new Error(`${label}: row_count is 0 — no verified-repo rows matched`)
   }
+  if (row.names.length === 0) {
+    throw new Error(
+      `${label}: row_count is ${row.row_count} but names is empty — no names returned`
+    )
+  }
   if (typeof row.matched_repos !== 'number') {
     throw new Error(`${label}: matched_repos is not a number`)
   }

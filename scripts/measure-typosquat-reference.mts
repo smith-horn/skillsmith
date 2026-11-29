@@ -51,24 +51,27 @@ const VERIFIED = new Set(
   HIGH_TRUST_AUTHORS.map((a) => `https://github.com/${a.owner}/${a.repo}`.toLowerCase())
 )
 
-/** Every `skills` row, keyset-paged, checked against the exact count. */
+/**
+ * Every `skills` row, keyset-paged, checked against the exact count. The count
+ * is its own head request: combined with the first page, an exact count over
+ * the whole table sits close to PostgREST's 8 s statement timeout.
+ */
 async function readRegistry(sb: SupabaseClient): Promise<Row[]> {
+  const head = await sb.from('skills').select('id', { count: 'exact', head: true })
+  if (head.error) throw new Error(`registry count: ${head.error.message}`)
+  if (typeof head.count !== 'number') throw new Error('registry count: no exact count returned')
+  const expected = head.count
   const rows: Row[] = []
   let last = ''
-  let expected = 0
-  for (let page = 0; ; page++) {
+  for (;;) {
     let q = sb
       .from('skills')
-      .select('id, name, repo_url', page === 0 ? { count: 'exact' } : undefined)
+      .select('id, name, repo_url')
       .order('id', { ascending: true })
       .limit(PAGE)
     if (last) q = q.gt('id', last)
     const r = await q
     if (r.error) throw new Error(`registry read: ${r.error.message}`)
-    if (page === 0) {
-      if (typeof r.count !== 'number') throw new Error('registry read: no exact count returned')
-      expected = r.count
-    }
     const data = (r.data ?? []) as Row[]
     if (data.length === 0) break
     rows.push(...data)
