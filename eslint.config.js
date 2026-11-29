@@ -90,6 +90,23 @@ const tsConfig = tseslint.config(
     },
   },
   {
+    // SMI-7282: the MCP server speaks JSON-RPC on stdout, so a console method
+    // that writes there (log, info, debug, dir, table, ...) corrupts the
+    // protocol stream. stdout-guard.ts redirects them at runtime; this rule
+    // keeps new ones from being written. Use console.error/warn or the core
+    // logger. The webhook servers are standalone HTTP entry points, where
+    // stdout is fine.
+    files: ['packages/mcp-server/src/**/*.ts'],
+    ignores: [
+      'packages/mcp-server/src/**/*.test.ts',
+      'packages/mcp-server/src/**/__tests__/**',
+      'packages/mcp-server/src/webhooks/**',
+    ],
+    rules: {
+      'no-console': ['error', { allow: ['error', 'warn'] }],
+    },
+  },
+  {
     // SMI-5615 (F4): `packages/core/src/logging/**` and
     // `packages/core/src/telemetry/**` intentionally form a one-directional
     // dependency (telemetry -> logging, via `logging/context.ts`). A
