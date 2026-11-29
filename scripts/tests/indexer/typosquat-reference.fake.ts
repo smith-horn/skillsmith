@@ -3,9 +3,9 @@
  * typosquat reference-list builders use, shared by the paging and twin-parity
  * tests.
  *
- * It models the two properties that matter for the defect: PostgREST's
- * `max_rows` cap (default 1000) on every reply, and `count: 'exact'` reporting
- * the filtered row count BEFORE the cap. It supports both request shapes: the
+ * It models PostgREST's `max_rows` cap (default 1000) on every reply. It
+ * records every request, including whether it asked for `count: 'exact'`
+ * (`countExact`), but reports no count: the builders must not need one. It supports both request shapes: the
  * pre-fix thenable `.select().in()` and the paged
  * `.select().ilike().order().gt().limit()` chain, so a test against the
  * unfixed code reaches its real assertion instead of failing in the fake.
@@ -60,8 +60,6 @@ export interface FakeOptions {
   errorOn?: (req: RecordedRequest) => string | null
   /** Return a message to make this request reject (a thrown network failure). */
   throwOn?: (req: RecordedRequest) => string | null
-  /** Replace the exact count reported for a request. */
-  countOverride?: (req: RecordedRequest, trueCount: number) => number | undefined
 }
 
 export interface FakeClient {
@@ -121,7 +119,7 @@ export function createFakeSkillsClient(
     const thrown = options.throwOn?.(req)
     if (thrown) return Promise.reject(new Error(thrown))
     const errored = options.errorOn?.(req)
-    if (errored) return Promise.resolve({ data: null, error: { message: errored }, count: null })
+    if (errored) return Promise.resolve({ data: null, error: { message: errored } })
     let out = rows.filter((r) => preds.every((p) => p(r)))
     for (const o of [...req.orders].reverse()) {
       out = [...out].sort((a, b) => {
@@ -134,13 +132,10 @@ export function createFakeSkillsClient(
         return o.ascending ? c : -c
       })
     }
-    const trueCount = out.length
-    const reported = options.countOverride?.(req, trueCount) ?? trueCount
     const cap = Math.min(req.limit ?? Infinity, maxRows)
     return Promise.resolve({
       data: out.slice(0, cap) as unknown[],
       error: null,
-      count: req.countExact ? reported : null,
     })
   }
 

@@ -151,4 +151,16 @@ describe('typosquat-reference twins: Node vs Deno', () => {
     expect([...NODE_MIRROR_PINNED]).toEqual([...CORE_PINNED])
     expect([...DENO_MIRROR_PINNED]).toEqual([...CORE_PINNED])
   })
+
+  it('reject an empty stars source with the same message', async () => {
+    const rows = () => [...verifiedSeed(), makeRow(1, { quarantined: true })]
+    const run = (twin: typeof nodeTwin) =>
+      twin.fetchTyposquatReferenceSet(createFakeSkillsClient(rows()).client).then(
+        () => 'resolved',
+        (e: Error) => e.message
+      )
+    const a = await run(nodeTwin)
+    expect(a).not.toBe('resolved')
+    expect(await run(denoTwin as typeof nodeTwin)).toBe(a)
+  })
 })

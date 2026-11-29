@@ -49,7 +49,7 @@ describe.each(twins)('typosquat reference builder (%s twin)', (_label, twin) => 
   // ---- high-trust source: ONE rpc call, never paged, never post-filtered ----
 
   it('takes the high-trust names from the rpc reply, not from table reads', async () => {
-    const { run, fake } = build([makeRow(1, { installable: false })], {
+    const { run, fake } = build([makeRow(1)], {
       rpcReply: () => ({
         data: [
           {
@@ -258,6 +258,18 @@ describe.each(twins)('typosquat reference builder (%s twin)', (_label, twin) => 
     const { run } = build([...hog, ...rest], { maxRows: 300 })
     const names = await run()
     expect([...names].filter((n) => n.startsWith('short-rest-')).length).toBe(195)
+  })
+
+  it('throws when the stars query matches nothing (an empty FIRST page)', async () => {
+    // Every row is excluded from the stars source: quarantined or not installable.
+    const { run } = build([makeRow(1, { quarantined: true }), makeRow(2, { installable: false })])
+    await expect(run()).rejects.toThrow(/top starred.*no rows returned/i)
+  })
+
+  it('an empty page AFTER some rows is a normal end of the stars read', async () => {
+    const { run, fake } = build([makeRow(1, { name: 'only-starred', stars: 9 })])
+    expect((await run()).has('only-starred')).toBe(true)
+    expect(fake.requests.filter((r) => r.source === 'stars')).toHaveLength(2)
   })
 
   it('throws when the stars source cannot fill 200 names within the page ceiling', async () => {

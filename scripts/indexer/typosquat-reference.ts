@@ -144,7 +144,7 @@ export function capPerRepository<
 
 /**
  * Keyset-page one query to completion. Throws on an error reply and on the page
- * ceiling — never returns a partial read. `isDone` lets the stars source stop
+ * ceiling, and on an empty first page — never returns a partial read. `isDone` lets the stars source stop
  * once it has what it needs.
  *
  * Deliberately NO exact count. Keyset paging (`gt` the last row's key, `limit`
@@ -170,7 +170,15 @@ async function readPages<T extends IdRow>(opts: {
     const res: PageResult<T> = await opts.fetchPage(after)
     if (res.error) throw new Error(`${opts.label}: ${res.error.message}`)
     const data = res.data ?? []
-    if (data.length === 0) return rows
+    if (data.length === 0) {
+      // An empty FIRST page is a broken filter, not an empty registry: throw, so the
+      // stars source can't silently vanish from every run. An empty page after
+      // some rows is the normal end of the read.
+      if (page === 0) {
+        throw new Error(`${opts.label}: no rows returned — the stars query matched nothing`)
+      }
+      return rows
+    }
     rows.push(...data)
     after = data[data.length - 1]
     if (opts.isDone?.(rows)) return rows
