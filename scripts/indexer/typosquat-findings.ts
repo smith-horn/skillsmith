@@ -20,6 +20,7 @@
  */
 
 import type { SecurityFinding } from './_shared/security-scanner-edge.ts'
+import { isHighTrustRepository } from './high-trust-authors.ts'
 import {
   detectTyposquat,
   resolveTyposquatEnforcementMode,
@@ -43,10 +44,15 @@ import {
  */
 export function buildTyposquatFindings(
   candidateName: string | null | undefined,
-  referenceNames: ReadonlySet<string> | undefined
+  referenceNames: ReadonlySet<string> | undefined,
+  // SMI-7279 D3: the candidate's verified (owner, repo), when the caller knows
+  // it. A skill from a verified repo is exempt, exactly as `scanSkillBundle`
+  // exempts it on the discovery path.
+  source?: { owner: string; repo: string }
 ): SecurityFinding[] {
   if (!candidateName || !candidateName.trim()) return []
   if (!referenceNames || referenceNames.size === 0) return []
+  if (source && isHighTrustRepository(source.owner, source.repo)) return []
 
   return detectTyposquat(
     candidateName,
