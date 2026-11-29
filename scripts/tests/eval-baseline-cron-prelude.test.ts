@@ -61,7 +61,8 @@ describe('eval-baseline-cron.sh EVAL_PRELUDE (SMI-7159)', () => {
   })
 
   it('builds through turbo, and every turbo build excludes the website', () => {
-    const turboBuilds = commands.filter((c) => /\bturbo run build\b/.test(c))
+    // Turbo 2 accepts both `turbo run build` and the `turbo build` shorthand.
+    const turboBuilds = commands.filter((c) => /\bturbo\s+(run\s+)?build\b/.test(c))
     expect(turboBuilds.length).toBeGreaterThan(0)
     for (const cmd of turboBuilds) {
       expect(cmd.split(/\s+/), `"${cmd}" would build @skillsmith/website`).toContain(WEBSITE_FILTER)
@@ -70,10 +71,21 @@ describe('eval-baseline-cron.sh EVAL_PRELUDE (SMI-7159)', () => {
 
   it('has no other route that builds the whole workspace', () => {
     for (const cmd of commands) {
-      // Root "build" runs an unfiltered `turbo run build`, with or without args.
-      expect(cmd, `"${cmd}" runs the root build, which includes the website`).not.toMatch(
-        /^npm run build(\s|$)/
-      )
+      // Root "build" runs an unfiltered `turbo run build`, with or without args,
+      // however npm is spelled (`run`/`run-script`, flags before the name).
+      expect(
+        npmRunScriptName(cmd),
+        `"${cmd}" runs the root build, which includes the website`
+      ).not.toBe('build')
     }
   })
 })
+
+/** The script name an `npm run`/`npm run-script` command runs, or null. */
+function npmRunScriptName(cmd: string): string | null {
+  const tokens = cmd.split(/\s+/)
+  if (tokens[0] !== 'npm') return null
+  const runAt = tokens.findIndex((t) => t === 'run' || t === 'run-script')
+  if (runAt < 0) return null
+  return tokens.slice(runAt + 1).find((t) => !t.startsWith('-')) ?? null
+}
