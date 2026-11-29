@@ -10,6 +10,14 @@ All notable changes to `@skillsmith/core` are documented here.
   `@skillsmith/core/stdio/install` runs it on import; a server imports it first, before any other
   module.
 
+- **Feature**: SMI-7279 -- `PINNED_REFERENCE_NAMES` is exported from the security scanner, and
+  `buildTyposquatReferenceList` accepts a `pinnedNames` option. Twelve well-known names that no
+  registry query can be relied on to return (`docx`, `pdf`, `pptx`, `xlsx`, and the brands `github`,
+  `slack`, `discord`, `openai`, `notion`, `stripe`, `supabase`, `1password`) are always in the
+  typosquat reference list, so near-copies and lookalike-character copies of them are flagged.
+  The brands are pinned rather than added to `BRAND_ALIASES`, which the decoy-misdirection check
+  also reads; `BRAND_ALIASES` is unchanged.
+
 ## v0.15.0
 
 - **Fixed**: SMI-7271 -- (#3290 retro) the WASM read-only notice and `DatabaseReadOnlyDriverError`

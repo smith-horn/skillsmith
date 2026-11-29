@@ -13,6 +13,8 @@
 import { describe, it, expect, beforeEach } from 'vitest'
 import { SecurityScanner } from '../../src/security/index.js'
 import type { SecurityFinding } from '../../src/security/scanner/types.js'
+import { BRAND_CANONICAL_DOMAINS } from '../../src/security/scanner/SecurityScanner.decoy.js'
+import { BRAND_ALIASES } from '../../src/security/scanner/typosquat.js'
 
 const dm = (fs: SecurityFinding[]) => fs.filter((f) => f.type === 'decoy_misdirection')
 
@@ -152,5 +154,15 @@ describe('SMI-6033 Wave 4 decoy/misdirection URL-target heuristic', () => {
         expect(finding.severity).not.toBe('critical')
       }
     }
+  })
+})
+
+// SMI-7279: the decoy detector reads BRAND_ALIASES keys and looks each one up in
+// BRAND_CANONICAL_DOMAINS. A key with no domain entry fails safe to an empty list,
+// so adding a brand alias without its domains silently widens this detector.
+// Pin the two key sets equal so that change can't land unnoticed.
+describe('BRAND_ALIASES and BRAND_CANONICAL_DOMAINS share one key set (SMI-7279)', () => {
+  it('has a canonical-domain entry for every brand alias, and no extras', () => {
+    expect(Object.keys(BRAND_CANONICAL_DOMAINS).sort()).toEqual(Object.keys(BRAND_ALIASES).sort())
   })
 })

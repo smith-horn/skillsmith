@@ -33,11 +33,13 @@ const REFERENCE_NAMES: ReadonlySet<string> = new Set(['anthropic', 'skillsmith']
  * (none, for the benign content below) plus the typosquat findings under test.
  */
 async function typosquatFindingsViaScanSkillBundle(
-  candidateName: string
+  candidateName: string,
+  owner = 'acme',
+  repo = 'repo'
 ): Promise<unknown[] | undefined> {
   const result = await scanSkillBundle(
-    'acme',
-    'repo',
+    owner,
+    repo,
     'main',
     'skills/thing',
     '# A perfectly ordinary skill\n\nIt does ordinary things.\n',
@@ -71,6 +73,20 @@ describe('typosquat finding mapping: scanSkillBundle (discovery) <-> buildTyposq
       bundle,
       'the two typosquat finding mappings have drifted — see typosquat-findings.ts header'
     ).toEqual(helper)
+  })
+
+  // SMI-7279 D3: a skill from a verified (owner, repo) is exempt on BOTH paths,
+  // so the stale-quarantine recheck never re-flags what discovery exempted.
+  it('a verified-repo candidate gets no typosquat findings on either path', async () => {
+    const candidate = 'anthropc' // fires the detector from an unverified repo (case above)
+    expect(buildTyposquatFindings(candidate, REFERENCE_NAMES)).not.toEqual([])
+
+    expect(
+      buildTyposquatFindings(candidate, REFERENCE_NAMES, { owner: 'anthropics', repo: 'skills' })
+    ).toEqual([])
+    expect(
+      await typosquatFindingsViaScanSkillBundle(candidate, 'anthropics', 'skills')
+    ).toBeUndefined()
   })
 
   it('a benign candidate produces no findings on either path', async () => {

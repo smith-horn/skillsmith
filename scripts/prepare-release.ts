@@ -207,6 +207,8 @@ async function main(): Promise<void> {
     allowDowngrade,
     check,
     noTyposquatSnapshot,
+    allowShrink,
+    allowGrowth,
   } = options
 
   // Step 0: Branch guard (skip in --check mode — audit is safe on any branch)
@@ -343,7 +345,11 @@ async function main(): Promise<void> {
   // HARD-FAILS the release if the checked-in asset is empty/missing/stale
   // (shipping an empty snapshot silently disables skill_validate's and
   // skill_rescan's typosquat checks, which is how it originally shipped).
-  const snapshot = await ensureTyposquatSnapshot({ skip: noTyposquatSnapshot })
+  const snapshot = await ensureTyposquatSnapshot({
+    skip: noTyposquatSnapshot,
+    allowShrink,
+    allowGrowth,
+  })
   for (const line of snapshot.log) console.log(line)
 
   // SMI-5663: combine every non-plan-derived file this run touched — README
