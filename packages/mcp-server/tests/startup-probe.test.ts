@@ -239,7 +239,10 @@ describe.skipIf(skipInPrePush)('SMI-5009 startup probe — integration (spawn)',
         HOME: homeDir,
         SKILLSMITH_SKIP_SKILL_INSTALL: '1',
         SKILLSMITH_AUTO_UPDATE_CHECK: 'false',
+        // SMI-7299: tier-1 auto-install writes skills and .skillsmith/manifest.json relative to cwd.
+        SKILLSMITH_TIER1_AUTOINSTALL_DISABLE: '1',
       },
+      cwd: homeDir,
       stdio: ['ignore', 'pipe', 'pipe'],
     })
 
