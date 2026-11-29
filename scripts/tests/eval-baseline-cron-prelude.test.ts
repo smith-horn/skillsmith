@@ -73,6 +73,22 @@ describe('eval-baseline-cron.sh EVAL_PRELUDE (SMI-7159)', () => {
     }
   })
 
+  it('is exactly the expected command sequence', () => {
+    // Pinned in full (owner decision, final review round): any extra command can
+    // change what BUILD_CMD does without touching it, e.g.
+    // `TURBO_BINARY_PATH=/bin/true`, a PATH or cd change, or npm config. Editing
+    // the prelude means updating this list; the assertions below say why a
+    // given edit is dangerous.
+    expect(commands).toEqual([
+      'set -e',
+      'cd /app',
+      'npm ci',
+      'npm rebuild better-sqlite3 onnxruntime-node esbuild hnswlib-node --ignore-scripts=false',
+      BUILD_CMD,
+      'bash scripts/lib/check-dist-fresh.sh --write-sentinel',
+    ])
+  })
+
   it('builds through exactly one turbo command, with the website excluded', () => {
     const turbo = commands.filter((c) => /turbo/.test(c))
     expect(turbo).toEqual([BUILD_CMD])
