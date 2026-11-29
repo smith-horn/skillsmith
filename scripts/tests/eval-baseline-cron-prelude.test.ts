@@ -4,12 +4,15 @@
  * container hits the SMI-6426 EXDEV failure, which kills the run before the
  * eval starts.
  *
- * The original skip (`npm run build -- --filter=!@skillsmith/website`) was
- * silently dead: the root "build" script is compound
- * (`turbo run build && bash ...`), and npm appends `--` arguments to the end of
- * the whole script string, so the filter reached the trailing command instead
- * of turbo. These tests pin the property that matters — every build invocation
- * in the prelude actually hands the filter to turbo — not the exact command text.
+ * The original skip (`npm run build -- --filter=!@skillsmith/website`) never
+ * reached turbo: the root "build" script is compound (`turbo run build && bash
+ * ...`), and npm appends `--` arguments to the end of the whole script string.
+ *
+ * Approximate shell parsing proved unreliable in review (quoted `sh -c`,
+ * redirections and pipes each let the filter text sit beside turbo without
+ * reaching it). So the prelude is restricted to an alphabet in which splitting
+ * on `;` and `&&` IS the shell's own command split, and the one build command
+ * must be exactly BUILD_CMD.
  */
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
@@ -18,7 +21,7 @@ import { describe, expect, it } from 'vitest'
 const REPO_ROOT = resolve(__dirname, '..', '..')
 const CRON_SCRIPT = resolve(REPO_ROOT, 'scripts', 'eval-baseline-cron.sh')
 const ROOT_PKG = resolve(REPO_ROOT, 'package.json')
-const WEBSITE_FILTER = '--filter=!@skillsmith/website'
+const BUILD_CMD = 'npx --no-install turbo run build --filter=!@skillsmith/website'
 
 function readPrelude(): string {
   const src = readFileSync(CRON_SCRIPT, 'utf8')
@@ -27,10 +30,10 @@ function readPrelude(): string {
   return match[1]
 }
 
-/** Split a prelude into simple commands on top-level `;`, `&&` and `||`. */
+/** Split on `;` and `&&`. Exact only for preludes that pass the alphabet check. */
 function simpleCommands(prelude: string): string[] {
   return prelude
-    .split(/;|&&|\|\|/)
+    .split(/;|&&/)
     .map((c) => c.trim())
     .filter((c) => c.length > 0)
 }
@@ -38,12 +41,22 @@ function simpleCommands(prelude: string): string[] {
 const rootScripts: Record<string, string> = JSON.parse(readFileSync(ROOT_PKG, 'utf8')).scripts
 
 describe('eval-baseline-cron.sh EVAL_PRELUDE (SMI-7159)', () => {
-  const commands = simpleCommands(readPrelude())
+  const prelude = readPrelude()
+  const commands = simpleCommands(prelude)
 
   it('parses into commands, including the npm ci step (instrument check)', () => {
     // Presence control: if extraction broke, the assertions below would pass on
     // an empty list and prove nothing.
     expect(commands).toContain('npm ci')
+  })
+
+  it('uses only an alphabet with no quoting, redirection, pipes or expansion', () => {
+    // ASCII words plus the separators `;` and `&&`. No quotes, `\`, `$`, `` ` ``,
+    // `<`, `>`, `|`, `(`, `)`, `{`, `}`, `*`, `?`, newline or non-ASCII
+    // lookalikes, so the split above matches how the shell reads it.
+    expect(prelude).toMatch(/^[A-Za-z0-9 _./=@!;&-]+$/)
+    // `&` only as `&&`: a lone `&` backgrounds a command.
+    expect(prelude.replace(/&&/g, '')).not.toContain('&')
   })
 
   it('never passes `--` arguments to a compound root npm script', () => {
@@ -60,79 +73,21 @@ describe('eval-baseline-cron.sh EVAL_PRELUDE (SMI-7159)', () => {
     }
   })
 
-  it('contains only plain words, so splitting on whitespace yields the real argv', () => {
-    // Quotes, escapes, expansions and command substitution would let text that
-    // looks like an argument belong to a different command (e.g.
-    // `sh -c "turbo run build" --filter=...`). Ban them so the checks below see
-    // exactly what the shell passes.
-    expect(readPrelude()).not.toMatch(/["\\`$]/)
+  it('builds through exactly one turbo command, with the website excluded', () => {
+    const turbo = commands.filter((c) => /turbo/.test(c))
+    expect(turbo).toEqual([BUILD_CMD])
   })
 
-  it('every turbo build is a direct turbo call carrying only the website exclusion', () => {
-    const turboMentions = commands.filter((c) => /\bturbo\b/.test(c))
-    const builds: string[][] = []
-    for (const cmd of turboMentions) {
-      const argv = turboArgv(cmd)
-      // `sh -c`, `eval`, `echo` and friends: turbo named, but not what runs.
-      expect(argv, `"${cmd}" mentions turbo but does not invoke it directly`).not.toBeNull()
-      if (argv && isBuild(argv)) builds.push(argv)
-    }
-    expect(builds.length).toBeGreaterThan(0)
-    for (const argv of builds) {
-      // Exactly one filter, the exclusion: an extra include filter could bring
-      // the website back into scope.
-      expect(turboFilters(argv), `turbo ${argv.join(' ')} would build @skillsmith/website`).toEqual(
-        [WEBSITE_FILTER]
+  it('has no other command that builds, or that touches the website', () => {
+    for (const cmd of commands) {
+      if (cmd === BUILD_CMD) continue
+      // `npm rebuild` (native modules) is a different word and stays allowed.
+      expect(cmd.split(' '), `"${cmd}" runs a build outside BUILD_CMD`).not.toContain('build')
+      expect(cmd, `"${cmd}" touches the website`).not.toMatch(/website|astro/i)
+      // Any npm script invocation of the root build, however spelled.
+      expect(cmd, `"${cmd}" runs an npm build script`).not.toMatch(
+        /^npm\b.*\brun(-script)?\b.*\bbuild\b/
       )
     }
   })
-
-  it('has no other route that builds the whole workspace', () => {
-    for (const cmd of commands) {
-      // Root "build" runs an unfiltered `turbo run build`, with or without args,
-      // however npm is spelled (`run`/`run-script`, flags before the name).
-      expect(
-        npmRunScriptName(cmd),
-        `"${cmd}" runs the root build, which includes the website`
-      ).not.toBe('build')
-    }
-  })
 })
-
-/** Turbo's own arguments when `cmd` runs turbo directly (`turbo …` or `npx [flags] turbo …`), else null. */
-function turboArgv(cmd: string): string[] | null {
-  const tokens = cmd.split(/\s+/)
-  if (tokens[0] === 'turbo') return tokens.slice(1)
-  if (tokens[0] !== 'npx') return null
-  const at = tokens.findIndex((t, i) => i > 0 && !t.startsWith('-'))
-  return at > 0 && tokens[at] === 'turbo' ? tokens.slice(at + 1) : null
-}
-
-/** True when turbo's arguments run the build task (`build`, or `run … build …`). */
-function isBuild(argv: string[]): boolean {
-  // Drop flags, and the value after a space-separated `--filter`/`-F`.
-  const positional = argv.filter(
-    (t, i) => !t.startsWith('-') && argv[i - 1] !== '--filter' && argv[i - 1] !== '-F'
-  )
-  return positional[0] === 'build' || (positional[0] === 'run' && positional.includes('build'))
-}
-
-/** Every filter turbo receives, normalised to `--filter=<value>`. */
-function turboFilters(argv: string[]): string[] {
-  const out: string[] = []
-  argv.forEach((t, i) => {
-    if (t.startsWith('--filter=')) out.push(t)
-    else if (t === '--filter' || t === '-F') out.push(`--filter=${argv[i + 1] ?? ''}`)
-    else if (t.startsWith('-F')) out.push(`--filter=${t.slice(2)}`)
-  })
-  return out
-}
-
-/** The script name an `npm run`/`npm run-script` command runs, or null. */
-function npmRunScriptName(cmd: string): string | null {
-  const tokens = cmd.split(/\s+/)
-  if (tokens[0] !== 'npm') return null
-  const runAt = tokens.findIndex((t) => t === 'run' || t === 'run-script')
-  if (runAt < 0) return null
-  return tokens.slice(runAt + 1).find((t) => !t.startsWith('-')) ?? null
-}
