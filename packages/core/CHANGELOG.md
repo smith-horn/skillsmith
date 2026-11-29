@@ -4,6 +4,12 @@ All notable changes to `@skillsmith/core` are documented here.
 
 ## [Unreleased]
 
+- **Added**: SMI-7282 -- `@skillsmith/core/stdio` exports `installStdoutGuard()`, which points
+  every console method Node writes to stdout (`log`, `info`, `debug`, `dir`, `table`, `count`,
+  `group`, `time`, ...) at stderr, so a stdio MCP server's stdout carries only JSON-RPC.
+  `@skillsmith/core/stdio/install` runs it on import; a server imports it first, before any other
+  module.
+
 - **Feature**: SMI-7279 -- `PINNED_REFERENCE_NAMES` is exported from the security scanner, and
   `buildTyposquatReferenceList` accepts a `pinnedNames` option. Twelve well-known names that no
   registry query can be relied on to return (`docx`, `pdf`, `pptx`, `xlsx`, and the brands `github`,

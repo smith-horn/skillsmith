@@ -327,7 +327,7 @@ export async function createToolContextAsync(
         debug: options.backgroundSyncConfig?.debug ?? false,
         onSyncComplete: (result: SyncResult) => {
           if (options.backgroundSyncConfig?.debug) {
-            console.log(
+            console.error(
               `[skillsmith] Background sync complete: ${result.skillsAdded} added, ${result.skillsUpdated} updated`
             )
           }
@@ -357,7 +357,7 @@ export async function createToolContextAsync(
     })
 
     if (options.llmFailoverConfig?.debug) {
-      console.log('[skillsmith] LLM failover chain initialized')
+      console.error('[skillsmith] LLM failover chain initialized')
     }
   }
 

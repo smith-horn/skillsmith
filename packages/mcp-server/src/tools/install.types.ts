@@ -7,8 +7,11 @@ import { z } from 'zod'
 import type { ScanReport, ScannerOptions } from '@skillsmith/core'
 import type { TrustTier } from '@skillsmith/core'
 import { CLIENT_IDS, getCanonicalInstallPath, type ClientId } from '@skillsmith/core/install'
+import { createLogger } from '@skillsmith/core/logging'
 import * as path from 'path'
 import * as os from 'os'
+
+const installLogger = createLogger('mcp')
 
 /**
  * SMI-5982 (Wave 6) audit finding: `client`/`alsoLink` below used to hardcode
@@ -57,9 +60,11 @@ export function validateTrustTier(value: string | null | undefined): TrustTier {
   const normalized = value.toLowerCase() as TrustTier
   if (!VALID_TRUST_TIERS.includes(normalized)) return 'unknown'
 
-  // SMI-1533: Log warning for 'verified' tier until PKI is implemented
+  // SMI-1533: Log warning for 'verified' tier until PKI is implemented.
+  // SMI-7282: through the disk logger, never console.debug, which writes to
+  // stdout and corrupted the MCP JSON-RPC stream on every verified install.
   if (normalized === 'verified') {
-    console.debug(
+    installLogger.debug(
       '[install] Trust tier "verified" accepted from registry. ' +
         'Note: Cryptographic signature verification not yet implemented.'
     )
