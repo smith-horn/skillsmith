@@ -48,7 +48,7 @@
  *   varlock run -- npx tsx scripts/generate-typosquat-snapshot.ts [--output <path>] [--allow-shrink=N] [--allow-growth=N]
  */
 
-import { existsSync, readFileSync, writeFileSync } from 'fs'
+import { readFileSync, writeFileSync } from 'fs'
 import { join, dirname } from 'path'
 import { fileURLToPath } from 'url'
 import { createClient, type SupabaseClient } from '@supabase/supabase-js'
@@ -94,7 +94,6 @@ export const MAX_SNAPSHOT_NAMES = 5000
  * on exactly the corrupt input they exist to catch.
  */
 function readPreviousNames(path: string): string[] {
-  if (!existsSync(path)) return []
   const fail = (cause: string): never => {
     throw new Error(`Cannot read the previous typosquat snapshot at ${path}: ${cause}`)
   }
@@ -102,6 +101,9 @@ function readPreviousNames(path: string): string[] {
   try {
     raw = readFileSync(path, 'utf-8')
   } catch (err) {
+    // Only "no such file" is a first run. existsSync() would also report false
+    // for a permission error on the path, which must not switch the guards off.
+    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') return []
     return fail(`unreadable (${err instanceof Error ? err.message : String(err)})`)
   }
   let parsed: { names?: unknown }
