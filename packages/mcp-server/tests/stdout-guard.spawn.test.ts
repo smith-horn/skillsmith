@@ -109,7 +109,11 @@ describe.skipIf(skipInPrePush)('SMI-7282 stdout guard (spawn)', () => {
         SKILLSMITH_SKIP_SKILL_INSTALL: '1',
         SKILLSMITH_AUTO_UPDATE_CHECK: 'false',
         SKILLSMITH_TEST_CONSOLE_PROBE: '1',
+        // SMI-7299: tier-1 auto-install writes skills and .skillsmith/manifest.json
+        // relative to cwd; keep it off, and run in the isolated home regardless.
+        SKILLSMITH_TIER1_AUTOINSTALL_DISABLE: '1',
       },
+      cwd: homeDir,
       stdio: ['pipe', 'pipe', 'pipe'],
     })
 
