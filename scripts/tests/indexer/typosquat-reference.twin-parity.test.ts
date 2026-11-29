@@ -189,4 +189,31 @@ describe('typosquat-reference twins: Node vs Deno', () => {
       expect(await run(denoTwin as typeof nodeTwin)).toBe(a)
     }
   })
+
+  it('reject a page-3 stars page with no data array with the same message', async () => {
+    const rows = () => [
+      ...verifiedSeed(),
+      ...Array.from({ length: 2500 }, (_, i) =>
+        makeRow(i, { name: 'par3-hog-' + i, repo_url: 'https://github.com/par3/hog', stars: 500 })
+      ),
+    ]
+    for (const data of [null, undefined]) {
+      const run = (twin: typeof nodeTwin) => {
+        let seen = 0
+        return twin
+          .fetchTyposquatReferenceSet(
+            createFakeSkillsClient(rows(), {
+              dataOn: (r) => (r.source === 'stars' && ++seen === 3 ? { data } : null),
+            }).client
+          )
+          .then(
+            () => 'resolved',
+            (e: Error) => e.message
+          )
+      }
+      const a = await run(nodeTwin)
+      expect(a).toMatch(/page 3 returned no data array/)
+      expect(await run(denoTwin as typeof nodeTwin)).toBe(a)
+    }
+  })
 })

@@ -303,6 +303,41 @@ describe.each(twins)('typosquat reference builder (%s twin)', (_label, twin) => 
       await expect(run()).rejects.toThrow(/no data array/i)
     })
 
+    // Page 3 of a read that needs 3 pages: 2,500 rows from ONE repo cap at 5 names,
+    // so the 200-name target is never reached before the data runs out.
+    const threePages = () =>
+      Array.from({ length: 2500 }, (_, i) =>
+        makeRow(i, { name: 'p3-hog-' + i, repo_url: 'https://github.com/p3/hog', stars: 500 })
+      )
+    const nthStarsPage = (n: number, data: unknown) => {
+      let seen = 0
+      return (r: { source: string }) => (r.source === 'stars' && ++seen === n ? { data } : null)
+    }
+
+    it.each([
+      ['null', null],
+      ['undefined', undefined],
+    ])('page 3 data: %s throws naming page 3', async (_what, data) => {
+      const { run, fake } = build(threePages(), { dataOn: nthStarsPage(3, data) })
+      await expect(run()).rejects.toThrow(/page 3 returned no data array/i)
+      expect(fake.requests.filter((r) => r.source === 'stars')).toHaveLength(3)
+    })
+
+    it('Safe wrapper: a page-3 null emits typosquat_reference_failed and returns undefined', async () => {
+      const err = vi.spyOn(console, 'error').mockImplementation(() => {})
+      vi.spyOn(console, 'warn').mockImplementation(() => {})
+      const fake = createFakeSkillsClient([...verifiedSeed(), ...threePages()], {
+        dataOn: nthStarsPage(3, null),
+      })
+      expect(await twin.fetchTyposquatReferenceSetSafe(fake.client)).toBeUndefined()
+      const failed = err.mock.calls
+        .map((c) => String(c[0]))
+        .filter((l) => l.startsWith('{'))
+        .map((l) => JSON.parse(l) as Record<string, unknown>)
+        .find((e) => e.event === 'typosquat_reference_failed')
+      expect(String(failed?.reason)).toMatch(/page 3 returned no data array/)
+    })
+
     it('Safe wrapper: a later-page null emits typosquat_reference_failed and returns undefined', async () => {
       const err = vi.spyOn(console, 'error').mockImplementation(() => {})
       vi.spyOn(console, 'warn').mockImplementation(() => {})
