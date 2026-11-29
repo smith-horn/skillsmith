@@ -21,27 +21,75 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const REPO_ROOT = path.resolve(__dirname, '..', '..', '..')
 const PKG_DIR = path.join(REPO_ROOT, 'packages', 'mcp-server')
 const DIST_ENTRY = path.join(PKG_DIR, 'dist', 'src', 'index.js')
+const CORE_GUARD = path.join(
+  REPO_ROOT,
+  'packages',
+  'core',
+  'dist',
+  'src',
+  'stdio',
+  'stdout-guard.install.js'
+)
 const PROBE_MARKERS = ['log', 'info', 'debug', 'dir'].map((m) => `SMI7282-PROBE-${m}`)
 
+/** Whether a built server entry loads the stdout guard. */
+function entryLoadsGuard(entrySource: string): boolean {
+  return /^import ['"]@skillsmith\/core\/stdio\/install['"]/m.test(entrySource)
+}
+
+/**
+ * SMI-7299: a dist built before the guard existed is stale, not broken. Without
+ * this, a stale dist made the spawn test time out waiting for probe output,
+ * which reads as a failed guard.
+ */
+function distState(): 'absent' | 'stale' | 'fresh' {
+  if (!existsSync(DIST_ENTRY)) return 'absent'
+  const fresh = entryLoadsGuard(readFileSync(DIST_ENTRY, 'utf8')) && existsSync(CORE_GUARD)
+  return fresh ? 'fresh' : 'stale'
+}
+
 // Same pre-push carve-out as startup-probe.test.ts (SMI-5548): CI always builds.
-const skipInPrePush = process.env['SKILLSMITH_PREPUSH'] === '1' && !existsSync(DIST_ENTRY)
+const initialDist = distState()
+const skipInPrePush = process.env['SKILLSMITH_PREPUSH'] === '1' && initialDist !== 'fresh'
 if (skipInPrePush) {
   console.warn(
-    '[SMI-7282] skipping stdout-guard spawn test in pre-push (dist absent; covered by CI)'
+    `[SMI-7299] skipping stdout-guard spawn test in pre-push (dist ${initialDist}; covered by CI)`
   )
 }
 
+describe('SMI-7299 entryLoadsGuard', () => {
+  it.each([
+    ['guard import first', "#!/usr/bin/env node\nimport '@skillsmith/core/stdio/install';\n", true],
+    ['double quotes', 'import "@skillsmith/core/stdio/install";\n', true],
+    [
+      'pre-guard build',
+      "import { Server } from '@modelcontextprotocol/sdk/server/index.js';\n",
+      false,
+    ],
+    ['mentioned only in a comment', "// import '@skillsmith/core/stdio/install'\n", false],
+  ])('%s', (_name, source, expected) => {
+    expect(entryLoadsGuard(source)).toBe(expected)
+  })
+})
+
 describe.skipIf(skipInPrePush)('SMI-7282 stdout guard (spawn)', () => {
   beforeAll(() => {
-    if (!existsSync(DIST_ENTRY)) {
-      const build = spawnSync('npm', ['run', 'build', '--workspace=@skillsmith/mcp-server'], {
-        stdio: 'inherit',
-        cwd: REPO_ROOT,
-      })
-      if (build.status !== 0) throw new Error('mcp-server build failed in beforeAll')
+    if (distState() !== 'fresh') {
+      // Core first: a dist that predates the guard lacks it in core too.
+      const build = spawnSync(
+        'npm',
+        ['run', 'build', '--workspace=@skillsmith/core', '--workspace=@skillsmith/mcp-server'],
+        { stdio: 'inherit', cwd: REPO_ROOT }
+      )
+      if (build.status !== 0) throw new Error('core/mcp-server build failed in beforeAll')
     }
-    if (!existsSync(DIST_ENTRY)) throw new Error(`Expected ${DIST_ENTRY} to exist after build`)
-  }, 120_000)
+    const after = distState()
+    if (after !== 'fresh') {
+      throw new Error(
+        `mcp-server dist is ${after} after building: ${DIST_ENTRY} must import @skillsmith/core/stdio/install and ${CORE_GUARD} must exist`
+      )
+    }
+  }, 180_000)
 
   it('--version still answers on stdout', () => {
     const { version } = JSON.parse(readFileSync(path.join(PKG_DIR, 'package.json'), 'utf8')) as {
