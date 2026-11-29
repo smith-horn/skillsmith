@@ -10,6 +10,14 @@ All notable changes to `@skillsmith/core` are documented here.
   `@skillsmith/core/stdio/install` runs it on import; a server imports it first, before any other
   module.
 
+- **Feature**: SMI-7279 -- `PINNED_REFERENCE_NAMES` is exported from the security scanner, and
+  `buildTyposquatReferenceList` accepts a `pinnedNames` option. Twelve well-known names that no
+  registry query can be relied on to return (`docx`, `pdf`, `pptx`, `xlsx`, and the brands `github`,
+  `slack`, `discord`, `openai`, `notion`, `stripe`, `supabase`, `1password`) are always in the
+  typosquat reference list, so near-copies and lookalike-character copies of them are flagged.
+  The brands are pinned rather than added to `BRAND_ALIASES`, which the decoy-misdirection check
+  also reads; `BRAND_ALIASES` is unchanged.
+
 - **Changed**: SMI-6531 -- PR #3170 retro: the update probe's record-check docs say a staging entry
   gone since the listing is skipped, not an error (its `lstat` fails the check only other than as
   missing), and the full-device marker test checks, by serialization count and without a hook,

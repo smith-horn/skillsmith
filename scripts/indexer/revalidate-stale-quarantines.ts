@@ -234,7 +234,11 @@ export async function processRow(
     parsed.dir,
     telemetry,
     scan,
-    buildTyposquatFindings(row.name, typosquatReferenceNames)
+    // SMI-7279 D3: same verified-repo exemption as the discovery path.
+    buildTyposquatFindings(row.name, typosquatReferenceNames, {
+      owner: parsed.owner,
+      repo: parsed.repo,
+    })
   )
   if (sibRescan.status === 'unknown') {
     // SMI-6020 (design §3.3.6/§2.5 item 6): a truncated scan (root or sibling)

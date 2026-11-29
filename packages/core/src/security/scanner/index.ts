@@ -82,6 +82,7 @@ export {
 export {
   buildTyposquatReferenceList,
   DEFAULT_TOP_INSTALLED_LIMIT,
+  PINNED_REFERENCE_NAMES,
 } from './typosquat-reference-list.js'
 export type {
   ReferenceSkillEntry,
