@@ -6,7 +6,13 @@ MCP (Model Context Protocol) server for agent skill publishing, installation, an
 
 Part of Skillsmith: a registry for sharing, scanning, and tracking agent skills across teams.
 
-## What's New in v0.8.0
+## What's New in v0.8.1
+
+- **The WASM fallback can no longer corrupt your database:** when the native SQLite driver can't load, the server opens the database read-only instead of saving over it, which could lose another Skillsmith process's work and corrupt the search index (SMI-7260). It says so once, with the fix for your install, and doesn't start background sync. Reads and the API-backed tools work; tools that record something return a clear error, and `skill_rescan` still returns every finding.
+- **Startup advice names the real fix:** it now says `npm rebuild better-sqlite3` (or reinstall with install scripts enabled) and no longer suggests `SKILLSMITH_FORCE_WASM`, which now gives a read-only database.
+- **`~/.skillsmith` is created private (0700).**
+
+**From 0.8.0:**
 
 - **Skills outside the allowlisted tiers need confirmation (behaviour change):** `install_skill` now needs `confirmed: true` for any registry skill whose trust tier is not official, verified, curated, community or local (for example `unverified`). Without it you get `CONFIRMATION_REQUIRED` with the tier and the reason. These skills can't use `skipScan`, and the security scan always runs. Clients that never send `confirmed` can't install them.
 - **`official` skills are now recognised:** an `official` registry skill was treated as `unknown`. All eight trust tiers are now accepted.
@@ -455,7 +461,7 @@ Installing a registry skill outside official, verified, curated, community and l
 |----------|-------------|---------|
 | `SKILLSMITH_DB_PATH` | Database file location | `~/.skillsmith/skills.db` |
 | `SKILLSMITH_TELEMETRY_ENABLED` | Enable anonymous telemetry | `false` |
-| `SKILLSMITH_USE_WASM` | Force WASM SQLite driver (sql.js) | `false` |
+| `SKILLSMITH_FORCE_WASM` | Force the WASM SQLite driver (sql.js), for testing. The database is then read-only: nothing local is saved | unset |
 | `SKILLSMITH_ERROR_LOG_DISABLE` | Disable structured error logging to disk (set to `'1'` or `'true'` to opt-out) | unset (logging ON) |
 | `SKILLSMITH_LOG_LEVEL` | Filter log verbosity: `debug`, `info`, `warn`, `error` | `warn` |
 | `POSTHOG_API_KEY` | PostHog API key (required if telemetry enabled) | - |
@@ -545,15 +551,17 @@ Distribute that value through a secure channel (e.g., 1Password vault, encrypted
 
 If you only use Community/Individual tools (search, install, recommend, etc.), this variable is not needed.
 
-### WASM Fallback (v0.3.18+)
+### WASM Fallback (read-only)
 
-The MCP server automatically falls back to a WASM-based SQLite driver (sql.js) when native better-sqlite3 is unavailable. This ensures the server works in environments where native modules can't be compiled.
+When the native SQLite driver (better-sqlite3) does not load, the MCP server falls back to a WASM driver (sql.js). That fallback **can read but not save**: it opens an existing database read-only and never writes the file, and on a first run local results stay empty. Searches through the Skillsmith API still work; anything that records locally (installs, sync, quarantine records) fails with a message naming the cause. The server prints one line at startup when this happens.
 
-The fallback is automatic—no configuration needed. To force WASM mode:
+If better-sqlite3 is not installed at all (an install with `--omit=optional`), the startup line says so: reinstall without that flag. Otherwise, to get the native driver back, rebuild it, or reinstall with install scripts enabled, then restart your MCP client:
 
 ```bash
-export SKILLSMITH_USE_WASM=true
+npm rebuild better-sqlite3
 ```
+
+Set `SKILLSMITH_DEBUG=1` to see why the native driver did not load. `SKILLSMITH_FORCE_WASM=true` forces the WASM driver, for testing only: with it set, the database is read-only.
 
 ## Telemetry
 

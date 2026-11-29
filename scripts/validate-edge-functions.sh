@@ -102,8 +102,16 @@ echo ""
 ERRORS=0
 WARNINGS=0
 
-# Get list of function directories (excluding _shared and hidden files)
-FUNCTION_DIRS=$(ls -d "$FUNCTIONS_DIR"/*/ 2>/dev/null | xargs -n1 basename | grep -v "^_" || true)
+# Function directories, space-separated: the `*/` glob skips dot-directories
+# and follows symlinks to directories; names starting with `_` (e.g. _shared)
+# are skipped. Function names are slugs, so a name with a space is unsupported.
+FUNCTION_DIRS=""
+for d in "$FUNCTIONS_DIR"/*/; do
+  [ -d "$d" ] || continue
+  d=${d%/}
+  case "${d##*/}" in _*) continue ;; esac
+  FUNCTION_DIRS="${FUNCTION_DIRS:+$FUNCTION_DIRS }${d##*/}"
+done
 
 if [ -z "$FUNCTION_DIRS" ]; then
   echo -e "${RED}ERROR: No Edge Functions found in $FUNCTIONS_DIR${NC}"
@@ -170,15 +178,22 @@ echo ""
 # Check 4: Deployment check (optional, requires SUPABASE_ACCESS_TOKEN)
 if [ "$1" = "--check-deployment" ]; then
   echo "Checking deployment status..."
+  # Same pinned CLI as deploy-edge-functions.sh, not whatever `supabase` is on PATH (SMI-7223).
+  VEF_SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  # shellcheck source=scripts/lib/resolve-supabase-cli.sh
+  source "$VEF_SCRIPT_DIR/lib/resolve-supabase-cli.sh"
   if [ -z "$SUPABASE_ACCESS_TOKEN" ] || [ -z "$SUPABASE_PROJECT_REF" ]; then
     echo -e "${YELLOW}  ⚠ SUPABASE_ACCESS_TOKEN or SUPABASE_PROJECT_REF not set, skipping deployment check${NC}"
+  elif ! resolve_supabase_cli "$VEF_SCRIPT_DIR/.."; then
+    echo -e "${RED}  ✗ no Supabase CLI matching the package.json pin — cannot check deployment${NC}"
+    ERRORS=$((ERRORS + 1))
   else
     # Parse pipe-delimited table. Skip header + separator rows (NR > 2), skip
     # separator rows with few fields (NF > 2 guards against dashes-only rows),
     # extract the NAME column ($2 when splitting on '|'), trim whitespace.
     # Prior `awk '{print $1}'` returned the UUID column, causing every function
     # to be reported NOT DEPLOYED after a Supabase CLI output-format change.
-    DEPLOYED=$(supabase functions list --project-ref "$SUPABASE_PROJECT_REF" 2>/dev/null \
+    DEPLOYED=$("${SUPABASE_CLI[@]}" functions list --project-ref "$SUPABASE_PROJECT_REF" 2>/dev/null \
       | awk -F '|' 'NR > 2 && NF > 2 { gsub(/^[[:space:]]+|[[:space:]]+$/, "", $2); print $2 }')
 
     if [ -z "$DEPLOYED" ]; then

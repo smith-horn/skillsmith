@@ -11,8 +11,11 @@
  * (`quarantine.postmove.mjs:43-64`); the plan makes it caller-aware.
  *
  * `kind` stays a separate option, as §3.3 lists it, and must be this caller's
- * kind: three fan-out callers share `fan-out-overwrite` and two callers share
- * `install-rollback`, so the kind alone cannot pick the message.
+ * kind: every caller has a kind of its own (D5 split the three fan-out
+ * overwrite callers into `fan-out-staging`, `fan-out-symlink` and
+ * `fan-out-backup`, so `skillsmith restore` can tell the internal origins
+ * apart from the sidecar alone), which UD63 relies on: the lock for an
+ * index-only area is decided by kind.
  *
  * An internal-origin sentence never asserts where the tree is unless the
  * post-move check confirmed it (`safe`, SMI-7134): the detail's own location
@@ -59,21 +62,21 @@ const CALLERS = {
   'fan-out-undo': { rows: '5', kind: 'fan-out-undo', internalOrigin: null },
   'fan-out-staging': {
     rows: '6',
-    kind: 'fan-out-overwrite',
+    kind: 'fan-out-staging',
     internalOrigin: () =>
       'Its origin is a temporary staging folder, so there is nothing to restore.',
   },
-  'fan-out-symlink': { rows: '7', kind: 'fan-out-overwrite', internalOrigin: null },
+  'fan-out-symlink': { rows: '7', kind: 'fan-out-symlink', internalOrigin: null },
   'fan-out-backup': {
     rows: '8',
-    kind: 'fan-out-overwrite',
+    kind: 'fan-out-backup',
     internalOrigin: () => 'Its origin is a backup folder, so there is nothing to restore.',
   },
   'install-rollback': { rows: '9', kind: 'install-rollback', internalOrigin: null },
   'activation-undo': { rows: '10, 11', kind: 'activation-undo', internalOrigin: null },
   'init-rollback': { rows: '12', kind: 'init-rollback', internalOrigin: null },
   'agent-uninstall': { rows: '13', kind: 'agent-uninstall', internalOrigin: null },
-  'companion-rollback': { rows: '14', kind: 'install-rollback', internalOrigin: null },
+  'companion-rollback': { rows: '14', kind: 'companion-rollback', internalOrigin: null },
   'doctor-park': {
     rows: '§3.9 doctor recovery --park',
     kind: 'unreadable-record',
@@ -83,6 +86,16 @@ const CALLERS = {
 } as const satisfies Record<string, CallerSpec>
 
 export type ParkCaller = keyof typeof CALLERS
+
+/**
+ * Every kind a park can write, derived from the caller table so a new caller
+ * kind is a new member. Prune's policy table (`prune.kinds.ts`) is checked
+ * against this type with `satisfies`: a kind without a policy does not compile.
+ */
+export type ParkedKind = (typeof CALLERS)[ParkCaller]['kind']
+
+/** The kind `caller` parks with. */
+export const callerKind = (caller: ParkCaller): ParkedKind => CALLERS[caller].kind
 
 /** Every caller name, in §3.8 row order. */
 export const PARK_CALLERS = Object.keys(CALLERS) as ParkCaller[]

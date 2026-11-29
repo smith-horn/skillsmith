@@ -1,9 +1,11 @@
 /**
- * SMI-6531 (A1 steps 4b, 4c): the park of an op dir from ST, shared by its two
+ * SMI-6531 (A1 steps 4b, 4c, 6b-i): the park of an op dir from ST, shared by its
  * callers (A1 plan §3.3; UD25, UD28, UD40): abort cleanup step 6 (caller
- * `abort-cleanup`, kind `abort-new`) and transaction step 13 after a
+ * `abort-cleanup`, kind `abort-new`; also doctor's `--clean-staging` finishing
+ * that park from its intent, 6b-ii, with O1's index) and transaction step 13 after a
  * cross-device move (caller `move-source`, kind `move-source`, with the
- * backup's path).
+ * backup's path), and `doctor recovery --park` (6b-i: caller `doctor-park`,
+ * kind `unreadable-record`, its parked-index path from O1 or none).
  *
  * The one rule for OP's entries (`opDiffers`, UD40): OP holds exactly an
  * expected set of names, each with the identity this run bound for it (dev,
@@ -16,7 +18,8 @@
  * hash function the park recomputes with), the same exact set again (a change
  * made before the hash is inside the hash, so it must be caught here; a change
  * made after the hash fails the park's own guard recheck), `check`, then
- * `parkTreeIndexed(ST, opId, …)`, landing at
+ * `parkTreeIndexed(ST, opId, …)` through the state's park reporter (the
+ * park-result path, A1 step 8-i-a-1), landing at
  * `ST/.skillsmith-parked/<opId>/<opId>-<rnd>`. It removes nothing, and it
  * never retries: an outcome other than `parked` is the caller's to report as a
  * removal not done (UD32).
@@ -58,7 +61,6 @@
  */
 import fs from 'node:fs'
 import path from 'node:path'
-import { parkTreeIndexed } from '../install/park-call.js'
 import { gateAndBind } from '../install/park-clock-gate.js'
 import type { ParkResult } from '../install/park-result.js'
 import { bindIdentity, sameIdentity } from '../install/park-tree.identity.js'
@@ -127,8 +129,24 @@ export type ParkOpOutcome =
   | { status: 'not-done'; notDone: NotDone }
 
 export type ParkOpCall =
-  | { caller: 'abort-cleanup'; kind: 'abort-new'; expected: Expected }
+  /**
+   * `indexPath` (6b-ii): doctor's `--clean-staging` finishing an abort-new
+   * intent passes O1's (or null for no index line); abort cleanup itself
+   * leaves it out and indexes in its own state root.
+   */
+  | { caller: 'abort-cleanup'; kind: 'abort-new'; expected: Expected; indexPath?: string | null }
   | { caller: 'move-source'; kind: 'move-source'; backupPath: string; expected: Expected }
+  /**
+   * 6b-i: `doctor recovery --park`, an op dir whose record cannot be read.
+   * `indexPath` is O1's: the attributed state root's parked index, the
+   * primary state root's, or null for no index line (no state root at all).
+   */
+  | {
+      caller: 'doctor-park'
+      kind: 'unreadable-record'
+      expected: Expected
+      indexPath: string | null
+    }
 
 const notDone = (n: NotDone): ParkOpOutcome => ({ status: 'not-done', notDone: n })
 
@@ -155,7 +173,11 @@ export async function parkOpFromStaging(st: SwapState, c: ParkOpCall): Promise<P
   trace(st, { op: 'guard', path: st.opDir, hash: g.guardHash })
   await hook(st, 'beforePark')
   checkTraced(st)
-  const park = st.options.park ?? parkTreeIndexed
+  // `st.options.park`, a test's replacement, is the reporter's own inner park.
+  const park = st.reporter.park
+  const own = path.join(st.stateRootReal, PARKED_INDEX_FILE)
+  const given = c.caller === 'move-source' ? undefined : c.indexPath
+  const indexPath = given === undefined ? own : given
   const r: ParkResult = await park(ST, st.opId, {
     client: st.input.client,
     caller: c.caller,
@@ -166,7 +188,7 @@ export async function parkOpFromStaging(st: SwapState, c: ParkOpCall): Promise<P
     expectIdentity: g.expectIdentity,
     maxBirthtimeNs: g.maxBirthtimeNs,
     rootKey: rootKeyOf(st.binding.root),
-    indexPath: path.join(st.stateRootReal, PARKED_INDEX_FILE),
+    ...(indexPath === null ? {} : { indexPath }),
   })
   const moved = r.status === 'parked' || r.status === 'held'
   tracePreMove(st, r)

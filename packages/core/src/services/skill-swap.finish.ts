@@ -14,7 +14,13 @@
  * `op-not-empty` / `staging-unsafe` stop with the record kept). Then:
  *
  *  1. `park-intent.json` (kind `move-source`), durably, before `owner.json`
- *     goes, so a crash after it leaves an ownerless op dir doctor can verify;
+ *     goes, so a crash after it leaves an ownerless op dir doctor can verify.
+ *     Only bytes the reader accepts are written (`writeParkIntent`'s round
+ *     trip). The move learns it crosses devices only from `EXDEV`, after the
+ *     commit, so the update refused before creating OP, on any device, when
+ *     the worst case of this intent would not read back (`intentPrecheck` in
+ *     `swapInPlace`); a `staging-unsafe` stop here, record kept and nothing
+ *     written, is the backstop;
  *  2. unlink `record.json`, sync OP; unlink `owner.json`;
  *  3. OP holds exactly the sources and the intent (UD40), then the park of OP
  *     from ST (`skill-swap.park-op.ts`, caller `move-source`, kind
@@ -107,7 +113,7 @@ async function finishEmptyOp(st: SwapState): Promise<Finish> {
 }
 
 /** Runs `fn` after the record unlink. Every failure there is a stop, reported as not done. */
-async function afterRecord(fn: () => Promise<NotDone | null>): Promise<NotDone | null> {
+export async function afterRecord(fn: () => Promise<NotDone | null>): Promise<NotDone | null> {
   try {
     return await fn()
   } catch (err) {
@@ -155,10 +161,10 @@ async function finishMoveSources(st: SwapState): Promise<Finish> {
       before.detail ?? `${st.opDir} is not as this update left it`
     )
   }
-  await writeParkIntent(st, 'move-source')
+  const backupPath = [...st.moveSources.values()][0]!.dest
+  await writeParkIntent(st, 'move-source', backupPath)
   await unlinkOwned(st, p.record, 'staging-unsafe')
   st.recordRemoved = true
-  const backupPath = [...st.moveSources.values()][0]!.dest
   let outcome: ParkOpOutcome | null = null
   const n = await afterRecord(async () => {
     await syncDir(st, st.opDir)

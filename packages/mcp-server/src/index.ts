@@ -7,6 +7,11 @@
  * @see SMI-XXXX: First-run integration and documentation delivery
  */
 
+// SMI-7282: MUST stay the first import. It points every stdout-writing console
+// method at stderr before any other module's top-level code runs, so nothing
+// but JSON-RPC reaches stdout. core's stdout-guard.entrypoints.test.ts pins this.
+import '@skillsmith/core/stdio/install'
+
 import { Server } from '@modelcontextprotocol/sdk/server/index.js'
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import {
@@ -87,11 +92,7 @@ import { formatDbInitFailure } from './db-init-troubleshooting.js'
 // SMI-5479: flush-on-shutdown wiring lives in shutdown.js (own module — no
 // top-level side effects, so it stays independently unit-testable; this file
 // has `main().catch(...)` at module scope, which importing would trigger).
-import {
-  createShutdownTrigger,
-  startPeriodicFlush,
-  installGlobalCrashHandlers,
-} from './shutdown.js'
+import { createShutdownTrigger, installGlobalCrashHandlers } from './shutdown.js'
 import { quiesceBackgroundSync } from './index.shutdown-helpers.js'
 // SMI-5039: probe extracted from this file to @skillsmith/core/embeddings/probe.
 // The call site (before server.connect) is unchanged; only the implementation
@@ -121,7 +122,7 @@ export type {
 } from './webhooks/stripe-webhook-endpoint.js'
 
 // Package version - keep in sync with package.json
-const PACKAGE_VERSION = '0.8.0'
+const PACKAGE_VERSION = '0.8.1'
 const PACKAGE_NAME = '@skillsmith/mcp-server'
 const logger = createLogger('mcp', { version: PACKAGE_VERSION }) // SMI-5615
 import { installBundledSkills, installUserDocs } from './onboarding/install-assets.js'
@@ -297,7 +298,7 @@ export { maybeInstallMissingTier1Skills }
 
 // SMI-5479 (pass 2) / SMI-5649 (extended): the ONE shutdown-trigger
 // registration site — see shutdown.ts for the coordinator's ordered
-// sequence (quiesce -> close LLM failover -> close/persist db -> flush
+// sequence (quiesce -> close LLM failover -> close db -> flush
 // telemetry). `context.async.ts` and `context.ts` previously each registered
 // their own independent SIGTERM/SIGINT handlers whose fire-and-forget
 // `backgroundSync?.stop()` raced this trigger's db close with no ordering
@@ -327,7 +328,9 @@ async function main() {
   // MCP SDK's stdio mode and the server runs instead of printing + exiting.
   const startupFlagOutput = resolveStartupFlag(process.argv.slice(2), PACKAGE_VERSION)
   if (startupFlagOutput !== null) {
-    console.log(startupFlagOutput)
+    // SMI-7282: console.log goes to stderr (the core stdout guard); a flag's answer
+    // belongs on stdout, so write it there explicitly.
+    process.stdout.write(`${startupFlagOutput}\n`)
     return
   }
 
@@ -346,9 +349,6 @@ async function main() {
     toolContext = await getToolContextAsync()
     // SMI-5615/SMI-5981: plain console.error of the resolved path (not raw env).
     console.error(buildDbInitializedLogMessage())
-    // SMI-5640: arm the periodic autosave timer now that toolContext exists.
-    // No-op unless the db is WASM + file-backed (see shutdown.ts).
-    startPeriodicFlush(() => toolContext?.db)
   } catch (error) {
     const errorDetail = error instanceof Error ? error.message : String(error)
     // SMI-5615: single '\n'-joined message reproduces the prior 8-line stderr
@@ -445,6 +445,17 @@ async function main() {
     setTimeout(() => {
       void Promise.reject(new Error('SKILLSMITH_TEST_FORCE_UNHANDLED_REJECTION'))
     }, 50)
+  }
+  // SMI-7282: test-only seam. While the server is serving, call the console
+  // methods that write to stdout by default, so a spawn test can assert they
+  // reach stderr and stdout carries only JSON-RPC. No-op unless set to '1'.
+  if (process.env.SKILLSMITH_TEST_CONSOLE_PROBE === '1') {
+    /* eslint-disable no-console -- deliberate: these calls are what the probe tests */
+    console.log('SMI7282-PROBE-log')
+    console.info('SMI7282-PROBE-info')
+    console.debug('SMI7282-PROBE-debug')
+    console.dir('SMI7282-PROBE-dir')
+    /* eslint-enable no-console */
   }
 }
 

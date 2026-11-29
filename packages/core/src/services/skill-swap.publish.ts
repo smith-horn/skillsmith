@@ -52,31 +52,24 @@ import {
   trace,
 } from './skill-swap.ops.js'
 import type { SwapState } from './skill-swap.ops.js'
-import {
-  destFor,
-  rootKeyOf,
-  sidecarOf,
-  taken,
-  warnForeignChange,
-  writeSidecar,
-} from './skill-swap.sidecar.js'
+import { destFor, sidecarOf, taken, warnForeignChange, writeSidecar } from './skill-swap.sidecar.js'
 import type { PublishKind } from './skill-swap.sidecar.js'
 import { moveAcross } from './skill-swap.xdev.js'
 
-const HASH_OPTIONAL: ReadonlySet<PublishKind> = new Set(['failed-build', 'unrecorded-new'])
+/** The kinds kept even when the tree cannot be hashed (the sidecar then carries `treeHashError`). */
+const HASH_OPTIONAL: ReadonlySet<PublishKind> = new Set([
+  'failed-build',
+  'unrecorded-new',
+  'abandoned-old',
+  'abandoned-new',
+  'abandoned-undone',
+])
 
 /** One path component: not empty, not `.`/`..`, no separator or NUL. */
 const oneComponent = (s: string): boolean =>
   s !== '' && s !== '.' && s !== '..' && !s.includes('/') && !s.includes('\\') && !s.includes('\0')
 
-export function backupAreaPath(
-  stateRootReal: string,
-  client: string,
-  root: string,
-  dirName: string
-): string {
-  return path.join(stateRootReal, 'backups', 'update', client, rootKeyOf(root), dirName)
-}
+export { backupAreaPath } from './skill-swap.area.js'
 
 const unsafe = (p: string, detail: string): SwapFault =>
   new SwapFault('backup-unsafe', `${detail} (${p})`)
@@ -185,7 +178,40 @@ export async function publishTree(st: SwapState, src: string, kind: PublishKind)
     await moveAcross(st, { src, dest, kind, sidecar, srcId: id, record: h.ok ? h.record : null })
     return dest
   }
+  await hook(st, 'afterPublishRename')
   await syncDir(st, st.areaPath)
+  await hook(st, 'afterPublishAreaSync')
   await syncDir(st, st.opDir)
+  await hook(st, 'afterPublishOpSync')
   return dest
+}
+
+/**
+ * The move of a keep whose sidecar is already published (a P1 resume, UD38):
+ * `check`, `rename(src, dest)`, sync the area, then OP, with the same hooks as
+ * `publishTree`'s move. `EXDEV` (nothing moved) runs `across`, doctor's
+ * cross-device copy (6a-iii); without it, it stops `write-failed`.
+ */
+export async function moveKept(
+  st: SwapState,
+  src: string,
+  dest: string,
+  kind: PublishKind,
+  across?: () => Promise<void>
+): Promise<void> {
+  try {
+    await renameChecked(st, src, dest)
+  } catch (err) {
+    if (codeOf(err) === 'EXDEV') {
+      if (across !== undefined) return across()
+      throw new SwapFault('write-failed', `${dest} is on another device: not resumed here`, err)
+    }
+    throw err
+  }
+  st.published = { src, dest, kind }
+  await hook(st, 'afterPublishRename')
+  await syncDir(st, st.areaPath)
+  await hook(st, 'afterPublishAreaSync')
+  await syncDir(st, st.opDir)
+  await hook(st, 'afterPublishOpSync')
 }

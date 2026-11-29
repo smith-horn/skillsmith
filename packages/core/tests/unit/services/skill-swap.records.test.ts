@@ -48,6 +48,7 @@ function bodyOf(root: string, opId: string, dirName = 'skill', over: Partial<Bod
   const realDir = path.join(root, dirName)
   return {
     schema: 1,
+    op: 'update',
     opId,
     pid: 1234,
     host: 'host-a',
@@ -59,6 +60,8 @@ function bodyOf(root: string, opId: string, dirName = 'skill', over: Partial<Bod
       manifestPath: path.join(root, 'manifest.json'),
       manifestKey: dirName,
       client: 'claude-code',
+      scope: 'global',
+      dirName,
     },
     rootIdentity: { ...identity },
     opDirIdentity: { ...identity },
@@ -299,7 +302,8 @@ describe('scanStagingRecords: a record that cannot be trusted is unreadable', ()
       put(st, BAD, textOf(bodyOf(root, 'c'.repeat(32))))
     })
     expect(scan.unreadable).toEqual([
-      { opId: BAD, path: path.join(st, BAD, 'record.json'), why: 'foreign-op-dir' },
+      // 8-i-a-2: a record that parsed says what it is of.
+      { opId: BAD, path: path.join(st, BAD, 'record.json'), why: 'foreign-op-dir', op: 'update' },
     ])
   })
 
@@ -309,7 +313,7 @@ describe('scanStagingRecords: a record that cannot be trusted is unreadable', ()
       put(st, BAD, textOf({ ...b, target: { ...b.target, skillsDir: `${root}-moved` } }))
     })
     expect(scan.unreadable).toEqual([
-      { opId: BAD, path: path.join(st, BAD, 'record.json'), why: 'foreign-root' },
+      { opId: BAD, path: path.join(st, BAD, 'record.json'), why: 'foreign-root', op: 'update' },
     ])
   })
 
@@ -397,8 +401,18 @@ describe('scanStagingRecords: a record written by the real writer', () => {
     put(fx.staging, BAD, '{ corrupt')
 
     const scan = okScan(await scanStagingRecords(fx.skillsDir, fx.staging))
+    // backupDest is carried exactly as the writer recorded it (SMI-6531 6c-ii-b, UD61(a)).
+    const written = JSON.parse(fs.readFileSync(recordPath, 'utf8')) as { backupDest: string }
+    expect(typeof written.backupDest).toBe('string')
     expect(scan.pending).toEqual([
-      { opId: OP_ID, path: recordPath, comparedPath: fx.realDir, realDir: fx.realDir },
+      {
+        opId: OP_ID,
+        path: recordPath,
+        op: 'update',
+        comparedPath: fx.realDir,
+        realDir: fx.realDir,
+        backupDest: written.backupDest,
+      },
     ])
     expect(scan.unreadable.map((u) => u.opId)).toEqual([BAD])
     expect(isSwapRecord(JSON.parse(fs.readFileSync(recordPath, 'utf8')))).toBe(true)
@@ -426,8 +440,10 @@ describe('recordsNaming', () => {
   const rec = (opId: string, realDir: string, comparedPath: string): PendingRecord => ({
     opId,
     path: `/st/${opId}/record.json`,
+    op: 'update',
     realDir,
     comparedPath,
+    backupDest: `/b/${opId}`,
   })
   const pending = [
     rec('r', '/r/skill', '/r/skill'),

@@ -4,10 +4,600 @@ All notable changes to `@skillsmith/core` are documented here.
 
 ## [Unreleased]
 
+- **Added**: SMI-7282 -- `@skillsmith/core/stdio` exports `installStdoutGuard()`, which points
+  every console method Node writes to stdout (`log`, `info`, `debug`, `dir`, `table`, `count`,
+  `group`, `time`, ...) at stderr, so a stdio MCP server's stdout carries only JSON-RPC.
+  `@skillsmith/core/stdio/install` runs it on import; a server imports it first, before any other
+  module.
+
 - **Changed**: SMI-6531 -- PR #3170 retro: the update probe's record-check docs say a staging entry
   gone since the listing is skipped, not an error (its `lstat` fails the check only other than as
   missing), and the full-device marker test checks, by serialization count and without a hook,
   that the marker rewrite starts from step 5's sealed record. No behaviour change.
+
+## v0.15.0
+
+- **Fixed**: SMI-7271 -- (#3290 retro) the WASM read-only notice and `DatabaseReadOnlyDriverError`
+  choose their remedy from what the installed better-sqlite3 package can do, never from the shape
+  of its load error (which stays the cause, shown under `SKILLSMITH_DEBUG`). A package that does
+  not resolve says to reinstall without `--omit=optional`, or to fix npm's install error first; a
+  package that can build (an install script, or a `binding.gyp` without `gypfile: false`, as
+  12.x) says `npm rebuild better-sqlite3` or a reinstall with install scripts enabled; a
+  prebuilt-only package (`gypfile: false`, no install script, as 13.x) is never told to rebuild:
+  with no `prebuilds/<platform>-<arch>.node` for this platform (better-sqlite3's own rule,
+  linuxmusl included) it names the platform and the supported ones (darwin, linux, linuxmusl and
+  win32, on x64 or arm64); with one present on a linux-glibc system older than the prebuilds'
+  glibc floor (2.34, measured on 13.0.3's linux prebuilds) it names both glibc versions and says
+  to upgrade to a distribution with glibc 2.34 or newer or to use the Skillsmith MCP server,
+  whose native driver builds on older systems; otherwise it says that binary failed to load (the
+  file may be damaged) and to reinstall. `SKILLSMITH_FORCE_WASM` still names the variable. A
+  sql.js handle captures this advice when it opens, so its notice, `readOnlyReason` and every
+  write refusal agree for its whole life. The unstable-read error no longer tells the user to run
+  `npm rebuild better-sqlite3`.
+
+- **Fixed**: SMI-7260 -- the WASM (sql.js) SQLite driver never writes a database file. It used to
+  save by renaming a new file over the database; when a native (better-sqlite3) process held that
+  database in WAL mode, the rename lost the native process's writes, and its next checkpoint could
+  corrupt the file. An existing file now opens read-only (`readonly === true`, `readOnlyReason`
+  set), and a write throws `DatabaseReadOnlyDriverError` (code `SKILLSMITH_DB_WASM_READ_ONLY`,
+  exported with `isDatabaseReadOnlyDriverError`). A missing file starts as an empty in-memory
+  database that its opener seals after building its schema (`initializeSchema` and
+  `openDatabaseAsync` do), so a first run works with empty local results and nothing is written;
+  an unsealed handle that was written to (any statement other than a single `SELECT`, DDL and
+  pragmas included) warns at `close()` that its changes were not saved. The store factories
+  (`AnalyticsStorage`, the L2 and tiered caches, `EmbeddingService`, `HNSWEmbeddingStore`,
+  `PatternStore`, `HybridSearch`) also seal a first-run handle after creating their tables; on an
+  existing file whose table is absent, their `CREATE TABLE` throws the named error.
+  `{ readonly: true }` is now really read-only, on `:memory:` too (writes used to succeed in memory
+  and vanish). A plain `:memory:` is unchanged. `readOnlyReasonOf(db)` is exported: the line
+  explaining why a handle refuses writes, or `undefined`. `createDatabaseAsync` prints one line per database saying it was opened
+  read-only and how to get the native driver back (naming `SKILLSMITH_FORCE_WASM` when that is
+  why), replacing "[Skillsmith] Using WASM SQLite driver ...". On a read-only handle at the
+  current schema, `initializeSchema` and `runMigrationsSafe` do nothing; behind it,
+  `initializeSchema` throws the named error and `runMigrationsSafe` warns once (silent under
+  `SKILLSMITH_QUIET`, as is the unsealed-close warning). The search cache
+  and the default `sync_config` row are not written, and `QuarantineRepository` and
+  `ApprovalRepository` (new `available` flag) find nothing instead of failing when their lazily
+  created table is absent. The WASM driver never declares a database corrupt: when a file does not
+  read cleanly it re-reads it (up to 3 more times), accepts the first clean read, and otherwise
+  throws `DatabaseReadUnstableError` (code `SKILLSMITH_DB_READ_UNSTABLE`, exported with
+  `isDatabaseReadUnstableError`). That error moves nothing aside: it says another Skillsmith
+  process may be writing the file, to try again, and how to check it for damage with the native
+  driver (`skillsmith list`). A read racing a native checkpoint can tear even on identical
+  re-reads, so only the native driver gives the corrupt verdict. Residual risk: a WASM session reads a
+  snapshot taken at open, so it misses changes still in another process's WAL; WASM-only users
+  have no local persistence.
+
+- **Changed**: SMI-6531 -- A1 step 8-i-a-3a: doctor classifies an install's set-aside copy (FI4:
+  the skill path empty, nothing left in the op dir) whenever the manifest entry is not the
+  installed one, `pre` or changed by another writer, where it required `pre`. FI4's `--apply` and
+  `--undo` touch no manifest entry, so another writer's entry is kept, and FI4's note then says
+  another writer changed the entry and that `skillsmith restore` does not change it. Update rows
+  are unchanged.
+- **Changed**: SMI-6531 -- A1 step 8-i-a-3a: the publish primitive (`claimPublish`) also syncs the
+  folder the published tree left, after the destination's, and reports it (`syncs.source`).
+  `skillsmith restore` warns when the folder the copy was set aside in cannot be synced, as it
+  already did for the folder it restores into. Doctor's put-back checks the skills root immediately
+  before the claim and again before the rename, and stops `write-failed` when the op dir's sync
+  after the publish fails. An update's own undo does the same when the op dir's sync after the old
+  folder is put back fails (it stops `write-failed` naming the op dir instead of reporting `undone`).
+- **Changed**: SMI-6531 -- A1 step 8-i-a-3a: an update stopped because the staging folder's records
+  could not be listed now says "the records of unfinished operations in `<staging>`" (they include
+  install records), not "the update records".
+- **Added**: SMI-6531 -- A1 step 8-i-a-3a: building blocks for the staged fresh install, unused by
+  any install yet (8-i-a-3c wires them): `writeInstallFiles`' opt-in staged mode (writes into a
+  folder the caller made, checks immediately before every create, binds the full identity of each
+  file and directory it creates in that folder and of the companion file, and its rollback never
+  touches that folder; the companion file is removed only when its full identity still matches, and
+  one with no bound identity is left and reported; one check runs before the companion's
+  agents-directory `mkdir -p`, which with any ancestor it creates is not tracked, and the rollback
+  `rmdir`s only the agents directory it created, as before), and `installAtReporting`, a form of
+  doctor's put-back that never throws and returns, per call, either success or the original error
+  with whether the claim may have been left (false only when nothing was touched). Doctor keeps
+  `installAt`, which throws the same error. A fresh `skillsmith install` and a private-registry
+  install behave as before.
+- **Fixed**: SMI-6531 -- (#3280 retro) a live install record's prune protection covers its own
+  set-aside copy by place and identity: the copy at the record's
+  `<root>/.skillsmith-parked/<opId>/<dir>-<8 hex>` whose folder identity is the one the install
+  published, however prune read its sidecar (a held park, or none). A different folder put at that
+  path, a copy of another operation, or a copy whose identity cannot be read is not covered; every
+  live install record counts, so two with one opId in different roots each cover their own copy.
+  Doctor's FI4 note is worded from `skillsmith restore`'s own verdict on the copy's sidecar (its
+  strict check) and origin folder: it offers `skillsmith restore <copy path>` (the full path, quoted as one shell word when it needs it, which
+  restore resolves to one copy even when another root's copy shares the opId) only when those
+  checks pass, adds that restore will say the copy differs only when restore's done message will,
+  says what to create when the origin's folder is missing, and otherwise gives restore's reason and
+  says to copy the folder back by hand. Restore still checks a mount inside the copy, its lock, the
+  target and an ambiguous id when it runs. `planRestore` and the note share one function for the
+  sidecar verdict.
+- **Added**: SMI-6531 -- A1 step 8-i-a-2: the fresh install's recovery record (`op: "install"`,
+  its own exact key set in schema 1; `sealInstallRecord` exported). Nothing writes one yet (8-i-a-3
+  does); an update record's bytes and hash are unchanged. The record scan treats an install record
+  as pending, blocking only its own skill (`PendingRecord` gains `op`; its `backupDest` is null for
+  an install), and the refusal names the install. `doctor recovery` classifies an install record
+  into rows FI0-FI4 (with their post-keep forms, FI2' and FI2u) and runs `--apply` and `--undo` on
+  them; `--abandon` is refused on every FI row and offered for the install states no row matches. A
+  live install record protects its own set-aside copy from prune (rule `live-record`), by place and
+  identity.
+- **Fixed**: SMI-6531 -- A1 step 8-i-a-2: doctor's `--apply`/`--undo` re-checks the folder it puts
+  back at the skill path (its identity and the tree hash the plan saw) immediately before the
+  publishing rename, on both the claim-publish path and the rename over an existing empty claim. A
+  folder edited or replaced after the claim was made is no longer published: the action stops
+  `staging-unsafe` with the folder still in the op dir and the record kept. This applies to the
+  update's rows (S1, UN1, and S2, S2' and S2x `--undo`) as well as the install's.
+- **Changed**: SMI-6531 -- A1 step 8-i-a-2: an update-shaped `record.json` whose `op` is `install`
+  is now `malformed` (the install has its own shape) instead of `inconsistent-record`, so it is
+  unreadable and blocks every write in its skills root (it was pending, blocking one skill), until
+  `doctor recovery --park` sets it aside. Any other unknown op is still `inconsistent-record`.
+- **Changed**: SMI-6531 -- A1 step 8-i-a-2: `doctor recovery --abandon` refuses when a folder it
+  would keep from the op dir is the same folder as the one at the skill path (one directory under two
+  names), for an update's record as for an install's: keeping it would move the skill folder, which
+  `--abandon` never touches.
+- **Changed**: SMI-6531 -- A1 step 8-i-a-2: refusal wording is operation-neutral where the kind is
+  not known: the root-wide `recovery-record-unreadable` says "update" only when every blocking record
+  parsed as an update's, and "operation" otherwise; an unknown op reads `not "update" or "install"`.
+- **Fixed**: SMI-6531 -- (#3274 retro) a done uninstall's message now names
+  `skillsmith restore <opId>`, the command the forced-uninstall refusal already promised. When only
+  the manifest write fails for a skill that was not on disk, the message says the folder "was not on
+  disk" instead of "was removed". `ParkReporter` no longer exposes an unused `moved` getter, and
+  `UninstallParkSeams` is no longer exported from the package entry.
+- **Fixed**: SMI-6531 -- 8-i-a-1 (pre-merge gate): uninstall takes the folder's tree hash when it
+  reads it, before the modification check, and refuses (`kept/identity-changed`, nothing moved, the
+  entry kept) when the hash bound for the move differs, so an edit made after the check is never
+  set aside as if it were the checked folder. When that hash cannot be taken, uninstall stops with
+  the walk's own reason (`guard-unreadable`, `guard-unsupported-type` or `mount-inside-tree`, not
+  `bind-failed`) and creates nothing. A result whose manifest record was claimed by another
+  install now says so (`claimedByAnotherInstall`). An uninstall that stops after creating
+  `.skillsmith-staging/` still returns its `.gitignore` hint.
+- **Changed**: SMI-6531 -- A1 step 8-i-a-1: uninstall sets the skill folder aside instead of
+  deleting it. `performUninstall` takes the clock gate, the folder's tree hash and its identity when
+  it reads the folder (with or without `force`), then, under the skills root's write lock, moves it
+  to `<skills dir>/.skillsmith-parked/<opId>/<name>-<rnd>` with those as its guard. On success the
+  manifest entry is dropped and the result names the parked path, about how much space it holds,
+  and `skillsmith doctor backups --prune --op <opId>`. When the move does not finish (`kept`,
+  `held` or `stopped`) nothing is deleted, the entry stays, and the result carries `notDone`
+  (path, status, reason, `restoreCommand`). New `UninstallResult` fields: `parkedPath`, `notDone`,
+  `usageWarning`, `hints`.
+- **Added**: SMI-6531 -- A1 step 8-i-a-1: an internal park-result path (`services/park-report.ts`).
+  Every park goes through it, and the set-aside space warning is evaluated once per command from it, after
+  every lock is released. `executeRecovery` now returns that warning as `usageWarning`, and a
+  moved park's result carries `bytes` (its size, from the sidecar).
+- **Added**: SMI-6531 -- A1 step 6d-ii: `planRestore()` and `executeRestore()` put a set-aside copy
+  back where it came from. Planning takes no lock and writes nothing; it resolves an id (an op id,
+  `<opId>/<name>`, or a full path), refuses a copy whose record cannot be read or whose origin is
+  Skillsmith's own scratch space, and chooses the lock from the origin's current skills root (lock 1
+  of that root, or lock 1′ when no skills root holds it). Execution re-plans under the lock, then
+  restores a folder by claiming the origin first, and a file or symlink with a no-replace primitive
+  (`link` / `symlink`), so whatever now sits at the origin is never replaced. The record is removed
+  only after the set-aside copy is gone.
+- **Fixed**: SMI-6531 -- (#3271 retro) `executeRestore()` checks a plan's lock against a fresh
+  re-plan before taking it. A plan that names the wrong lock is refused with nothing created, not
+  even a staging or `locks/` folder. A stop under a skills root's lock now reports
+  `origin-root-unbindable` rather than the set-aside-area reason `locks-dir-changed`. A file or
+  symlink refusal carries the same remedy text as a folder ("Move it aside first…", "Nothing was
+  restored…"). `restoreClassOf` and `RESTORE_CLASS`, which 6d-ii exported by mistake, are no
+  longer exported.
+- **Changed**: SMI-6531 -- the park kind `fan-out-overwrite` is replaced by `fan-out-staging`,
+  `fan-out-symlink` and `fan-out-backup`, one per caller, so restore can tell Skillsmith's own
+  staging and backup folders from a link a user would want back. No park caller is wired to write
+  these yet, so no existing record carries the old kind; a record that still does is refused as an
+  unknown kind.
+- **Added**: SMI-6531 -- A1 step 6d-i: `withParkedAreaLock()` takes lock 1′, the lock a parked area
+  is pruned and restored under, at `<stateRoot>/locks/parked-<key>.lock` (`parkedLockPath()`, and
+  `parkedLockTarget()` for the name `withFileLock` takes). It runs a callback under the lock and
+  returns `{ ok: true, value }`, or `{ ok: false, stop }` when the lock is busy, the state root is
+  missing, or the `locks` folder is not a real private folder, or changed or was removed while the
+  lock was being taken. A path that is not a lock 1′ file is a `TypeError`, and a request made
+  while holding a skills-root lock (1 or 1′) is refused with a `LockOrderError`, both before
+  anything is created. The folder is made if absent (mode 0700), bound by identity, and checked
+  before the claim, right after it and again on request (`ctx.recheck()`, which throws
+  `ParkedLockChanged`). The claim itself is checked by content on an `O_NOFOLLOW | O_NONBLOCK`
+  descriptor, so a FIFO, a symlink or an oversized file at the lock path is refused. The third
+  check requires a v1 claim naming this process and host; `recheck()` requires the pid, host and
+  token it read there. Any other claim stops with `locks-dir-changed` (detail `claim-not-ours`)
+  and `fn` never runs. When `locks` is not the bound folder after the claim was taken, the result
+  carries `stranded` (on `ok: true` and `ok: false`; `strandedOf(error)` for an error `fn` threw):
+  a claim may have been left in the folder that moved away. It names no claim and no certainty.
+  Stated residuals (ADR-166 D-0; each needs the user's own account): a claim forged with this
+  process's pid and host before the third check; a claim removed before or after it, after which
+  another acquisition in this process can take the path and be bound; a claim rewritten in place
+  after it, which is reported as `stranded` only if `locks` then moves; a swap reversed before the
+  wrapper's last check (`locks` is swapped out during `fn`, the release finds nothing and the
+  folder is swapped back), which is not reported and leaves the claim at the live path until
+  this process exits. Nothing calls it yet; `skillsmith restore` and `--prune --apply` build on
+  it.
+- **Added**: SMI-6531 -- A1 step 6c-ii-b: `planPrune()` plans a prune from a `listBackups()`
+  listing, a `PruneRequest` and the lock each copy's deletion would hold (`assignLocks()`,
+  `parkedLockPath()`). It reads its arguments and touches no filesystem. No selector selects
+  nothing; selectors intersect over both stores; `keep` selects only when given, and a `keep` below 1 (or not an integer) is refused with a `TypeError`. A protected tree,
+  a tree whose protection is unknown, a mounted copy, a copy with no lock, a copy no deletion job
+  can name, and (without `includeKept`) a kept kind are never selected, and each appears in
+  `excluded` with its reason. Groups come in ascending bytewise order of the lock path, each with a
+  digest a scoped re-plan reproduces. The plan carries no authorization. A live update record's
+  `backupDest` now protects that exact tree as its own rule (`backup-dest`). Each parked row now
+  carries `protection`, decided by the listing from every root's records and every parked area,
+  as a backup's is, so a scope, `--root` or `--client` never changes it; the planner reads it and
+  computes none. A backup tree whose sidecar names a root or client other than its area's gets no
+  lock. An index-only area of kind `init-rollback`, `agent-uninstall` or `companion-rollback`
+  takes lock 1′ of the area, and one of any other recognised parked kind takes lock 1 of the skills
+  root holding it, bound read-only, and only
+  when discovery found that root (its update records were scanned); in a root nobody scanned the
+  lock is unknown and the copy is kept. A row whose protection was never decided reads unknown,
+  and the planner selects only on an explicit `unprotected`.
+- **Added**: SMI-6531 -- A1 step 6c-ii-a: `listBackups()` lists both stores of set-aside copies
+  (update backups and parked copies), unfinished prunes, legacy leftovers and the older MCP backup
+  store, and classifies each copy mounted, held, unverified, changed or clean. Sizes are allocated
+  bytes, with hard links counted once. `evaluateParkedUsage()` warns per disk over min(1 GB, 5% of
+  free space), and also whenever an entry could not be measured or free space could not be read; it
+  says "set-aside folders". Both only read. The accounting is one ledger (`accounting` on the
+  listing): every name the listing reads in every store and at every level, every store or area
+  folder itself, and every path the parked index names gets exactly one verdict. It is measured
+  (its bytes on disk), could not be measured (with the reason: refused, unreadable, a symlink where
+  a store folder belongs, an index that cannot be read, an index line that cannot be parsed, or a
+  size walk that did not finish), or counts for nothing for one of three reasons only: it does not
+  exist, it vanished while being listed (proven by listing its folder again; a name that is not
+  valid UTF-8 cannot be looked up and is never counted as gone), or it is a legacy leftover (D7).
+  Such a verdict covers its own path only, never another path under it. Hidden files and folders
+  are measured like anything else. The warning reads the ledger and nothing else, so nothing the
+  listing saw, or knows it could not see, can be left out of both. `scope` narrows only what is
+  shown: the protection facts and the warning still read every area. `--root` and `--client` count
+  what they hide (`excludedByRoot`, `excludedByClient`) from the same ledger rows, anomalies and
+  refused areas included. A kept tree's protection is `protected`, `unprotected` or `unknown`. A
+  `.skillsmith-staging` that is a symlink is not followed. A static test pins every listing module
+  to read-only fs calls, a second checks every import it reaches into a writing module, through any
+  depth of calls and every shape of write (named, namespace, callback and `fs.promises` forms,
+  computed keys, destructuring, aliases, re-exports), and a third walks every service and CLI module
+  the listing reaches for any write the zero-mutation spy cannot see.
+- **Changed**: SMI-6531 -- the companion-rollback park caller writes kind `companion-rollback`, not
+  `install-rollback`. No caller passed it yet, so no parked copy on disk carries the old kind.
+- **Changed**: SMI-6531 -- the prune walker's mount re-check and the listing's classifier share one
+  verdict. A copy root that is a symlink is no longer realpath'd for the mount check (a mount on a
+  symlink path lands on its target, and the walker removes the link itself), so a dangling link or
+  a link to `/` is no longer stopped as mounted. A non-symlink root whose realpath fails is still
+  treated as mounted. A path that turns into a symlink between a lister's own check and the mount
+  check is now refused instead of followed.
+- **Added (internal, no caller yet)**: SMI-6531 -- A1 step 6c-i: ADR-166 D-11's deletion engine
+  is ported from the SMI-6676 spike into `src/install/prune.*.ts`. A walker child re-checks one
+  approved copy (its file type included), stages it with its sidecar in a private
+  `.prune-<16 hex>` directory on the same device, verifies it there (identity, mountinfo, a
+  stable-read hash, the sidecar byte-exact), then writes the approved inventory to the staging
+  directory, durably and once, before its first delete. Prune deletes only approved entries: every
+  delete, on the first run or a resume, must match a row of that inventory by inode and metadata,
+  and on a resume by content too. Anything else (a swapped-in, moved-in or recreated entry) is kept
+  where it is and reported, and the walk goes on. That includes any entry directly in the staging
+  directory that is not prune's own metadata, and any entry that appears in a directory after the
+  walk read it. A directory whose identity changed stops the walk instead. A `deleting` marker
+  written after the inventory and before the first delete records the run ID and the inventory's
+  sha256, and a resume is offered and accepted only when the intent, the marker and the inventory
+  agree. A leftover without a valid, bound inventory deletes nothing.
+  The walk renames, re-checks and unlinks; it never follows a link, never crosses a mount,
+  never renames onto an existing name and never renames anything back. A run removes a directory
+  only after renaming it itself, so a resume leaves directories in place and the listing reports
+  them for the user to remove. The sidecar goes last, and only once no entry is kept, so a stopped
+  walk keeps its restore metadata. A resume re-checks the staging directory against the
+  inventory's own record of it and the intent on disk. It also ships the read-only leftover
+  inspection, which diffs a leftover against its inventory, and the strict sidecar
+  schema for parked copies and backup-area trees; the backup schema is one shared fs-free parser,
+  `install/backup-sidecar.strict.ts` (recovery moves onto it in SMI-7214). Nothing in core, the
+  CLI or the MCP server calls it, and nothing is exported from the package:
+  `doctor backups --prune --apply` wires it in 6c-iii. A static fs boundary test checks every
+  `prune*.ts` module and pins the fs calls, their argument shapes and the Node builtins each may
+  use.
+- **Changed (internal)**: SMI-6531 -- #3226 retro: `prune.leftovers.ts` no longer carries the
+  unreachable `staged` branch and `interruptedDelete` field (a leftover that gets an `item` has
+  always had its `deleting` marker, so its state is `interrupted-delete`), the unused
+  `sameLeafPre` helper is removed from `prune.walk.shared.ts`, and the prune tests' harness drops
+  hook fields and actions nothing uses. No behaviour change.
+- **Added**: SMI-7201 -- `EmbeddingService` now reports every mock embedding it serves while the
+  dev container's Tier-B pair flag (`/run/skillsmith/tier-b-pairs.state`, written at container
+  boot when a native package and its JS parent have drifted, or the check could not run) exists:
+  one `console.error` per mock vector, naming the flag's state and the remedy, not silenced by
+  `SKILLSMITH_QUIET`. A flag that exists but cannot be read counts as `unreadable`, never as
+  healthy. Every mock vector, including a deliberately configured fallback (`useFallback: true`),
+  is reported, since it is a mock either way. With no flag, behaviour is unchanged. New optional
+  `EmbeddingServiceOptions.tierBFlagPath` (the flag's location; for tests).
+- **Changed (internal)**: SMI-6531 -- #3213 retro: `skill-recovery.plan.ts` no
+  longer re-exports the `PlanOptions` type, which nothing imported from it (it is declared in
+  `skill-recovery.types.ts`; the package's public exports are unchanged), and the docblocks of
+  `skill-recovery.plan.abandon.ts` and `skill-recovery.plan.actions.ts` now say that no waiver
+  reaches `--abandon` and what tables the actions file holds.
+- **Fixed**: SMI-6531 -- `planRecovery` now refuses a request carrying `acceptIdentity: true`
+  with any action but `apply` and `undo` (`recovery-not-offered`, "--accept-identity applies
+  only with --apply or --undo, not --<action>", no paths), before it lists or classifies any
+  root, so nothing is changed. Before, `--abandon`, `--park` and `--clean-staging` accepted it
+  and planned against an identity-changed class the waiver had rewritten. `executeRecovery`
+  refuses a plan whose request carries it for such an action the same way, before binding or
+  locking the root. The listing takes no action, so `listRoot` and `listRecovery` no longer
+  take `acceptIdentity` (`ListOptions` has no such field), and `ClassifyContext` (what
+  `reportOp` classifies with) no longer has it either: a JS caller passing it anyway has no
+  effect, and the op is classified as it is. The waiver is now an internal value only
+  `planRecovery` and `executeRecovery` make, from the request's flag and an action that takes
+  it. The actions it applies to are one exported table, `ACCEPT_IDENTITY_ACTIONS` (with
+  `acceptsIdentity`), which the CLI and the refusal hint's identity clause read too.
+- **Changed**: SMI-6531 -- #3209 retro: `doctor recovery` refusal hints are now derived from
+  what is offered. A refusal's detail ends with a hint computed from the plan table for the
+  same class: `offered here: --a or --b` naming every other action offered, then the actions
+  offered only with `--unsafe-unverified-owner` under their own clause, or `no other action is
+  offered here`; a refusal of `--apply` or `--undo` for an `identity-changed` class (the two
+  actions `--accept-identity` is taken with) adds "with --accept-identity this action waives the
+  identity check, and its plan is printed before any change" (that flag is named, not computed:
+  the listing never reads it), except when the refusal is `recovery-other-user`, which no flag
+  gets past. A refusal of `--clean-staging` or `--park` for a verified record now says what that
+  action acts on (`--clean-staging`: an op dir with no record; `--park`: an unreadable record).
+  No refusal names another action by hand any more,
+  so none can name one that refuses (a stray entry used to leave "offered here: --abandon" on a
+  row where `--abandon` refused too). `planAction` is a thin wrapper over the hint-free table;
+  `RECOVERY_ACTIONS` now lives in `skill-recovery.plan.actions.ts` and is still re-exported
+  from `skill-recovery.plan.ts`; `PlanOptions` lives in `skill-recovery.types.ts`. The detail
+  text is in the listing digest, so a listing digest taken before upgrading comes back
+  `plan-changed` afterwards: list again. There is no change to the `--json` shape, but the text
+  of several fields changes: every refused plan's `detail` (the listing's `plans[].detail`,
+  and the plan and result an action prints with `--json`), the listing's `digest`, which
+  hashes it, and `NoRecordIntent.blocked` for an abort-new intent (`ABORT_NEW_BLOCK`), which
+  was "an abort-new intent: --clean-staging finishes it" and is now "its park intent is abort
+  cleanup's (kind abort-new)", so `doctor recovery --json`'s `class.intent.blocked` changes
+  for those ops.
+- **Added**: SMI-6531 -- A1 step 6b-iii: `--abandon` is performed, for a verified record no
+  normal recovery action can act on: a moved operation (another root or folder, or a copy),
+  one whose trees are the right content in the wrong folders, one whose abandon began (AB),
+  "anything else" with a record, and the post-keep S2′ row, the one row it is offered in. Every
+  other row refuses it and names the action that runs there. It keeps each of `old/`, `new/`
+  and `undone/` still in the folder through `publishTree` as `abandoned-old`,
+  `abandoned-new` or `abandoned-undone` (a keep that had started resumes with its own kind), and
+  each copy temp of the operation with no sidecar as `partial-copy`, into the backup area of the
+  root being scanned, named with the folder's own name; each `abandoned-*` sidecar records the
+  folder's identity (`opDirIdentity`), so a copy's abandon in the same area never makes the
+  original look abandoned. Then only metadata goes, `record.json` last, and the folder is
+  `rmdir`ed, or across devices parked whole behind a `move-source` intent naming the folder
+  itself, which `--abandon`, `--apply` and `--undo` finish after a kill. The space block and the
+  park-intent precheck run before any change, as for `--apply` and `--undo`. A moved record is
+  now checked for consistency (else it is unreadable, for `--park`) and carries the facts the
+  plan reads. The `abandoned-*` kinds are kept even when a tree cannot be hashed. The plans of
+  `--apply`, `--undo` and `--abandon` now state their finish step for step, every metadata file
+  and sync by name, both finishes while a source is still to be kept. An op dir holding an
+  entry that is neither a role's tree nor a metadata file doctor adopts (a `.DS_Store`) is now
+  refused at plan time by `--abandon`, `--apply` and `--undo`, naming it, with nothing changed
+  (`OpFacts.strays`); before, the run kept trees and then stopped `op-not-empty` on every rerun.
+  `--abandon` likewise refuses a sidecar temp it would have to unlink but cannot prove is the
+  operation's (a P0 temp, or a started R1 or R2), and checks every source's identity before
+  its first change. A copy temp's `partial-copy` keep killed after its sidecar and before the
+  rename (`KeepGroup.pendingTemp`) is now finished by the resume (`--abandon`, `--apply` or
+  `--undo`) with that rename, instead of leaving a sidecar with no tree that no action could
+  pass. Only a one-to-one pair is finished: when several sidecars name one copy temp, or one
+  names several, every action refuses before any change, naming the ambiguity.
+- **Removed (internal)**: SMI-6531 -- `PERFORMED` is gone: every recovery action is
+  performed, so the set equalled `RECOVERY_ACTIONS`.
+- **Fixed**: SMI-7205 -- a state root deep enough that a park intent passed 4096 bytes no longer
+  strands an operation. The cap on `park-intent.json` (`INTENT_CAP`, shared by the writer and
+  doctor's reader) is now 64 KiB, as the sidecar's: a path cannot exceed about 4 KiB, and even
+  its worst JSON escaping is about 24 KiB, so every real intent fits. `--apply` and `--undo`
+  finish a recorded operation, and `--clean-staging` an unrecorded one, under any state root
+  instead of refusing `staging-unsafe`. The update's, abort cleanup's and doctor's up-front
+  prechecks are unchanged; they now size against the new cap, and their refusal names it, so
+  no real path reaches that refusal any more. No released version reads a park intent.
+- **Changed**: SMI-6531 -- #3208 retro: where only `--abandon` could act (a moved operation,
+  or an "anything else" class with a verified record), the refusal of `--apply` and `--undo`
+  now says "only --abandon could act" instead of "only --abandon is offered", since
+  `--abandon` can itself refuse (a stray entry, an unprovable temp, an ambiguous partial-copy
+  keep). For an "anything else" class with no verified record, `--abandon` refuses too, so
+  that refusal says "so no record verifies: --abandon acts only on a verified record"
+  instead. The rule that
+  names where a pending partial-copy keep finishes (`pendingOf`) lives in one place (the
+  pending module) instead of three, and two internal exports nothing imported
+  (`ABANDONED_KIND`, `isChangedAfterCopy`) are private. Comments now say that an orphan copy temp named by a pending
+  partial-copy keep is finished by its rename. No other behaviour change.
+- **Changed**: SMI-6531 -- #3204 retro: the internal `nearestDevice` helper is private to
+  `skill-recovery.mark.ts` again (it was never a package export), and the recovery modules'
+  comments now describe the park-intent precheck as running on any device. No behaviour change.
+- **Added**: SMI-6531 -- A1 step 6b-ii: `--clean-staging` is performed for an operation
+  folder with no `record.json`. With a verifying `park-intent.json` it finishes that park
+  (`abort-new` with caller `abort-cleanup`, or `move-source` as `--apply` does). Without one it
+  keeps `new/` through `publishTree` as `unrecorded-new` (a keep abort cleanup started resumes
+  with its own kind), unlinks the provable temps and then `owner.json` last, and `rmdir`s the
+  folder; across devices the verified `new/` stays and the folder is parked whole behind a
+  `move-source` intent (whose owner is chosen as the Fixed entry below describes). Whether
+  `new/` crosses
+  devices is decided when the copy runs, so the keep plan's `remaining` lines state both
+  finishes, each in the order its executor takes: on one device the temps, `owner.json` and
+  the `rmdir`; across devices the unlink of a provable `park-intent.json.tmp` first, then the
+  intent, the other temps, `owner.json`, and the park of the whole folder with no `rmdir`. The
+  plan for finishing a verifying intent (`--clean-staging`, `--apply`, `--undo`) also names the
+  sync of the folder made after its temps or `owner.json` are unlinked. It is offered only when
+  `owner.json` names a process on this host that is gone (`probePidAlive`: `EPERM` counts as alive), or with `unsafeUnverifiedOwner`, except
+  that a verifying intent with no `owner.json` left needs neither; the owner verdict is in the
+  serialized plan, so a change before the lock is `plan-changed`. The provable temps finished
+  with an intent (by `--clean-staging`, `--apply` or `--undo`) are named in the plan. An
+  entry doctor cannot prove it wrote (a partial temp, an intent that does not verify, `old/`
+  without a record, a stray file) refuses with zero mutation, naming it. Nothing is deleted:
+  only metadata and the emptied folder go.
+- **Fixed**: SMI-6531 -- no path writes a `park-intent.json` that doctor's reader would refuse.
+  The intent's bytes are produced in one place and put through the reader's own acceptance
+  first (its byte cap, `INTENT_CAP`, shared by the reader and the writer, then the schema
+  check): an intent naming the op's own owner (the folder's `owner.json`) is written when the
+  reader accepts it, else one naming this process (doctor's own, also used when there is no
+  `owner.json`), else nothing (`staging-unsafe`, naming the size). A cross-device `--apply` or
+  `--undo` writes its intent naming doctor's own process, whatever `owner.json` holds. The same
+  check, on
+  the worst case of the intent (the longest kept name and the longest identity), runs before
+  the first mutation of doctor's `--apply`/`--undo` and `--clean-staging` (whenever they keep
+  a tree) and of abort cleanup (whenever the staged folder will be parked or kept), on any
+  device: a bind mount of one filesystem shares `st_dev` yet its rename fails `EXDEV`, so no
+  device check can rule a park intent out. Doctor's refusal says "could be up to N bytes"
+  (the worst case), "nothing was changed", and its remedy: for `--clean-staging`, run it
+  again with `--state-root` naming a state directory with a shorter path; for `--apply` and
+  `--undo`, none (the record fixes the backup area). `swapInPlace` runs it before it makes
+  its operation folder, on any device, for both intents an update could write (its step-13
+  `move-source` and abort cleanup's `abort-new`): an update whose state root is too deep is
+  refused `staging-unsafe` (since SMI-7205's 64 KiB cap, no real path reaches this), `staged: 'none'`, "the update was not started", with no
+  operation folder, record, backup or manifest change. It cannot wait to learn whether the
+  backup crosses devices: that is known only from `EXDEV`, after the commit. The update's
+  process owner is read once, so `owner.json`, `record.json` and the intent name one host. A
+  move-source intent under the state root `/` now resolves its target instead of being
+  blocked.
+- **Changed**: SMI-6531 -- A1 step 6b-ii (O1): the swap writes `client`, `scope`, `dirName`,
+  `manifestKey` and `stateRoot` into `owner.json`, and an `abort-new` park intent carries them
+  as schema 2 (schema 1 is still accepted; `move-source` intents stay schema 1). Doctor uses
+  them as routing hints only, validated all or nothing (`scope` against `InstallScope`,
+  `global` or `workspace`), else the client-`none` layout. A `move-source` intent's park takes
+  its scope from `owner.json`'s attribution only when that attribution names the same client,
+  state root and folder as the intent's own target, else `none`. A
+  `--park` of an unreadable record now names the attributed client. `CLIENT_IDS` and
+  `PARKED_INDEX_FILE` are defined in modules with no filesystem import (still re-exported from
+  their old homes), so the classifier can resolve the attribution.
+- **Changed**: SMI-6531 -- A1 step 6b-ii: `UpdateTarget.scope` and
+  `BuildUpdateTargetInput.scope` are typed `InstallScope`.
+
+- **Added**: SMI-6531 -- A1 step 6b-i: `planRecovery` and `executeRecovery` (now in
+  `skill-recovery.exec.ts`) take any of the five recovery actions. Targeting is shared: an
+  empty target operation folder is removed with one `rmdir` by any action, and
+  `already-parked` is report-only for all of them. `--park` is performed: for an `unreadable`
+  record whose folder was listed, the classifier also reads each entry's `lstat` and the
+  folder's tree hash (the park guard's own walk), so the plan states what moves and the
+  re-plan under lock 1 covers it. `--park` is offered only when that hash can be computed and
+  the folder's uid is the effective uid (else `recovery-other-user`); a folder whose own
+  `lstat` or listing failed, or that the walk cannot read (a persistent `EIO`, a FIFO, socket
+  or device), is refused at plan time with nothing changed, naming the walk's reason, path and
+  errno. The park runs through `parkOpFromStaging` as caller `doctor-park`, kind
+  `unreadable-record`; a hash failure between the check and the park ends `stopped/bind-failed`
+  (the gate) or `stopped/guard-unreadable` (the park's own walk) with nothing moved. O1's reader
+  (`skill-recovery.attribution.ts`) validates an operation folder's attribution all or nothing
+  and otherwise uses the client `none` layout, which supplies `--park`'s client and parked-index
+  path. A folder entry whose own `lstat` failed is refused the same way, naming it. A `--park`
+  that stops reports whether the folder is still where it was (`opDir.stillThere`) instead of
+  saying the record is gone.
+
+- **Changed**: SMI-6531 -- A1 step 6b-i: the write path's refusal for a record this user may
+  not open (`EACCES`/`EPERM`) now says it is another user's update and to run
+  `skillsmith doctor recovery` as that user, instead of naming `--park`, which doctor refuses
+  there; when several kinds of record block the root, each is named. `remediationFor` maps
+  `recovery-record-unreadable` to `doctor recovery` with action `park` (was `fix-permissions`),
+  or with no action for an `EACCES`/`EPERM` errno (another user's update), `recovery-conflict`
+  to action `undo`, and `recovery-ambiguous` to `doctor recovery` with `pickRoot` (`--root`); the `'quarantine'`
+  action literal is renamed `'park'`.
+
+- **Internal**: SMI-6531 -- #3198 retro: `skill-update.owner.ts`'s header no longer claims A2
+  fills `plan.identityMismatch` from `manifestKeyOwner` (nothing produces it yet), and the step 7b
+  entry below says which `installPath` errors are `manifest-key-conflict` and which are
+  `probe-failed`. No behaviour change.
+
+- **Added**: SMI-6531 -- A1 step 7b: the in-place update of an existing tracked skill folder,
+  as a library with no production caller yet (`update` still calls `install()` until A1 step 9).
+  `buildUpdateTarget` binds the folder `update` diffed: its native real path must be a directory
+  directly inside the skills root's real path and on the same device, the manifest key comes
+  from the folder's own name (never the upstream name), a folder with no entry is refused
+  `untracked`, an entry whose `installPath` is invalid, relative, absent on disk or names another
+  folder is refused `manifest-key-conflict` (§4.3 row 4, taken from A2's own code; any other
+  error resolving it is `probe-failed`), and a key
+  that does not own the folder (another key records it, by the
+  `installPath`, earliest `installedAt`, then smallest-key rule) is refused `identity-mismatch`
+  naming the owner (`manifestKeyOwner`). `planSkillUpdate` fetches and scans SKILL.md and the
+  optional files through `install()`'s own pipeline, with the optimizer off, and plans a write
+  set of only the files whose bytes differ, each a modify or a create; nothing is ever removed,
+  and a symlink, directory, FIFO or hard link at a write-set path is refused
+  `unsupported-entry`. The new manifest entry is computed once, at plan time: the version, the
+  update time, the SKILL.md hashes, and a hash for every fetched optional file merged into the
+  existing `fileHashes`; every other field is kept. `updateInPlace` runs the swap through the
+  real manifest port with the plan's sealed entries and bytes, and when the backup publish stops
+  on a full state root its result names the command that finishes the update (`next`:
+  `skillsmith doctor recovery --apply <opId>`). `SkillInstallationService.updateInPlace`
+  delegates to it.
+
+- **Internal**: SMI-6531 -- `install()`'s fetch-and-scan pipeline moved to
+  `skill-installation.fetch-scan.ts`, so the in-place update planner runs the same trust-tier,
+  skip-scan, scan and confirmation gates. No behaviour change to `install()`.
+
+- **Internal**: SMI-6531 -- the update-target gate's §4.3 row 4 checks are extracted unchanged as
+  `entryInstallPathVerdict`, `resolvedPathVerdict` and `rowFourReason`, which both the gate and
+  the in-place update's target builder call. No behaviour change to the gate.
+
+- **Internal**: SMI-6531 -- `skill-swap.xdev.ts`'s header now states the full `sourceUnchanged`
+  rule for a full-device keep (`ENOSPC` or `EDQUOT`): the source still matches its sidecar and
+  the kept temp is a subset of it. No behaviour change.
+
+- **Internal**: SMI-6531 -- three doc comments on the space checks (`skill-recovery.mark.ts`,
+  `skill-swap.space.ts`, `skill-swap.xdev.ts`) are rewrapped to the 100-character width. No
+  behaviour change.
+
+- **Fixed**: SMI-6531 -- the `state-root-full` message no longer names `skillsmith doctor backups
+  --prune`, which is not available yet (it arrives in A1 step 6c). The space check states the
+  shortfall (the device, the free space, the space needed) and says to free space on the state
+  directory's device by hand. It names no next step, because six callers reach it (the update's
+  backup and undo, abort cleanup, and doctor's resume, run and cross-device moves) and each has
+  its own: the update has already installed the new tree and kept its record, so it is not
+  rerunnable (`recovery-pending`). Before it changes anything, `doctor recovery --apply`/`--undo`
+  checks that its copies will fit; when they won't, it refuses with nothing changed and adds
+  "then run this command again". A copy that still runs out of space later stops with the record
+  kept, and doctor prints that the same command resumes it. Its plan note states the facts only,
+  since the read-only listing shows it too.
+
+- **Added**: SMI-6531 -- A1 step 6a-iii: `skillsmith doctor recovery --apply <opId>` and
+  `--undo <opId>` are supported, on one device and across devices. With the backup area on
+  another device, each keep copies the folder, verifies the copy against the source, and only
+  then counts it as kept; the verified source stays in the operation folder, which is set aside
+  whole once its metadata is removed (the parked copy is reported). A run stopped anywhere in a
+  copy is resumed by the same command: a copy that does not match is kept as `partial-copy`,
+  never removed, and the copy starts again. When doctor's copies clearly won't fit, it refuses
+  `state-root-full` before changing anything, telling the user to free space on the state
+  directory's device and run the command again (the prune command, `skillsmith doctor backups
+  --prune`, is not available yet). A copy that still runs out of space later stops
+  `state-root-full` with the record kept, and the same command resumes it; an interrupted copy's
+  temp is first kept as `partial-copy`, so a stop there has kept it. When doctor's own copy runs
+  out of space, the update's record is marked with where, as the update itself does. If setting
+  the folder aside does not finish, the result says so with `removal-not-done`. No folder is
+  removed. A run killed after the record was removed is finished by the same command: an
+  operation folder with no record whose `park-intent.json` verifies is set aside as the intent
+  says. One already set aside is only reported (`already-parked`: doctor takes no action and
+  neither verifies nor syncs that copy), in the listing too. An opId that is an operation folder
+  in one root and set aside in another is `recovery-ambiguous`; `--root` picks one. A set-aside
+  copy together with a skills root whose staging cannot be read safely (unsafe staging) is also
+  `recovery-ambiguous` and exits 1. A
+  `move-source` park intent now also names its verified copy (`backupPath`).
+
+- **Internal**: SMI-6531 -- A1 step 6a-ii: internal groundwork for `skillsmith doctor
+  recovery`, which 6a-iii (above) makes a supported command. Core can now finish or undo, on one
+  device, an update a crash left: it plans without a lock, then takes the root's write lock,
+  reads everything again and changes nothing if any of it differs. It removes no folder, only its
+  own metadata files (each checked by identity and bytes first) and the emptied operation folder.
+  Records on another device, or marked full-device, were refused at that step (6a-iii above
+  lifts it). The audit record is appended only if the journal holds none for the operation; a
+  journal it cannot extend is reported, not fatal.
+
+- **Internal**: SMI-6531 -- A1 step 6a-ii: the update's manifest commit moved to
+  `skill-swap.commit.ts`, shared with that groundwork. A failure inside the manifest lock (an
+  unreadable manifest, or the lock not acquired) now stops `manifest-write-failed` naming the
+  cause, instead of `write-failed`; the record is kept either way. The update remediation data
+  for a moved record and for a changed identity now points to `doctor recovery` instead of the
+  manifest reconcile tool. No command calls any of this yet.
+
+- **Added**: SMI-6531 -- A1 step 6a-i: the read-only half of `skillsmith doctor recovery`, in
+  core. It finds every skills root (the nine client roots, the workspace roots from the current
+  directory, every root the manifest names, and any extra `--root`), counting a root reached by
+  two paths once and creating nothing, not even a missing root or its staging folder. For each
+  operation folder an unfinished update left, it says what state the update stopped in (not
+  swapped, between the two renames, swapped, committed, mid-undo, an abandon begun, a record that
+  cannot be trusted, a root or folder that has moved, a copy where the original folder was, or
+  none of these), how far each kept copy got, and what each repair would do to the old folder, the
+  new folder and the manifest. No repair removes a folder: each ends installed, kept or untouched.
+  It also lists leftover clock-check probes and each root's write lock. A repair of an update
+  another user started is refused, whatever its state. Everything the listing
+  reads goes through one reader, and a hash of what it read is kept with the plan, so a later
+  step can tell that anything changed. Nothing runs a repair yet.
+
+- **Changed**: SMI-6531 -- A1 step 6a-i: the update record (`record.json`, schema 1) now also
+  names the kind of operation, the install scope and the skill folder's name, and a record
+  without them is unreadable. No record written by a released version exists. `swapInPlace` now
+  refuses an input whose state root is not the folder holding its manifest, or whose folder name
+  is not the name of its path, before it writes anything. The refusal a write gives for a record
+  naming another skills root now points to `skillsmith doctor recovery`, not to `--park`.
+
+- **Added**: SMI-6531 -- A1 step 7a: `createManifestPort`, the manifest commit the in-place update
+  and doctor share. Under the manifest lock it classifies an entry as planned, updated or changed,
+  and writes only that one entry, refusing with `ManifestEntryChanged` if it changed since the plan.
+  Entries are compared in a canonical form (keys sorted at every depth, arrays in order, `null`
+  distinct from absent), and an update may write only five fields. The swap's commit now re-hashes
+  the new folder before taking the manifest lock, so the lock's hold no longer grows with the size
+  of the skill. An undo after a failed manifest check now also drops the `live-folder-changed`
+  warning, since the edit it named moved to the kept copy. No command calls this yet.
 
 - **Changed**: SMI-6531 -- PR #3165 retro: the update probe's record-check docs name every error
   case, and the full-device marker test checks that its trigger fired. No behaviour change.
@@ -51,7 +641,8 @@ All notable changes to `@skillsmith/core` are documented here.
 
 - **Added**: SMI-6531 A1 step 4c -- `swapInPlace` now backs up across devices when the state root is
   on another filesystem. It first estimates the space the copy needs and refuses with
-  `state-root-full` (naming `skillsmith doctor backups --prune`) when it clearly won't fit. It
+  `state-root-full` (stating the shortfall and telling the user to free space on the state
+  directory's device; the prune command is not available yet) when it clearly won't fit. It
   copies the old folder into a temp, verifies the copy against the source by tree hash, keeps a copy
   that doesn't match as `partial-copy` and copies once more, then moves the verified copy into
   place. The source is never removed: the operation's staging folder is parked whole, with a park

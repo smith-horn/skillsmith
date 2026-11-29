@@ -4,10 +4,13 @@
  *
  *  1. `check`; `rename(realDir, OP/undone)`; sync OP, then R.
  *  2. `check`; claim `realDir` with `mkdir`; sync R; `rename(O, realDir)`; sync
- *     R, then OP. `claimPublish` makes the claim, syncs R, renames, and syncs R
- *     again; this module adds the `check` before the rename (claimPublish's
- *     `afterClaim`), refuses a failed sync it reports, and adds the final sync
- *     of OP, the source parent, which `claimPublish` does not make.
+ *     R, then OP. `claimPublish` makes the claim, syncs R, renames, syncs R
+ *     again, then syncs OP, the source parent (`syncs.source`); this module
+ *     adds the `check` before the rename (claimPublish's `afterClaim`) and
+ *     refuses a failed publish or source sync with `write-failed`. Its own
+ *     `syncDir(OP)` afterwards runs on a fresh descriptor, which can report
+ *     success after an earlier fsync error, so it does not stand in for the
+ *     source sync.
  *  3. Hash `undone/`: `postTree` is kind `undone`, anything else `conflict`
  *     (warned, `conflict-kept`).
  *  4. `publishTree(undone/, kind)`; the caller then runs step 13.
@@ -36,6 +39,7 @@
  * @module @skillsmith/core/services/skill-swap.undo
  */
 import fs from 'node:fs'
+import path from 'node:path'
 import { claimPublish } from './skill-tree.js'
 import { treeHashOf } from './skill-tree.js'
 import {
@@ -90,7 +94,7 @@ async function recreateEntry(
   st.warnings.push({ code: 'conflict-kept', path: kept })
 }
 
-/** Undo step 2: O back at the path. */
+/** Undo step 2: O back at the path (claim-publish). */
 async function restoreOld(st: SwapState, oldDir: string, realDir: string): Promise<void> {
   const root = st.binding.root
   check(st)
@@ -117,20 +121,41 @@ async function restoreOld(st: SwapState, oldDir: string, realDir: string): Promi
   trace(st, { op: 'dirsync', path: root })
   trace(st, { op: 'rename', path: oldDir, dest: realDir })
   trace(st, { op: 'dirsync', path: root })
+  // The parent O left (OP), synced by claimPublish after the destination
+  // (8-i-a-3a). Its failure stops the undo here: a later sync of OP on a new
+  // descriptor can report success after the failed write-back (Linux reports
+  // an fsync error once), so the sync below cannot stand in for it.
+  const source = r.syncs.source
+  if (source.outcome === 'failed') {
+    throw new SwapFault(
+      'write-failed',
+      `${path.dirname(oldDir)} could not be synced (${source.code})`,
+      source.error
+    )
+  }
   await syncDir(st, st.opDir)
 }
 
-/** Runs undo steps 1-4. Throws on any failure (the caller reports `stopped`). */
-export async function undoSwap(st: SwapState): Promise<UndoOutcome> {
-  const { oldDir, undoneDir } = opPaths(st)
-  const { realDir } = st.input
+/** Undo step 1: the folder at the path set aside as `OP/undone`; sync OP, then R. */
+export async function undoAside(st: SwapState): Promise<void> {
   await hook(st, 'beforeUndoAside')
-  await renameChecked(st, realDir, undoneDir)
+  await renameChecked(st, st.input.realDir, opPaths(st).undoneDir)
   await hook(st, 'afterUndoAside')
   await syncDir(st, st.opDir)
   await syncDir(st, st.binding.root)
   await hook(st, 'beforeRestore')
+}
 
+/**
+ * Runs undo steps 1-4. Throws on any failure (the caller reports `stopped`).
+ * Doctor runs the same steps one at a time, from the state a kill left:
+ * `undoAside`, then its own `installAt` (`skill-recovery.resume.ts`, which
+ * also restores over an existing empty claim), then the keep.
+ */
+export async function undoSwap(st: SwapState): Promise<UndoOutcome> {
+  const { oldDir, undoneDir } = opPaths(st)
+  const { realDir } = st.input
+  await undoAside(st)
   await restoreOld(st, oldDir, realDir)
 
   const h = treeHashOf(undoneDir)

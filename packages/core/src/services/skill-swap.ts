@@ -12,9 +12,12 @@
  *  6-8. Rename 1 (`realDir` → `OP/old`), rename 2 (`OP/new` → `realDir`),
  *     identity checks; a replaced folder is undone (`target-changed`).
  *  9. Hash O: a foreign write before rename 1 warns `backup-holds-foreign-change`.
- *  10. Commit under one `withManifestLock`: (a) CAS, else undo
- *     (`changed-since-plan`); (b) `check` and `newIdentity`, else `stopped`;
- *     (c) re-hash, warning `live-folder-changed`; (d) pre-commit check; (e) write.
+ *  10. Commit (`skill-swap.commit.ts`, shared with doctor): `check`, `newIdentity`
+ *     and the re-hash (warning `live-folder-changed`) before lock 3; then under
+ *     one `withManifestLock`: (a) CAS, else undo (`changed-since-plan`); (b)
+ *     `check` and `newIdentity`, else `stopped`; (d) pre-commit check and (e)
+ *     write, both inside `write()`. A throw from the hold is `stopped` with
+ *     `manifest-write-failed` (or `pre-commit-check-failed` for a lost lock).
  *  11. Journal append; a failure is `committed` with `incomplete: audit`.
  *  12. `publishTree(O, 'backup')`; across devices a verified copy, O left in OP.
  *  13. Metadata unlinks and `rmdir OP`; across devices the park intent, the
@@ -24,7 +27,9 @@
  * cleanup, `skill-swap.abort.ts`, which removes nothing: it parks OP with an
  * unchanged staged tree, keeps a changed or partial one, and reports which in
  * `staged`; a step-2 `busy` first waits once more for lock 1, UD16. The
- * refusals before OP exists, `ensureSkillsRoot`'s, `bindSkillsRoot`'s and a
+ * refusals before OP exists, `ensureSkillsRoot`'s, `bindSkillsRoot`'s, the
+ * park intent's precheck (`staging-unsafe`, on any device: an intent this
+ * update could write that the reader would refuse, `intentPrecheck`) and a
  * failed `mkdir` of OP, return `staged: 'none'`; a `createOp` refusal after its
  * `mkdir` runs abort cleanup like any other), `stopped` after rename 1
  * with the record kept, `undone`, or `committed` (with `incomplete` when a step
@@ -37,12 +42,8 @@
  *
  * @module @skillsmith/core/services/skill-swap
  */
-import { randomBytes } from 'node:crypto'
 import fs from 'node:fs'
-import path from 'node:path'
 import { appendJournalRecord } from '../journal/writer.js'
-import { getJournalSessionId } from '../journal/path.js'
-import { JOURNAL_SCHEMA_VERSION } from '../journal/types.js'
 import { bindIdentity, sameIdentity } from '../install/park-tree.identity.js'
 import { ensureSkillsRoot } from './skill-root.ensure.js'
 import { treeHashOf } from './skill-tree.js'
@@ -62,15 +63,17 @@ import {
   trace,
 } from './skill-swap.ops.js'
 import type { SwapState } from './skill-swap.ops.js'
-import { backupAreaPath, assertBackupNameFree, publishTree } from './skill-swap.publish.js'
+import { assertBackupNameFree, publishTree } from './skill-swap.publish.js'
 import { warnForeignChange } from './skill-swap.sidecar.js'
 import { finishOp } from './skill-swap.finish.js'
 import { abortUnderLock, describe, noneResult } from './skill-swap.abort.js'
 import { abortAfterBusy, abortBeforeLock } from './skill-swap.abort.wait.js'
+import { intentPrecheck } from './skill-swap.intent.js'
 import { buildNewFolder, createOp, writeOwner, writeRecord } from './skill-swap.staging.js'
 import { refuseIfRecorded } from './skill-swap.scan.js'
+import { assertSwapInput, newState } from './skill-swap.state.js'
 import { undoSwap } from './skill-swap.undo.js'
-import { changedPaths } from './skill-swap.writeset.js'
+import { assertIdentity, commit, journalInput } from './skill-swap.commit.js'
 import type {
   SwapInput,
   SwapOptions,
@@ -183,86 +186,20 @@ async function reverify(st: SwapState): Promise<void> {
     throw new SwapFault('changed-since-plan', 'the manifest entry changed since it was planned')
 }
 
-/** `lstat(p)` is a directory (not a symlink) with `id`, else `SwapFault(reason)`. */
-function assertIdentity(
-  p: string,
-  id: Parameters<typeof sameIdentity>[0],
-  reason: string,
-  what: string
-): void {
-  const now = bindIdentity(p)
-  if (!now.ok || !sameIdentity(id, now)) {
-    throw new SwapFault(reason, `${what} at ${p} is not the one that was planned`)
-  }
-}
-
-type CommitVerdict = 'committed' | 'cas-failed'
-
-/** Step 10 (a)-(e), all inside one `withManifestLock`. */
-async function commit(st: SwapState): Promise<CommitVerdict> {
-  const { realDir, manifest, manifestPath } = st.input
-  return manifest.withManifestLock(async (m): Promise<CommitVerdict> => {
-    if (!(await m.casMatches())) return 'cas-failed'
-    check(st)
-    assertIdentity(realDir, st.newIdentity!, 'target-changed', 'the new folder')
-    await hook(st, 'beforeCommitRehash')
-    const live = treeHashOf(realDir)
-    if (!live.ok) {
-      st.warnings.push({ code: 'live-folder-changed', paths: [path.relative(realDir, live.path)] })
-    } else if (live.hash !== st.postTree) {
-      st.warnings.push({
-        code: 'live-folder-changed',
-        paths: changedPaths(st.postRecord!, live.record),
-      })
-    }
-    try {
-      await m.preCommitCheck()
-    } catch (err) {
-      rethrowLockOrder(err)
-      throw new SwapFault('pre-commit-check-failed', messageOf(err), err)
-    }
-    try {
-      await m.write()
-    } catch (err) {
-      rethrowLockOrder(err)
-      throw new SwapFault('manifest-write-failed', messageOf(err), err)
-    }
-    trace(st, { op: 'manifest-write', path: manifestPath })
-    st.phase = 'committed'
-    return 'committed'
-  })
-}
-
 /** Undo, step 13, and the `undone` result. Failures propagate (phase `swapped`: `stopped`). */
 async function undoAndFinish(
   st: SwapState,
   reason: 'target-changed' | 'changed-since-plan'
 ): Promise<SwapResult> {
   const { keptAs, keptPath } = await undoSwap(st)
-  // Step 9's warning named a backup that an undo never makes.
+  // Step 9's backup warning, and step 10's live-edit one (the edit moved aside), no longer hold.
   for (let i = st.warnings.length - 1; i >= 0; i--) {
-    if (st.warnings[i]!.code === 'backup-holds-foreign-change') st.warnings.splice(i, 1)
+    if (['backup-holds-foreign-change', 'live-folder-changed'].includes(st.warnings[i]!.code)) {
+      st.warnings.splice(i, 1)
+    }
   }
   const r = { status: 'undone' as const, opId: st.opId, reason, keptAs, keptPath }
   return { ...r, ...(await finishOp(st)), warnings: st.warnings }
-}
-
-/** Step 11's journal input. */
-function journalInput(st: SwapState) {
-  return {
-    schema: JOURNAL_SCHEMA_VERSION,
-    ts: Date.now(),
-    session_id: getJournalSessionId(),
-    tool: 'update',
-    action: 'apply' as const,
-    suggestion_id: st.opId,
-    target_path: st.input.realDir,
-    before_hash: st.input.preTree,
-    after_hash: st.postTree,
-    approval: 'update',
-    backup_ref: st.backupDest,
-    detail: null,
-  }
 }
 
 /** Steps 6-13. */
@@ -342,50 +279,6 @@ async function underLock(st: SwapState): Promise<SwapResult> {
   }
 }
 
-function newState(
-  input: SwapInput,
-  options: SwapOptions,
-  binding: SkillsRootBinding,
-  warnings: SwapWarning[]
-): SwapState {
-  const opId = options.opId ?? randomBytes(16).toString('hex')
-  let stateRootReal: string
-  try {
-    stateRootReal = fs.realpathSync.native(input.stateRoot)
-  } catch {
-    stateRootReal = path.resolve(input.stateRoot)
-  }
-  const areaPath = backupAreaPath(stateRootReal, input.client, binding.root, input.dirName)
-  return {
-    input,
-    options,
-    opId,
-    binding,
-    warnings,
-    opDir: path.join(binding.stagingDir, opId),
-    ctx: null,
-    opCreated: false,
-    op: null,
-    area: null,
-    buildIdentity: null,
-    published: null,
-    moveSources: new Map(),
-    owner: null,
-    newIdentity: null,
-    postTree: null,
-    postRecord: null,
-    stateRootReal,
-    areaPath,
-    backupDest: path.join(areaPath, opId),
-    recordRemoved: false,
-    record: null,
-    owned: new Map(),
-    blockedBy: null,
-    phase: 'staging',
-    step: 'audit',
-  }
-}
-
 /**
  * Updates one skill folder in place (plan §3.3): on one device the backup is
  * a rename, across devices a verified copy whose source is parked with OP.
@@ -401,6 +294,7 @@ export async function swapInPlace(
   if (options.opId !== undefined && !/^[A-Za-z0-9_-]+$/.test(options.opId)) {
     throw new TypeError(`invalid opId seam: ${JSON.stringify(options.opId)}`)
   }
+  assertSwapInput(input)
   const warnings: SwapWarning[] = []
   // UD22: an absent root (and missing parents) is made before R is bound.
   const sink = options.trace
@@ -440,6 +334,21 @@ export async function swapInPlace(
   for (const w of binding.warnings)
     warnings.push({ code: 'mode', path: binding.stagingDir, detail: w })
   const st = newState(input, options, binding, warnings)
+
+  // Before OP exists, on any device: a park intent this update could write that
+  // the reader would refuse (a state root deep enough to reach its cap) refuses
+  // the update. Whether the backup crosses devices is learned only from `EXDEV`,
+  // after the commit, so this cannot wait for it.
+  const unreadable =
+    options.skipIntentPrecheck === true
+      ? null
+      : (intentPrecheck(st, 'move-source') ?? intentPrecheck(st, 'abort-new'))
+  if (unreadable !== null) {
+    return withHint(
+      noneResult(st, 'staging-unsafe', `${unreadable}; the update was not started`),
+      await stagingHintBeforeLock(binding)
+    )
+  }
 
   try {
     await createOp(st)

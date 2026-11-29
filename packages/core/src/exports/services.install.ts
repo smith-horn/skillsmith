@@ -109,6 +109,7 @@ export {
   // SMI-5905 Wave 1: content-based install path (private registry).
   type SkillContent,
   type InstallFromContentOptions,
+  type UninstallNotDone,
   type UninstallOptions,
   type UninstallResult as CoreUninstallResult,
   type SkillManifest,

@@ -4,6 +4,266 @@ All notable changes to `@skillsmith/cli` are documented here.
 
 ## [Unreleased]
 
+## v0.8.17
+
+- **Fixed**: SMI-7271 -- (#3290 retro) the read-only notice and the write refusal on the WASM
+  driver name a fix that works for the installed `better-sqlite3`. When it is not installed:
+  reinstall Skillsmith without `--omit=optional`, or fix npm's install error first. The CLI's
+  13.0.3 builds nothing (`gypfile: false`, no install script), so it is never told to rebuild:
+  with no prebuilt binary for this platform the message names the platform and the supported ones
+  (darwin, linux, linuxmusl and win32, on x64 or arm64); on a linux system whose glibc is older
+  than 2.34, which 13.0.3's linux prebuilds need, it names both glibc versions and says to upgrade
+  to a distribution with glibc 2.34 or newer or to use the Skillsmith MCP server, whose native
+  driver builds on older systems; with a binary that did not load otherwise (the file may be
+  damaged) it says to reinstall Skillsmith. Before, every case said to reinstall with install
+  scripts enabled, which does nothing for 13.0.3. The error for a database that could not be read
+  consistently no longer suggests `npm rebuild better-sqlite3`. `skillsmith list` on a database
+  another process is writing now says the database "is being written by another process; try
+  again" instead of "could not be queried".
+
+- **Fixed**: SMI-7260 -- the CLI now installs the native SQLite driver (`better-sqlite3` 13.0.3,
+  an optional dependency). It was bundled out and never installed, so every install used the WASM
+  driver, whose saves could lose the MCP server's writes and corrupt the database. The CLI pins
+  13.0.3 while core stays on 12.10.0, on purpose: 13.0.3 ships prebuilt binaries in its package
+  and has no install script, while 12.10.0 depends on the deprecated `prebuild-install`, which
+  SMI-5427 removed from the CLI's install tree. Core's database tests pass on 13.0.3, except one
+  lock-timing test with no SQLite use that fails on 12.10.0 too (SMI-7263). Where the WASM driver
+  is still in use (the optional dependency skipped with `--omit=optional` or failed to install, a
+  platform with no prebuilt binary, Linux with glibc older than 2.34 (SMI-7272), a damaged
+  prebuilt binary, or `SKILLSMITH_FORCE_WASM`), the database opens read-only and the CLI says so
+  in one line: read commands (`search`, `info`,
+  `list`, `sync status`) work, and a change to the database (by `install`, `remove`, `update`,
+  `import`, `import-local`, `sync`, `sync config`) fails with an error naming the cause and the
+  fix. On a database at an older schema, `search`, `info` and the commands that change the
+  database fail with that error, because the WASM driver cannot upgrade it; `list` still reads it.
+  A first run with no database works with empty local results. `skillsmith list` now reports a
+  database it cannot open (a corruption refusal, with its remedy, or any other open error) in one
+  warning per command, even when no skills are installed, and still exits 0 (ADR-175 § 5: a
+  database fault costs the update column, not the command). With skills installed, that one
+  warning replaces the per-skill "could not be determined" note rather than repeating the cause.
+  Before, a corrupt database with nothing installed printed "No skills installed" and said nothing
+  about it. No database file at all is still not an error.
+  The CLI creates its own state directory, `~/.skillsmith`, owner-only (0700) when it does not
+  exist, which the native driver needs on a first run. It creates no other directory: a database
+  path given with `-d` whose directory does not exist is not created: the native driver refuses it, and the WASM driver serves it in memory and saves nothing.
+
+- **Changed**: SMI-6531 -- A1 step 8-i-a-3a: `skillsmith update` stopped because the staging
+  folder's records could not be listed says "the records of unfinished operations in `<staging>`";
+  `skillsmith restore` warns when the folder the copy was set aside in cannot be synced; `skillsmith
+  doctor recovery` shows an install's set-aside copy as FI4 when another writer changed its manifest
+  entry, with a note that restore does not change that entry; `skillsmith update` whose undo cannot
+  sync the op dir stops instead of reporting the update undone. `skillsmith install` and `skillsmith registry install` are unchanged.
+
+- **Fixed**: SMI-6531 -- (#3280 retro) `skillsmith doctor recovery` offers
+  `skillsmith restore <copy path>` (quoted as one shell word when the path needs it) for an FI4 copy only when restore's sidecar and origin-folder
+  checks pass (no sidecar, or one restore's strict check refuses, gets restore's own reason and "copy
+  it back by hand"; a missing origin folder gets what to create first), and says restore will call
+  the copy different only when restore will. The mount, lock, target and ambiguity checks happen
+  when restore runs.
+- **Added**: SMI-6531 -- A1 step 8-i-a-2: `skillsmith doctor recovery` lists a fresh install's
+  unfinished record with its row (`FI0 not claimed` ... `FI4 rolled back`), a first facts line
+  `install of <dir> into <root> (manifest key <key>)`, no old-folder line, and (FI4) where the folder
+  was set aside; `--json` adds `class.facts.parked`. `doctor backups` says an unreadable
+  "operation record" (was "update record"), since it may be an install's.
+- **Fixed**: SMI-6531 -- 8-i-a-1 (pre-merge gate): `skillsmith remove` refuses (exit 4) when the
+  skill folder changed after it was checked, and no longer removes the cross-client links of an
+  install that claimed the same name while the removal ran; it prints a warning instead. An
+  uninstall that stops after creating `.skillsmith-staging/` still prints its `.gitignore` hint.
+- **Changed**: SMI-6531 -- A1 step 8-i-a-1: `skillsmith remove` sets the skill folder aside
+  instead of deleting it, and prints where it went, about how much space it holds, and the
+  `skillsmith doctor backups --prune --op <opId>` command. When setting the folder aside does not
+  finish it says why on one line, keeps the manifest entry, and exits 4 (other refusals still exit
+  1). If the folder stayed where it was, the skill is still installed; if it had already moved
+  (`held`), the copy is whole in `.skillsmith-parked/` and the line names the `skillsmith restore`
+  command that puts it back. The space warning and any `.gitignore` hint go to stderr.
+- **Changed**: SMI-6531 -- `skillsmith doctor recovery` prints the space warning from core's result,
+  once, before the result, instead of computing it itself.
+- **Added**: SMI-6531 -- A1 step 6d-ii: `skillsmith restore <id>` puts a set-aside copy back where
+  it came from. It shows the plan, asks once (`--yes` skips the prompt and waives no check), and
+  takes `--json`, `--root <dir>` and `--state-root <dir>`. It refuses a copy it cannot place safely,
+  and never replaces something already at the destination. Exit codes: 0 restored or declined,
+  1 refused or failed with nothing changed, 3 not confirmed, 4 stopped after something changed,
+  130 interrupted. No Skillsmith command sets aside a copy this can restore yet (that arrives with
+  step 8), so on a real machine it reports "No set-aside copy matches" when there is no copy at
+  all, and "there is nothing to restore it into" for a copy that came from Skillsmith's own staging,
+  temporary or backup folder.
+- **Fixed**: SMI-6531 -- (#3271 retro) when `skillsmith restore` refuses at run time with nothing
+  changed, it now says "Nothing was restored.", as it already did for a refusal at planning time.
+- **Changed**: SMI-6531 -- `skillsmith doctor recovery` and `skillsmith restore` share one
+  confirmation gate (`confirm-gate.ts`); the prompts and exit codes of `doctor recovery` are
+  unchanged.
+- **Fixed**: SMI-6531 -- `skillsmith doctor backups` called the backup an update record names
+  "protected by parked unreadable record <record>". It now reads "it is the backup the update
+  record <record> names", as `--prune` already did.
+- **Added**: SMI-6531 -- A1 step 6c-ii-b: `skillsmith doctor backups --prune` is a dry run that shows
+  exactly which set-aside folders and kept backups a later `--apply` (not yet available) would
+  delete, with each one's store, kind, class, size on disk and whether it needs a batch or a
+  per-item confirmation, grouped by the lock the deletion would hold. It deletes, moves, creates
+  and locks nothing. Nothing is selected unless you give a selector: `--older-than <days>`,
+  `--keep <n>` (given, it guards the newest n backups of each folder and selects the older ones;
+  not given, the guard of 1 selects nothing), `--client`, `--root`, `--skill`, `--op` or `--path`
+  (repeatable). `--include-kept` also offers kept kinds such as `conflict`, and
+  `--allow-changed <path>` (repeatable) offers a held, changed or unverified copy for a per-item
+  confirmation. A mounted copy is never offered, a tree whose protection or lock is unknown is
+  kept, and every tree the selectors matched but the rules kept is listed with its reason. When
+  `--apply` would refuse (an update record that cannot be read, an area that could not be used),
+  the first line says so and the exit status stays 0. A `--path` that names no tree prune lists
+  exits 1 and says why. The selector options are refused without `--prune`. `--json` prints the
+  plan, with identities as decimal strings and each sidecar as its sha256.
+  An empty or blank value for any option that takes one (`--path`, `--root`, `--state-root`,
+  `--allow-changed`, `--skill`, `--op`, `--client`, `--older-than`; every value of a repeated
+  option) is refused with exit 1 (an empty path used to mean the current directory), `--keep 0` is refused
+  (the newest backup of each folder is always kept), a single-valued option given twice is refused
+  instead of one value silently winning, and a `--allow-changed` that names no tree in the plan
+  prints a notice. A symlinked `--path` or `--allow-changed` names the path you typed, not its
+  target. The plain listing and its `--json` now show each parked copy's protection, as they
+  already did for backups.
+- **Added**: SMI-6531 -- A1 step 6c-ii-a: `skillsmith doctor backups` lists every set-aside folder
+  Skillsmith keeps: update backups under `~/.skillsmith/backups/update/`, parked copies in each
+  skills root's `.skillsmith-parked/`, unfinished prunes, leftovers from earlier releases, and the
+  older MCP backups in `~/.claude/skills/.backups` (reported, not managed by prune). Each copy shows
+  its size on disk, age, origin and a class (mounted, held, unverified, changed or clean) with the
+  reason. It only reads: nothing is deleted, moved or created. `--root <dir>` (repeatable) adds a
+  skills root and narrows the listing to the named roots; `--client <id>` narrows by client;
+  `--state-root <dir>` reads another state folder; `--json` prints machine-readable output. When
+  the folders on a disk hold more than min(1 GB, 5% of its free space), or some could not be
+  measured, or the disk's free space could not be read, a warning goes to stderr, and it prints
+  before the listing so a closed stdout cannot lose it. Every entry the command reads is either
+  measured, counted as "could not be measured", or counts for nothing because it does not exist,
+  vanished while being listed, or is a leftover from an earlier release. Nothing else is possible,
+  so nothing it saw, or knows it could not see, drops out of the warning. A store, area or folder
+  level that could not be read, or that Skillsmith refused (another owner, another device, a mount
+  point, a symlink where a store folder belongs), an unreadable parked index and an index line that
+  cannot be parsed all count as "could not be measured", and the listing names each one with the
+  reason; hidden files and folders are measured like anything else. `--root` and `--client` say how
+  many folders, kept trees and other entries (temps, leftovers, orphan sidecars, anomalies, refused
+  areas) they left out, in the text and as `excludedByRoot` / `excludedByClient` in `--json`; the
+  warning always counts everything. `--json` also lists what could not be measured and what
+  counted for nothing, with the reason (`accounting`). A kept tree says whether an update record protects
+  it, none does, or protection is unknown because some records or set-aside folders could not be
+  read. A folder whose real path could not be resolved reads "could not be resolved", not
+  "mounted". `doctor recovery`
+  prints the same warning after an action that set a folder aside, and also when the action threw
+  before it could say what it did.
+- **Fixed**: SMI-6531 -- #3213 retro: the `skillsmith doctor recovery` listing now prints the
+  refused `--clean-staging` line for an operation folder with no record even when another
+  action is offered there (a verifying move-source park intent offers `--apply`, `--undo` and
+  `--abandon`). Before, that line was left out, and with it the only mention of
+  `--unsafe-unverified-owner` when the folder's owner could not be verified gone.
+- **Fixed**: SMI-6531 -- `skillsmith doctor recovery --accept-identity` is now refused with any
+  action but `--apply` and `--undo`: with `--abandon`, `--park` or `--clean-staging`, or with no
+  action (the listing), it prints "--accept-identity applies only with --apply <opId> or --undo
+  <opId>." and exits 1 before looking at any skills root, so nothing is changed. Before, those
+  three actions accepted the flag and planned as if the identity check had been waived, and the
+  listing ignored it silently. Core refuses the same requests too.
+- **Changed**: SMI-6531 -- #3209 retro: `skillsmith doctor recovery`'s refusal hints are now
+  derived from what is offered. Every refusal ends by naming the other actions that are
+  offered for that operation ("offered here: --apply or --undo"), the ones offered only with
+  `--unsafe-unverified-owner`, or "no other action is offered here"; for an operation whose trees
+  are copies or remounts, a refusal of `--apply` or `--undo` also says that with
+  `--accept-identity` this action waives the identity check, and its plan is printed before any
+  change (not when the operation belongs to another user, which no flag gets past). A refusal no
+  longer names an action that would itself refuse. The text comes from core; the exit codes are
+  unchanged. The listing's own notes now state facts only: the owner verdict no longer adds
+  "--clean-staging needs --unsafe-unverified-owner" (the `--clean-staging` line's hint says
+  it), and a park-intent note no longer says which action finishes the park. A listing digest
+  taken before upgrading comes back `plan-changed` afterwards, because the refusal text is part
+  of the digest: list again. There is no change to the `--json` shape, but the text of several
+  fields changes: each refused plan's `detail` (the listing's `plans[].detail`, and the plan and
+  result `--apply`, `--undo` and the other actions print with `--json`), the listing's
+  `digest`, and `class.intent.blocked` for an op dir an aborted update was setting aside (an
+  abort-new park intent), which was "an abort-new intent: --clean-staging finishes it" and is
+  now "its park intent is abort cleanup's (kind abort-new)".
+- **Added**: SMI-6531 -- A1 step 6b-iii: `skillsmith doctor recovery --abandon <opId>` sets
+  aside an unfinished update that `--apply` and `--undo` can't act on (an operation folder
+  that was moved or copied, one whose abandon began, one that matches no known state, or one
+  whose old folder is already backed up while the manifest entry changed). It keeps each of the
+  folder's trees in the backup area of the skills root it is in, then removes only the folder's
+  metadata and the emptied folder (across devices it sets the folder aside whole with the
+  verified copies). It never changes the skill folder, the manifest or the audit journal, and is
+  refused, naming `--apply` or `--undo`, wherever one of those runs. Same confirmation contract,
+  `--yes` and exit codes as the other actions. The listing no longer marks any action "not
+  available yet". An operation folder holding a file doctor did not put there (a `.DS_Store`)
+  is now refused by `--abandon`, `--apply` and `--undo` before anything changes, naming the
+  file and saying to move it out by hand; the listing shows why.
+- **Changed**: SMI-6531 -- #3208 retro: where only `--abandon` could act (a moved operation,
+  or an operation folder that matches no known state but has a verified record),
+  `doctor recovery --apply` and `--undo` now refuse with "only --abandon could act" instead
+  of "only --abandon is offered" or "offered here: --abandon". `--abandon` can itself refuse
+  (a stray entry doctor did not put there, a sidecar temp it cannot prove is the operation's,
+  an ambiguous partial-copy keep), so the old words promised more than the plan could
+  deliver. An operation folder that matches no known state and has no verified record is
+  refused by `--abandon` too, so there the refusal says "so no record verifies: --abandon
+  acts only on a verified record". The text comes from core;
+  the exit codes and the listing's layout are unchanged.
+- **Added**: SMI-6531 -- A1 step 6b-ii: `skillsmith doctor recovery --clean-staging <opId>`
+  finishes an operation folder with no `record.json` (an update stopped before writing it or
+  after removing it, or doctor's own cross-device `--apply`, `--undo` or `--clean-staging`
+  stopped after writing its park intent): it keeps the staged
+  `new/` folder in the backup area (or finishes the set-aside the update had begun), then
+  removes only the folder's metadata and the emptied folder (across devices it sets the
+  folder aside whole with the verified copy). It runs only when the folder's
+  `owner.json` names a process on this host that has exited, or when the update had already
+  made its set-aside durable and removed `owner.json` (a verifying park intent with no
+  `owner.json` left needs nothing more); `--unsafe-unverified-owner`
+  (accepted only with `--clean-staging`, and never implied by `--yes`) acts past an owner it
+  cannot verify gone, and the plan names the claim and why first. Same confirmation contract
+  and exit codes as `--apply`, `--undo` and `--park`. The listing shows each such folder's
+  owner verdict and whether the flag is needed, and now judges park intents and keep areas
+  against the discovered state roots.
+
+- **Fixed**: SMI-6531 -- no path writes a park intent that `doctor recovery` would later refuse
+  to read. `doctor recovery --apply`, `--undo` and `--clean-staging` now check this before
+  changing anything, whenever they keep a tree, and can refuse `staging-unsafe` ("the park
+  intent could be up to N bytes", "nothing was changed"). For `--clean-staging` the refusal
+  suggests running it again with `--state-root` naming a state directory with a shorter path;
+  for `--apply` and `--undo` there is no remedy, because the record fixes the backup area. An
+  update whose state root is too deep is now refused with "the update was not started", with
+  no operation folder, backup or manifest change.
+
+- **Added**: SMI-6531 -- A1 step 6b-i: `skillsmith doctor recovery --park <opId>` sets aside the
+  whole operation folder of an update record that cannot be read, the only remedy for
+  `recovery-record-unreadable`, which blocks every write in its skills root. Like `--apply` and
+  `--undo` it prints the plan (the folder's entries, their bytes and the parked path) and asks
+  once; `--yes` skips the question and waives no check. It is offered only when the record file
+  itself failed, the folder belongs to this user, and every file in it can be read for the
+  guard hash; otherwise it refuses with nothing changed, naming the failure, its path and errno,
+  and saying to fix the device or move the folder aside by hand. A park that does not finish
+  (kept, stopped or held) reports `removal-not-done` and exits 4; a run that stops says whether
+  anything was moved and where the folder is. The listing shows an
+  unreadable record's entries and guard hash.
+
+- **Added**: SMI-6531 -- A1 step 6a-iii: `skillsmith doctor recovery --apply <opId>` and
+  `--undo <opId>` are supported, with `--accept-identity` and `--yes`, on one device and across
+  devices. Each prints the plan and asks once (default No); `--yes` skips the question and waives
+  no check. The help lists the options. A finished action
+  that could not set its operation folder aside reports `removal-not-done` and exits 4. An
+  operation already set aside is reported as such, in the listing and by `--apply`/`--undo`,
+  which change nothing and exit 0; a set-aside copy together with a skills root whose staging
+  cannot be read safely (unsafe staging) is not that case: it is `recovery-ambiguous` and exits 1.
+  A copy that would not fit refuses `state-root-full` with a message to free space by hand (the
+  prune command is not available yet).
+
+- **Changed**: SMI-6531 -- A1 step 6a-ii: `skillsmith doctor locks --release <path>` also accepts
+  a skills root's write lock or its reclaim lock, as the listing shows them, under the same rules.
+
+- **Internal**: SMI-6531 -- A1 step 6a-ii: internal groundwork for `skillsmith doctor recovery`;
+  `doctor recovery` gained hidden one-device repair options with the confirmation prompt, which
+  6a-iii (above) makes the supported command.
+
+- **Added**: SMI-6531 -- A1 step 6a-i: `skillsmith doctor recovery` lists what a crashed update
+  left in each skills root, read-only. It takes `--root <dir>` (repeatable), `--state-root <dir>`
+  and `--json`. For each operation folder it prints the state the update stopped in, the
+  identities and hashes it compared, the backup path, and what each repair would do; it also
+  lists folders with no record, records it cannot read, and leftover clock-check probes. A root
+  with no staging folder is reported as having none and is never given one. `skillsmith doctor
+  locks` now also lists each skills root's write lock and its reclaim lock, and takes
+  `--root <dir>`. Neither command changes a file.
+
+- **Changed**: SMI-6531 -- A1 step 7a: the CLI's manifest entry type gains the optional
+  `upstreamContentHash` and `fileHashes` fields that the in-place update will record. No behaviour
+  change.
+
 - **Security**: SMI-7168 -- the published bundle inlines `@skillsmith/core` and
   `@skillsmith/mcp-server`, so it carried their vulnerable `zod`. A rebuild picks up `zod` 4.6.7
   (GHSA-mrhx-c7xc-m3w5, memory exhaustion when validating oversized constrained collections). The

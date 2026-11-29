@@ -408,10 +408,8 @@ class DynamicPlanner {
     if (newPlan && newPlan.confidence > 0.8) {
       this.currentPlan = newPlan;
 
-      // Store successful pattern — CLI path, not an MCP tool call.
-      // mcp__ruflo__memory_store is not exposed in this session's connected
-      // MCP tool registry (SMI-5777 H-4 default). Shell via execFileSync
-      // with array args, never execSync string interpolation.
+      // Store successful pattern.
+      // Illustrative only; not runnable here: the host ruflo CLI is denied and the served store is separate (SMI-6744 A6.1 governs writes).
       execFileSync("npx", [
         "ruflo",
         "memory",
@@ -467,18 +465,21 @@ class PlanningLearner {
     }
   }
 
-  async retrieveSimilarPatterns(currentSituation) {
-    // Search for similar successful patterns — key/pattern-based list, not
-    // semantic (similarity is computed client-side below, so this maps to
-    // memory_list per SMI-5777's 42-tool table rather than embeddings_search)
-    const patterns = await mcp__ruflo__memory_list({
-      pattern: `situation:${this.encodeSituation(currentSituation)}`,
-      namespace: "goap-patterns",
-      limit: 10
-    });
+  async retrieveSimilarPatterns(currentSituation, patternKeys) {
+    // Illustrative only; not runnable here: the host ruflo CLI is denied and the served store is separate (SMI-6744 A6.1 governs writes).
+    // Exact-key lookup by the keys the caller passes; similarity is computed
+    // client-side below. (memory_list and embeddings_search are denied, SMI-7184;
+    // see claude-flow-guide.md.)
+    const patterns = [];
+    for (const key of patternKeys) {
+      const r = await mcp__ruflo__memory_retrieve({ key, namespace: "default" });
+      if (!r.found) continue;
+      // The replanner stores one object per key; wrap anything that is not an array.
+      patterns.push(...(Array.isArray(r.value) ? r.value : [r.value]));
+    }
 
     // Rank by similarity and success rate
-    return patterns.results
+    return patterns
       .map(p => ({ ...p, similarity: this.calculateSimilarity(currentSituation, p.context) }))
       .sort((a, b) => b.similarity * b.successRate - a.similarity * a.successRate);
   }

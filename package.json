@@ -15,6 +15,7 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "test:coverage": "vitest run --coverage",
+    "test:root": "vitest run --config vitest.config.root-tests.ts",
     "test:vscode": "bash scripts/lib/check-node-modules-fresh.sh && vitest run -c vitest.config.vscode.ts",
     "docker:health": "bash scripts/docker-health.sh",
     "lint": "eslint .",
@@ -102,7 +103,6 @@
     "prettier": "3.8.3",
     "stripe": "22.6.1",
     "supabase": "2.111.0",
-    "tsx": "4.21.0",
     "turbo": "2.9.14",
     "typescript": "5.9.3",
     "typescript-eslint": "8.71.1",
@@ -113,7 +113,8 @@
   "dependencies": {
     "@claude-flow/aidefence": "3.0.2",
     "@supabase/supabase-js": "2.117.2",
-    "protobufjs": "^7.6.5"
+    "protobufjs": "^7.6.5",
+    "tsx": "4.21.0"
   },
   "overrides": {
     "undici": "^7.30.0",

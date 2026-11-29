@@ -24,7 +24,6 @@
  * @module @skillsmith/core/services/skill-swap.staging
  */
 import fs from 'node:fs'
-import os from 'node:os'
 import { bindIdentity, identityOf, sameIdentity } from '../install/park-tree.identity.js'
 import type { BoundIdentity } from '../install/park-tree.identity.js'
 import { S_IFDIR } from '../install/park-tree.perms.js'
@@ -44,6 +43,7 @@ import {
 } from './skill-swap.ops.js'
 import type { SwapState } from './skill-swap.ops.js'
 import type {
+  FullDeviceMarker,
   RecordIdentity,
   SwapHookPoint,
   SwapRecord,
@@ -51,7 +51,10 @@ import type {
 } from './skill-swap.types.js'
 import { computeRecordSha256, MAX_RECORD_BYTES, verifyRecordBytes } from './skill-swap.records.js'
 import type { RecordBytesWhy } from './skill-swap.records.js'
+import type { OpRecord } from './skill-swap.record-schema.js'
+import { sealInstallRecord } from './skill-install.record-seal.js'
 import { applyWriteSet, outsideWriteSet } from './skill-swap.writeset.js'
+import { attributionOf } from './skill-swap.attribution.js'
 
 /** The bigint identity as `record.json` stores it (decimal strings). */
 export function recordIdentity(id: BoundIdentity): RecordIdentity {
@@ -130,10 +133,19 @@ export async function publishBytes(
   await syncDir(st, st.opDir)
 }
 
-/** `owner.json`: `{ pid, host, uid, createdAt }`, written first (plan §3.3 "Staging"). */
+/**
+ * `owner.json`: `{ pid, host, uid, createdAt }`, written first (plan §3.3
+ * "Staging"), plus (6b-ii, O1) the attribution `client`, `scope`, `dirName`,
+ * `manifestKey` and `stateRoot`: routing hints doctor's `--clean-staging`
+ * validates before it files a no-record op dir's trees (`skill-swap.attribution.ts`).
+ */
 export async function writeOwner(st: SwapState): Promise<void> {
-  const owner = { pid: process.pid, host: os.hostname(), uid: process.getuid?.() ?? -1 }
-  await publishJson(st, opPaths(st).owner, { ...owner, createdAt: new Date().toISOString() })
+  const owner = st.self
+  await publishJson(st, opPaths(st).owner, {
+    ...owner,
+    createdAt: new Date().toISOString(),
+    ...attributionOf(st),
+  })
   st.owner = owner
 }
 
@@ -260,7 +272,37 @@ export function sealRecord(
       `the record would be read as unreadable (${v.why}): ${SEAL_HINT[v.why]}`
     )
   }
+  if (v.record.op === 'install') {
+    throw new SwapFault('write-failed', 'an update record parsed as an install record')
+  }
   return { bytes, record: v.record }
+}
+
+/**
+ * `record` with the full-device `marker`, sealed by its own op's sealer (an
+ * update's `sealRecord`, an install's `sealInstallRecord`): the transaction's
+ * rewrite and doctor's both mark through it. Throws `write-failed` as
+ * `sealRecord` does.
+ */
+export function sealWithMarker(
+  record: OpRecord,
+  marker: FullDeviceMarker,
+  root: string,
+  opId: string
+): { bytes: Buffer; record: OpRecord } {
+  if (record.op === 'install') {
+    const { recordSha256: _old, ...rest } = record
+    const s = sealInstallRecord({ ...rest, fullDevice: marker }, root, opId)
+    if (!s.ok) {
+      throw new SwapFault(
+        'write-failed',
+        `the install record can't be sealed (${s.why}: ${s.detail})`
+      )
+    }
+    return { bytes: s.bytes, record: s.record }
+  }
+  const { recordSha256: _old, ...rest } = record
+  return sealRecord({ ...rest, fullDevice: marker }, root, opId)
 }
 
 /** Step 5: `record.json`, published through its temp under lock 1. */
@@ -271,10 +313,11 @@ export async function writeRecord(st: SwapState): Promise<void> {
   const { input } = st
   const body: Omit<SwapRecord, 'recordSha256'> = {
     schema: 1,
+    op: 'update',
     opId: st.opId,
-    pid: process.pid,
-    host: os.hostname(),
-    uid: process.getuid?.() ?? -1,
+    pid: st.self.pid,
+    host: st.self.host,
+    uid: st.self.uid,
     target: {
       comparedPath: input.comparedPath,
       realDir: input.realDir,
@@ -282,6 +325,8 @@ export async function writeRecord(st: SwapState): Promise<void> {
       manifestPath: input.manifestPath,
       manifestKey: input.manifestKey,
       client: input.client,
+      scope: input.scope,
+      dirName: input.dirName,
     },
     rootIdentity: recordIdentity(st.binding.rootIdentity),
     opDirIdentity: recordIdentity(st.op.identity),

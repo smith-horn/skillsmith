@@ -1,4 +1,8 @@
 #!/usr/bin/env node
+// SMI-7282: MUST stay the first import. It points every stdout-writing console
+// method at stderr before any other module's top-level code runs, so nothing
+// but JSON-RPC reaches stdout. core's stdout-guard.entrypoints.test.ts pins this.
+import '@skillsmith/core/stdio/install'
 import { Server } from '@modelcontextprotocol/sdk/server/index.js'
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js'
@@ -158,7 +162,7 @@ export function jsonSchemaOf(schema: z.ZodObject): Record<string, unknown> {
         '— possible zod version drift. ' +
         REMEDIATION +
         '(packages/doc-retrieval-mcp declares zod 4.x — this fires when a zod 3 install ' +
-        'resolves instead. See CLAUDE.md > Troubleshooting.)'
+        'resolves instead. See .claude/development/troubleshooting.md.)'
     )
   }
   try {

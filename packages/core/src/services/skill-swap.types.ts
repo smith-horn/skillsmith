@@ -7,6 +7,8 @@
 import type { JournalRecordInput } from '../journal/types.js'
 import type { ParkOptions, ParkResult } from '../install/park-result.js'
 import type { BoundIdentity } from '../install/park-tree.identity.js'
+import type { EntryState } from './skill-manifest.entry.js'
+import type { AttributionHint } from './skill-swap.attribution.js'
 
 /** One file of the approved write set (plan §3.7). `rel` is relative to the skill folder. */
 export interface SwapWriteEntry {
@@ -16,17 +18,21 @@ export interface SwapWriteEntry {
   bytes: Buffer
 }
 
-/** What `ManifestPort.withManifestLock` hands its callback, under lock 3. */
+/** What `ManifestPort.withManifestLock` hands its callback, under lock 3 (A1 step 7a). */
 export interface ManifestCommitHandle {
-  /** The raw entry at `manifestKey` equals `preEntry` (§3.6 CAS). */
+  /** A strict load of the raw manifest under this hold; the entry at `manifestKey` is pre, post or other. */
+  classify(): Promise<EntryState>
+  /** `classify() === 'pre'` (§3.6 CAS); the swap's step 4 and step 10 (a) branch on it. */
   casMatches(): Promise<boolean>
-  /** SMI-6358's pre-commit lock check; throws to stop. */
-  preCommitCheck(): Promise<void>
-  /** The atomic manifest write of `postEntry`. */
+  /**
+   * Reloads and requires the entry to be `pre` (else `ManifestEntryChanged`),
+   * replaces only that key with `postEntry`, and saves with SMI-6358's
+   * pre-commit lock check inside the atomic write (else `ManifestLockLost`).
+   */
   write(): Promise<void>
 }
 
-/** Step 7 implements this with lock 3 (`withFileLock` on the manifest) and §3.6's CAS. */
+/** Implemented by `createManifestPort` (`skill-manifest.port.ts`): lock 3 and §3.6's CAS. */
 export interface ManifestPort {
   withManifestLock<T>(fn: (m: ManifestCommitHandle) => Promise<T>): Promise<T>
 }
@@ -111,6 +117,34 @@ export type SwapHookPoint =
   | 'afterParkSync'
   /** After a step-2 `busy`: the second wait has announced itself and is about to poll. */
   | 'secondWaitStart'
+  /** In `publishTree`, after the keep's rename, before the area sync. */
+  | 'afterPublishRename'
+  /** In `publishTree`, after the area sync that follows the rename, before OP's. */
+  | 'afterPublishAreaSync'
+  /** In `publishTree`, after OP's sync: the keep is done. */
+  | 'afterPublishOpSync'
+  /** Doctor (6a-ii): after the claim's mkdir and sync of R, before the rename into it (sync). */
+  | 'afterClaim'
+  /** Doctor: after a tree is renamed to the skill path and R and OP synced. */
+  | 'afterInstall'
+  /** Doctor: after the audit record is appended (or found), before the keeps. */
+  | 'afterAudit'
+  /** Doctor: after a provable sidecar temp is unlinked, before the area sync. */
+  | 'afterTempUnlink'
+  /** Doctor's sidecar rewrite: after the area sync that makes the new temp durable. */
+  | 'afterRewriteTempSync'
+  /** Doctor's sidecar rewrite: after the temp is linked at `<dest>.json`. */
+  | 'afterRewriteLink'
+  /** Doctor's sidecar rewrite: after the area sync that follows the link. */
+  | 'afterRewriteLinkSync'
+  /** Doctor's sidecar rewrite: after the temp is unlinked, before the last area sync. */
+  | 'afterRewriteTempUnlink'
+  /** Doctor: every tree is installed or kept; before the metadata files are unlinked. */
+  | 'beforeMetadataCleanup'
+  /** Doctor: after `record.json` (the last metadata file) is unlinked and OP synced. */
+  | 'afterRecoveredOpSync'
+  /** Doctor (6a-iii): after a P2 copy temp is kept as `partial-copy` and the area synced, before the copy again. */
+  | 'afterPartialKeep'
 
 /** One traced mutation or sync, in the order it happened (T-P4). Recorded after it succeeds. */
 export type TraceOp =
@@ -176,6 +210,12 @@ export interface SwapOptions {
   park?: (parentAbs: string, name: string, options: ParkOptions) => Promise<ParkResult>
   /** Replaces `appendJournalRecord` (step 11). */
   appendJournal?: (input: JournalRecordInput) => Promise<unknown>
+  /**
+   * Skips the park intent's precheck before OP is made, so a suite can leave
+   * the op dir an update before that precheck could have left (doctor's and
+   * abort cleanup's own prechecks are not skipped).
+   */
+  skipIntentPrecheck?: boolean
 }
 
 export type SwapWarning =
@@ -197,7 +237,8 @@ export type SwapWarning =
    * with `held` also for a moved park whose post-rename sync failed,
    * `park-not-durable`), or `kept`/`stopped` for a run that stopped before
    * any park (then `reason` is the stop's word, `busy` included). `parkedPath`
-   * only for `held`. Never names `skillsmith restore`: the origin is an op dir.
+   * only for `held`. OP's removal never names `skillsmith restore` (the origin
+   * is an op dir); `restoreCommand` is uninstall's restore line (§3.8 row 3).
    */
   | {
       code: 'removal-not-done'
@@ -205,6 +246,7 @@ export type SwapWarning =
       status: 'kept' | 'held' | 'stopped'
       reason: string
       parkedPath?: string
+      restoreCommand?: string
       errno?: string
       detail?: string
     }
@@ -225,16 +267,23 @@ export type AbortKeptKind = 'failed-build' | 'edited-new' | 'unrecorded-new'
  */
 export type AbortStaged = 'parked' | 'kept' | 'held' | 'left' | 'none'
 
-/** `park-intent.json` (plan §3.3 "Park intent"; review round 1 F3). */
-export interface ParkIntent {
-  schema: 1
+/** What every `park-intent.json` holds; OP's identity as `createOp` bound it, decimal strings. */
+interface ParkIntentBase {
   opId: string
   owner: { pid: number; host: string; uid: number }
-  /** OP's identity as `createOp` bound it; decimal strings. */
   opIdentity: RecordIdentity
-  /** `abort-new` (abort cleanup) or `move-source` (step 13 after a cross-device move). */
-  kind: ParkIntentKind
 }
+
+/**
+ * `park-intent.json` (plan §3.3 "Park intent"; review round 1 F3): schema 1
+ * `abort-new` (abort cleanup) or `move-source` (step 13 after a cross-device
+ * move, with `backupPath`, the verified copy's path doctor finishes the park
+ * from, 6a-iii); schema 2 (6b-ii) is `abort-new` with O1's attribution.
+ */
+export type ParkIntent =
+  | (ParkIntentBase & { schema: 1; kind: 'abort-new' })
+  | (ParkIntentBase & { schema: 1; kind: 'move-source'; backupPath: string })
+  | (ParkIntentBase & AttributionHint & { schema: 2; kind: 'abort-new' })
 
 export type ParkIntentKind = 'abort-new' | 'move-source'
 
@@ -249,7 +298,7 @@ export type SwapRefuseReason =
   | 'backup-unsafe'
   | 'root-unsafe'
   | 'busy'
-  /** Step 3: a verified record of an unfinished update names this skill (R1). */
+  /** Step 3: a verified record of an unfinished operation names this skill (R1). */
   | 'recovery-pending'
   /** Step 3: a record in this root's staging can't be verified; every write in the root refuses. */
   | 'recovery-record-unreadable'
@@ -264,7 +313,8 @@ export type SwapRefuseReason =
  * append rejected; its record may still be in the journal, since a failure
  * can follow the fsynced write),
  * `state-root-full` (4c: the backup area lacks the space for a cross-device
- * copy; the detail names `skillsmith doctor backups --prune`), `op-not-empty`
+ * copy; the detail says to free space by hand, since the prune command is not
+ * available yet), `op-not-empty`
  * (13: OP holds an entry this run did not write).
  */
 export type SwapStopReason =
@@ -366,6 +416,8 @@ export interface RecordIdentity {
 /** `record.json` (plan §3.3 step 5), in its fixed key order. */
 export interface SwapRecord {
   schema: 1
+  /** The kind of operation; a fresh install's record is `InstallRecord` (8-i-a-2). */
+  op: 'update'
   opId: string
   pid: number
   host: string
@@ -377,6 +429,10 @@ export interface SwapRecord {
     manifestPath: string
     manifestKey: string
     client: string
+    /** The install scope (`global` or `workspace`), as the sidecars of this op's keeps carry it. */
+    scope: string
+    /** `basename(comparedPath)`: the skill folder's name, the last component of the backup area. */
+    dirName: string
   }
   rootIdentity: RecordIdentity
   opDirIdentity: RecordIdentity
@@ -427,3 +483,16 @@ export const NEW_DIR = 'new'
 export const OLD_DIR = 'old'
 export const UNDONE_DIR = 'undone'
 export const PARK_INTENT_FILE = 'park-intent.json'
+
+/**
+ * The free-space clause of a `state-root-full` stop, with no next step: each
+ * caller adds its own, because what to run afterwards differs (the update has
+ * already installed the new tree and kept its record; doctor refused with
+ * nothing changed). Every clause is true today: the prune command does not
+ * exist yet. A1 step 6c adds `skillsmith doctor backups --prune`; it restores
+ * the command as the instruction here. Defined in this fs-free module so the
+ * recovery classifier (`skill-recovery.plan.ts`) can print it;
+ * `skill-swap.space.ts` re-exports it.
+ */
+export const FREE_SPACE_REMEDY =
+  'free space on the device that holds the Skillsmith state directory (a prune command, `skillsmith doctor backups --prune`, is planned but not available yet)'

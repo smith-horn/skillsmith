@@ -133,13 +133,13 @@ const oldIdentity = bindIdentity(realDir)
 const pre = treeHashOf(realDir)
 const port = {
   withManifestLock: (fn) =>
-    fn({ casMatches: async () => true, preCommitCheck: async () => {}, write: async () => {} }),
+    fn({ classify: async () => 'pre', casMatches: async () => true, write: async () => {} }),
 }
 const result = await swapInPlace(
   {
     skillsDir: cfg.skillsDir,
     client: 'claude-code',
-    scope: 'user',
+    scope: 'global',
     stateRoot: cfg.stateRoot,
     manifestPath: join(cfg.stateRoot, 'manifest.json'),
     manifestKey: cfg.dirName,

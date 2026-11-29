@@ -192,7 +192,7 @@ export class LLMFailoverChain {
     }
 
     if (this.config.debug) {
-      console.log('[LLMFailoverChain] Configuration:', {
+      console.error('[LLMFailoverChain] Configuration:', {
         enabled: this.enabled,
         failoverTimeoutMs: this.config.failoverTimeoutMs,
         circuitOpenThreshold: this.config.circuitOpenThreshold,
@@ -223,7 +223,7 @@ export class LLMFailoverChain {
   private async doInitialize(): Promise<void> {
     if (!this.enabled) {
       if (this.config.debug) {
-        console.log('[LLMFailoverChain] Disabled - skipping initialization')
+        console.error('[LLMFailoverChain] Disabled - skipping initialization')
       }
       this.initialized = true
       return
@@ -236,23 +236,23 @@ export class LLMFailoverChain {
       this.provider.on(
         'initialized',
         (data: { providers: LLMProviderType[]; defaultProvider: LLMProviderType }) => {
-          console.log('[LLMFailoverChain] Provider initialized:', data)
+          console.error('[LLMFailoverChain] Provider initialized:', data)
         }
       )
 
       this.provider.on('provider_error', (data: { provider: LLMProviderType; error: Error }) => {
-        console.log('[LLMFailoverChain] Provider error:', data)
+        console.error('[LLMFailoverChain] Provider error:', data)
       })
 
       this.provider.on('metrics', (metrics: ProviderMetrics) => {
-        console.log('[LLMFailoverChain] Metrics:', metrics)
+        console.error('[LLMFailoverChain] Metrics:', metrics)
       })
     }
 
     this.initialized = true
 
     if (this.config.debug) {
-      console.log('[LLMFailoverChain] Initialized successfully')
+      console.error('[LLMFailoverChain] Initialized successfully')
     }
   }
 

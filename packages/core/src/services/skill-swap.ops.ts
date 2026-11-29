@@ -21,6 +21,7 @@
  * @module @skillsmith/core/services/skill-swap.ops
  */
 import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 import { LockOrderError } from '../config/lock-tracker.js'
 import { syncDirectory } from '../install/dir-sync.js'
@@ -28,6 +29,7 @@ import { identityOf, sameIdentity } from '../install/park-tree.identity.js'
 import type { BoundIdentity } from '../install/park-tree.identity.js'
 import type { TreeRecord } from '../install/tree-hash.js'
 import { O_NOFOLLOW, writeFullBuffer } from '../utils/safe-fs.js'
+import type { ParkReporter } from './park-report.js'
 import { checkSkillsRootBinding } from './skill-write-lock.js'
 import type { SkillsRootBinding, SkillWriteContext } from './skill-write-lock.types.js'
 import {
@@ -38,8 +40,9 @@ import {
   RECORD_FILE,
   UNDONE_DIR,
 } from './skill-swap.types.js'
+import type { OpRecord } from './skill-swap.record-schema.js'
 import type {
-  SwapRecord,
+  FullDeviceMarker,
   SwapHookPoint,
   SwapIncomplete,
   SwapInput,
@@ -67,6 +70,8 @@ export type PostCommitStep = SwapIncomplete['step']
 export interface SwapState {
   readonly input: SwapInput
   readonly options: SwapOptions
+  /** Every park of OP goes through it (A1 step 8-i-a-1, the park-result path). */
+  readonly reporter: ParkReporter
   readonly opId: string
   readonly binding: SkillsRootBinding
   readonly warnings: SwapWarning[]
@@ -94,6 +99,12 @@ export interface SwapState {
   moveSources: Map<string, { identity: BoundIdentity; dest: string }>
   /** What `owner.json` says, once this run published it (the park intent copies it). */
   owner: { pid: number; host: string; uid: number } | null
+  /**
+   * This process as an owner, read once when the state is made
+   * (`processOwnerNow`): `owner.json`, the park intent's precheck and its write
+   * all name this one value, so a host name that changes mid-run cannot split them.
+   */
+  self: { pid: number; host: string; uid: number }
   newIdentity: BoundIdentity | null
   postTree: string | null
   postRecord: TreeRecord | null
@@ -105,8 +116,12 @@ export interface SwapState {
   backupDest: string
   /** True once step 13 unlinked `record.json`: a result must not name it after that. */
   recordRemoved: boolean
-  /** What `record.json` holds, once this run published it (a full-device stop rewrites it). */
-  record: SwapRecord | null
+  /**
+   * What `record.json` holds, once this run published it (a full-device stop
+   * rewrites it); for doctor, the record it adopted (an update's or, 8-i-a-2,
+   * an install's).
+   */
+  record: OpRecord | null
   /**
    * The identity of every file `writeNewFile` created, by path: the metadata
    * (`owner.json`, `record.json`) and their temps, the sidecar temp, and every
@@ -117,6 +132,26 @@ export interface SwapState {
   owned: Map<string, BoundIdentity>
   /** Set by step 3's refusal: the opIds of the records that block this write. */
   blockedBy: string[] | null
+  /**
+   * Doctor (SMI-6531 6a-iii): unlinks a metadata file this run did not write
+   * but adopted from its re-plan (identity and bytes re-checked), returning
+   * false when `p` was not adopted. `unlinkOwned` falls back to it, so a
+   * sidecar a crashed run published can be replaced by a resumed rewrite.
+   * Unset for the transaction.
+   */
+  unlinkAdopted?: (p: string, reason: 'staging-unsafe' | 'backup-unsafe') => Promise<boolean>
+  /**
+   * Doctor (6a-iii): records a full-device marker in the adopted `record.json`
+   * (`skill-swap.fullmark.ts` uses it in place of its own rewrite, which needs a
+   * record this run wrote). Unset for the transaction.
+   */
+  rewriteMarker?: (marker: FullDeviceMarker) => Promise<void>
+  /**
+   * The operation this state runs, for the words its messages use (8-i-a-3a,
+   * design § 1.4). Unset: an update, as every state was before the staged
+   * fresh install (8-i-a-3b) sets `install`.
+   */
+  operation?: 'install' | 'update'
   /** `staging` → `locked` (lock 1 held) → `swapped` (rename 1 ran) → `committed` (manifest written). */
   phase: 'staging' | 'locked' | 'swapped' | 'committed'
   step: PostCommitStep
@@ -130,6 +165,10 @@ export const opPaths = (st: SwapState) => ({
   owner: path.join(st.opDir, OWNER_FILE),
   intent: path.join(st.opDir, PARK_INTENT_FILE),
 })
+
+/** "install" or "update": the word a message uses for the operation `st` runs. */
+export const operationNoun = (st: Pick<SwapState, 'operation'>): 'install' | 'update' =>
+  st.operation === 'install' ? 'install' : 'update'
 
 export const codeOf = (err: unknown): string | null => {
   const c = (err as { code?: unknown } | null)?.code
@@ -201,6 +240,14 @@ export async function unlinkOwned(
 ): Promise<void> {
   check(st)
   const bound = st.owned.get(p)
+  // Doctor: a file it adopted rather than wrote goes through its byte-checked unlink.
+  if (
+    bound === undefined &&
+    st.unlinkAdopted !== undefined &&
+    (await st.unlinkAdopted(p, reason))
+  ) {
+    return
+  }
   const now = await lstatOrNull(p)
   if (bound === undefined || now === null || !sameIdentity(bound, identityOf(now))) {
     throw new SwapFault(reason, `${p} is not the file this run wrote; it was left untouched`)
@@ -254,3 +301,10 @@ export async function lstatOrNull(p: string): Promise<fs.BigIntStats | null> {
     throw err
   }
 }
+
+/** This process as `owner.json` and a park intent name it; read once per state (`SwapState.self`). */
+export const processOwnerNow = (): { pid: number; host: string; uid: number } => ({
+  pid: process.pid,
+  host: os.hostname(),
+  uid: process.geteuid?.() ?? -1,
+})

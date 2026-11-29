@@ -9,22 +9,11 @@
  * inline). manage.ts keeps only the commander factory functions.
  */
 
-import { confirm } from '@inquirer/prompts'
 import chalk from 'chalk'
 import Table from 'cli-table3'
-import ora from 'ora'
-import { mkdir } from 'fs/promises'
-import { dirname } from 'path'
-import {
-  SkillRepository,
-  SkillDependencyRepository,
-  SkillInstallationService,
-  type TrustTier,
-} from '@skillsmith/core'
-import { openCliDatabase } from '../utils/open-database.js'
+import { type TrustTier } from '@skillsmith/core'
 import { DEFAULT_DB_PATH, DEFAULT_MANIFEST_PATH } from '../config.js'
 import {
-  removeLinks,
   getInstallPath,
   parseInstallScope,
   resolveClientId,
@@ -43,9 +32,10 @@ import {
   type InstalledSkill,
 } from '../utils/skills-directory.js'
 import { getSkillDiff, updateSkill, updateSkills } from './manage.update.js'
+import { removeExitCode, removeSkill } from './manage.remove.js'
 // ADR-175 § 5 / SMI-6946: extracted to stay under the 500-line standard, same
 // reason manage.update.helpers.ts exists.
-import { warnUndetermined } from './manage.update-status.js'
+import { warnDatabaseUnopenable, warnUndetermined } from './manage.update-status.js'
 
 const logger = getCliLogger()
 
@@ -79,18 +69,6 @@ function resolveEffectiveScope(
     explicitScope: parseInstallScope(scopeFlag),
     globalManifestPath: DEFAULT_MANIFEST_PATH,
   })
-}
-
-/**
- * ADR-139: the `installedVia` label an entry from `getInstalledSkillsForClient`
- * carries for `client`'s OWN installs — `'local'` for the canonical client
- * (matching the existing SMI-1630 convention), else `client` itself. Used to
- * filter out an unrelated same-scope entry belonging to a DIFFERENT client
- * (e.g. the always-present claude-code/'local' workspace scan) when
- * resolving the exact `(scope, client, name)` triple a write must target.
- */
-function installedViaFor(client: ClientId): ClientId | 'local' {
-  return client === CANONICAL_CLIENT ? 'local' : client
 }
 
 /**
@@ -181,168 +159,6 @@ function displaySkillsTable(skills: InstalledSkill[], client: ClientId = CANONIC
 }
 
 /**
- * Remove a skill using SkillInstallationService for manifest-aware removal.
- * Falls back to direct removal for orphan skills (on disk but not in manifest).
- *
- * SMI-5894 (Wave 1 Steps 2/3): `client` selects which agent's copy to
- * target — resolved by the caller via `resolveEffectiveClient()` (explicit
- * `--client`, else `SKILLSMITH_CLIENT`, else canonical). Both the
- * pre-confirm lookup and the actual removal now consistently target the
- * SAME resolved client's directory; previously the confirm-dialog lookup
- * scanned every client (`getInstalledSkills()`) while the actual removal
- * was hardcoded to Claude Code's directory regardless — so a skill
- * installed ONLY under a non-canonical client would show correctly in the
- * confirm dialog, then fail ("not installed") when actually removed.
- *
- * ADR-139 (SMI-6274 Wave 4): `scopeTarget` narrows this further to the
- * exact `(scope, client, name)` triple — both the pre-confirm lookup and
- * the actual `SkillInstallationService` construction now target the same
- * resolved scope's directory/manifest, never "whichever scope happened to
- * match by name" (the SMI-5894 defect class, one axis over).
- */
-async function removeSkill(
-  skillName: string,
-  force: boolean,
-  dbPath: string,
-  client: ClientId,
-  scopeTarget: ScopedInstallTarget
-): Promise<boolean> {
-  const skillsDir = scopeTarget.dir
-
-  // Show skill info and confirm before proceeding (unless --force)
-  if (!force) {
-    const installed = await getInstalledSkillsForClient(client)
-    const wantedVia = installedViaFor(client)
-    const skill = installed.find(
-      (s) =>
-        s.name.toLowerCase() === skillName.toLowerCase() &&
-        s.installedVia === wantedVia &&
-        s.scope === scopeTarget.scope
-    )
-
-    if (!skill) {
-      console.log(
-        chalk.red(
-          `Skill "${skillName}" is not installed for client "${client}" at ${scopeTarget.scope} scope`
-        )
-      )
-      return false
-    }
-
-    console.log(chalk.bold(`\nSkill to remove:`))
-    console.log(`  Name: ${skill.name}`)
-    console.log(`  Version: ${skill.version || 'N/A'}`)
-    console.log(`  Path: ${skill.path}`)
-    if (skill.untracked) {
-      console.log(
-        chalk.yellow(
-          `  Note: this install has no manifest entry (untracked) — it will be adopted before removal.`
-        )
-      )
-    }
-    console.log()
-
-    const proceed = await confirm({
-      message: `Are you sure you want to remove ${skill.name}?`,
-      default: false,
-    })
-
-    if (!proceed) {
-      console.log(chalk.yellow('Removal cancelled'))
-      return false
-    }
-  }
-
-  const spinner = ora(`Removing ${skillName}...`).start()
-
-  // Ensure database directory exists before opening
-  await mkdir(dirname(dbPath), { recursive: true })
-  const db = await openCliDatabase(dbPath)
-
-  try {
-    const skillRepo = new SkillRepository(db)
-    const skillDependencyRepo = new SkillDependencyRepository(db)
-
-    const service = new SkillInstallationService({
-      db,
-      skillRepo,
-      skillDependencyRepo,
-      skillsDir,
-      manifestPath: scopeTarget.manifestPath,
-      client,
-      onProgress: (_stage: string, detail: string) => {
-        spinner.text = detail
-      },
-    })
-
-    const result = await service.uninstall(skillName, { force })
-
-    if (result.success) {
-      // SMI-4578: tear down any --also-link fan-out destinations recorded
-      // for this skill. Best-effort — uninstall must succeed even if the
-      // manifest is missing or a destination was already cleaned up.
-      //
-      // SMI-5894 review: fan-out links are always recorded FROM the
-      // canonical install (getDefaultFromClient()) -- removeLinks(skillId)
-      // has no per-destination client scoping, so calling it unconditionally
-      // would delete a canonical install's unrelated fan-out links whenever
-      // a *non-canonical* independent install of the same-named skill is
-      // removed (e.g. `remove foo --client cursor` nuking a canonical
-      // `foo`'s `--also-link vscode` copy). Only the canonical removal path
-      // legitimately owns those links.
-      //
-      // ADR-139 (SMI-6274 Wave 4) / GPT-5.6-Sol PR review round 3: client
-      // identity alone is not sufficient once workspace scope is a real,
-      // independent install location -- `client === CANONICAL_CLIENT` alone
-      // still fires for a canonical client's WORKSPACE-scoped removal,
-      // deleting the unrelated GLOBAL canonical install's fan-out links even
-      // though only the workspace copy was meant to go. Fan-out is always
-      // global-canonical-to-global-client, so scope must also be checked.
-      if (client === CANONICAL_CLIENT && scopeTarget.scope === 'global') {
-        try {
-          // SMI-6529 N6 (round 4): `removeLinks` now reports destinations it
-          // refused to remove (e.g. a recorded fan-out copy that has since
-          // become a real `.git` working tree) instead of silently
-          // discarding both the manifest entry and the content — surface
-          // each refusal so the user knows a fan-out destination was left
-          // behind and why.
-          const { removed: linkCount, refused, warnings } = await removeLinks(skillName)
-          if (linkCount > 0) {
-            spinner.text = `Removed ${linkCount} cross-client link${linkCount > 1 ? 's' : ''}`
-          }
-          for (const text of [...refused.map((r) => r.reason), ...(warnings ?? [])]) {
-            console.log(chalk.yellow(`  Warning: ${text}`))
-          }
-        } catch (linkErr) {
-          console.log(
-            chalk.yellow(
-              `  Warning: could not clean up cross-client links: ${sanitizeError(linkErr)}`
-            )
-          )
-        }
-      }
-
-      spinner.succeed(`Successfully removed ${skillName}`)
-      if (result.warning) {
-        console.log(chalk.yellow(`  Warning: ${result.warning}`))
-      }
-      return true
-    } else {
-      spinner.fail(result.message)
-      if (result.warning) {
-        console.log(chalk.yellow(`  ${result.warning}`))
-      }
-      return false
-    }
-  } catch (error) {
-    spinner.fail(`Failed to remove ${skillName}: ${sanitizeError(error)}`)
-    return false
-  } finally {
-    db.close()
-  }
-}
-
-/**
  * List action
  */
 // SMI-5128: handler impls extracted from inline .action() closures so
@@ -368,14 +184,33 @@ async function listActionImpl(opts: Record<string, string | boolean | undefined>
     // declaration) — only the footer text's client resolution, not the scan
     // filter, changes here.
     const resolvedClient = resolveClientId(clientOpt)
+    // SMI-7260: every failed open the scan made (it opens the database once
+    // per directory). Its classified reasons decide which Unknown rows are
+    // explained; its errors are what gets printed, deduped by their printed
+    // text (several different errors share one reason). Reported in one
+    // warning, even when no skill row exists to carry it. No second open.
+    const openReasons = new Set<string>()
+    const openErrors: unknown[] = []
+    const noteOpenFailure = (error: unknown, reason: string) => {
+      openReasons.add(reason)
+      openErrors.push(error)
+    }
     const skills =
       clientOpt !== undefined
-        ? await getInstalledSkillsForClient(resolvedClient, dbPath)
-        : await getInstalledSkills(dbPath)
+        ? await getInstalledSkillsForClient(resolvedClient, dbPath, noteOpenFailure)
+        : await getInstalledSkills(dbPath, noteOpenFailure)
     // ADR-175 § 5. `--outdated` filters on a CONFIRMED newer version, so an
     // entry whose state could not be determined is neither listed as outdated
     // nor silently counted as current — it is reported separately below.
     const undetermined = skills.filter((s) => s.updateStatus === 'unknown')
+    // ADR-175 § 5: one warning per command, and a database fault costs the
+    // update column, not the command (exit 0). When an open failed, its one
+    // warning replaces the per-skill one: each distinct cause is printed once,
+    // and any other reason (a lookup that failed after a good open) is named.
+    const warn = () =>
+      openErrors.length > 0
+        ? warnDatabaseUnopenable(openReasons, openErrors, undetermined, skills.length)
+        : warnUndetermined(undetermined, skills.length)
     const filtered = outdated ? skills.filter((s) => s.updateStatus === 'available') : skills
 
     if (outdated && filtered.length === 0) {
@@ -391,12 +226,12 @@ async function listActionImpl(opts: Record<string, string | boolean | undefined>
         // restate the warning, so it is omitted rather than duplicated.
         console.log(chalk.yellow('\nNo updates found among the skills that could be checked.\n'))
       }
-      warnUndetermined(undetermined, skills.length)
+      warn()
       return
     }
 
     displaySkillsTable(filtered, resolvedClient)
-    warnUndetermined(undetermined, skills.length)
+    warn()
   } catch (error) {
     logger.error(`${chalk.red('Error listing skills:')} ${sanitizeError(error)}`)
     process.exit(1)
@@ -476,8 +311,8 @@ async function removeActionImpl(
   try {
     const client = resolveEffectiveClient(opts['client'] as string | undefined)
     const scopeTarget = resolveEffectiveScope(client, opts['scope'] as string | undefined)
-    const success = await removeSkill(skillName, force, dbPath, client, scopeTarget)
-    process.exit(success ? 0 : 1)
+    const outcome = await removeSkill(skillName, force, dbPath, client, scopeTarget)
+    process.exit(removeExitCode(outcome))
   } catch (error) {
     logger.error(`${chalk.red('Error removing skill:')} ${sanitizeError(error)}`)
     process.exit(1)

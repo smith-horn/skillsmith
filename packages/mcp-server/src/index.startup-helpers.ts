@@ -32,12 +32,13 @@ export function handleDocsFlag(): void {
     const cmd =
       process.platform === 'darwin' ? 'open' : process.platform === 'win32' ? 'start' : 'xdg-open'
     exec(`${cmd} "${userGuidePath}"`)
-    console.log(`Opening documentation: ${userGuidePath}`)
+    // SMI-7282: a flag's answer goes to stdout explicitly (console.log is stderr here).
+    process.stdout.write(`Opening documentation: ${userGuidePath}\n`)
   } else {
     const cmd =
       process.platform === 'darwin' ? 'open' : process.platform === 'win32' ? 'start' : 'xdg-open'
     exec(`${cmd} "${onlineDocsUrl}"`)
-    console.log(`Opening online documentation: ${onlineDocsUrl}`)
+    process.stdout.write(`Opening online documentation: ${onlineDocsUrl}\n`)
   }
   process.exit(0)
 }
@@ -94,11 +95,11 @@ export function runStartupDiagnostics(version = 'unknown'): void {
 ║  Your Node.js version (${process.version.padEnd(10)}) doesn't match the       ║
 ║  pre-compiled native modules.                                ║
 ║                                                              ║
-║  To fix, run one of:                                         ║
+║  To fix, rebuild the native SQLite driver:                   ║
 ║                                                              ║
-║    SKILLSMITH_FORCE_WASM=true to use WASM SQLite fallback    ║
+║    npm rebuild better-sqlite3                                ║
 ║                                                              ║
-║  Or reinstall completely:                                    ║
+║  Or reinstall completely, with install scripts enabled:      ║
 ║                                                              ║
 ║    npm uninstall @skillsmith/mcp-server                      ║
 ║    npm install @skillsmith/mcp-server                        ║

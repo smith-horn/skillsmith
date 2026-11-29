@@ -17,6 +17,10 @@
  *    replaced (ADR-155 residual, SMI-6559). That includes another process
  *    removing the claim and making its own empty directory before the rename:
  *    Node has no `renameat2(RENAME_NOREPLACE)`, so the window is the residual's.
+ *    After the rename it syncs the destination's parent, then the parent the
+ *    staged folder was renamed out of (destination before source, the plan's
+ *    sync rule; 8-i-a-3a, Q-G), so a caller that does not sync the source
+ *    side itself (restore) still has the move durable on both sides.
  *
  * A claim whose rename failed is left in place: a directory at the target,
  * empty unless something wrote into it first (`ENOTEMPTY`), and removing it
@@ -65,8 +69,12 @@ export function treeHashOf(absRoot: string): TreeHashResult {
 export type ClaimPublishResult =
   | {
       ok: true
-      /** What each parent sync reported; `failed` means durability is not assured. */
-      syncs: { claim: DirSyncOutcome; publish: DirSyncOutcome }
+      /**
+       * What each parent sync reported; `failed` means durability is not
+       * assured. `claim` and `publish` are the destination's parent (after the
+       * claim, after the rename); `source` the parent the staged folder left.
+       */
+      syncs: { claim: DirSyncOutcome; publish: DirSyncOutcome; source: DirSyncOutcome }
     }
   /** Something exists at `destAbs`; nothing was touched. */
   | { ok: false; reason: 'target-exists' }
@@ -79,6 +87,19 @@ export type ClaimPublishResult =
    * empty when something wrote into it first (`ENOTEMPTY`).
    */
   | { ok: false; reason: 'rename-failed'; errno: string | null; claimLeft: true }
+
+/** Production options of `claimPublish`. */
+export interface ClaimPublishOptions {
+  /**
+   * Runs after the claim exists and its parent is synced, immediately before the
+   * `rename`. A caller that holds a lock and must re-verify it before the write
+   * (restore's `recheck()`) puts that check here: throwing stops the publish with
+   * the empty claim left in place, and the error propagates to the caller, who is
+   * responsible for reporting the claim. Unlike the test seam below, dropping this
+   * callback changes behaviour.
+   */
+  beforeRename?: () => void
+}
 
 /** @internal Test seam. */
 export interface ClaimPublishHooks {
@@ -99,7 +120,8 @@ export async function claimPublish(
   stagedAbs: string,
   destAbs: string,
   /** @internal */
-  hooks?: ClaimPublishHooks
+  hooks?: ClaimPublishHooks,
+  options: ClaimPublishOptions = {}
 ): Promise<ClaimPublishResult> {
   try {
     await fs.promises.mkdir(destAbs)
@@ -115,10 +137,13 @@ export async function claimPublish(
     return { ok: false, reason: 'sync-failed', errno: claim.code, claimLeft: true }
   }
   hooks?.afterClaim?.()
+  options.beforeRename?.()
   try {
     await fs.promises.rename(stagedAbs, destAbs)
   } catch (err) {
     return { ok: false, reason: 'rename-failed', errno: codeOf(err), claimLeft: true }
   }
-  return { ok: true, syncs: { claim, publish: await syncDirectory(parent) } }
+  const publish = await syncDirectory(parent)
+  const source = await syncDirectory(path.dirname(stagedAbs))
+  return { ok: true, syncs: { claim, publish, source } }
 }

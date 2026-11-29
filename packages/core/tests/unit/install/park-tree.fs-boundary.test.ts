@@ -39,6 +39,8 @@ const PARK_TREE_GRAPH = [
   'park-tree.ts',
   'park-tree.verify.ts',
   'tree-hash.ts',
+  // 8-i-a-2: the parked area's name (`PARKED_DIR_NAME`), which park-tree.destination.ts takes from it.
+  'parked-index.name.ts',
 ]
 /** Every module under the boundary: the walk above plus the parked-index entry. */
 const PARK_MODULES = [...PARK_TREE_GRAPH, 'parked-index.ts']
@@ -100,9 +102,12 @@ describe('the real park graph', () => {
     expect(r.files.map((f) => path.basename(f)).sort()).toEqual([
       'park-callers.ts',
       'park-result.ts',
+      'parked-index.name.ts',
       'parked-index.ts',
     ])
     expect(r.fsLocalsByFile[path.join(INSTALL, 'parked-index.ts')]).toEqual(['fs'])
+    // The name module stays fs-free: the classifier imports it, so it holds no fs local.
+    expect(r.fsLocalsByFile[path.join(INSTALL, 'parked-index.name.ts')]).toEqual([])
     expect(r.violations).toEqual([])
   })
 

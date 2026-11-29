@@ -4,6 +4,63 @@ All notable changes to `@skillsmith/mcp-server` are documented here.
 
 ## [Unreleased]
 
+- **Fixed**: SMI-7282 -- the server no longer writes log lines into the MCP protocol stream.
+  Installing a `verified` skill used to print `[install] Trust tier "verified" accepted ...` to
+  stdout, where a strict client reads it as a broken JSON-RPC message; LLM-failover and
+  degradation debug lines could do the same. Every console method that writes to stdout now goes
+  to stderr, so stdout carries only JSON-RPC, and `--version`, `--help` and `--docs` still answer
+  on stdout.
+
+## v0.8.1
+
+- **Fixed**: SMI-7271 -- (#3290 retro) on the WASM driver, the read-only notice and the error a
+  refused write returns choose their fix from the installed `better-sqlite3`, not from its load
+  error: when it is not installed at all, reinstall without `--omit=optional` (or fix npm's install
+  error first); the server's 12.x, which builds through an install script, keeps `npm rebuild
+  better-sqlite3` or a reinstall with install scripts enabled. The error for a database that could
+  not be read consistently no longer suggests `npm rebuild better-sqlite3`, and the README's WASM
+  fallback section names the `--omit=optional` case.
+
+- **Fixed**: SMI-7260 -- on the WASM SQLite driver the database is read-only, so the server no
+  longer starts background sync (it says so once, silent under `SKILLSMITH_QUIET`), and the
+  SMI-5640 periodic autosave is gone,
+  along with `SKILLSMITH_AUTOSAVE_INTERVAL_MS` and `SKILLSMITH_AUTOSAVE_DISABLE`: nothing
+  file-backed is ever saved. A database at an older schema is served as it is, with one warning.
+  A tool's write to the local database (install records, `publish_private`, quarantine during
+  `skill_rescan`) fails with `DatabaseReadOnlyDriverError`, whose message names the cause and the
+  fix; search no longer fails on a database without a quarantine table, and API tools work.
+  `skill_rescan` still returns every skill's findings when it cannot record a quarantine there:
+  the flagged entry gets `quarantineNote` ("quarantine not recorded: ..."). The startup advice for
+  a native driver that will not load (the database-init troubleshooting block and the
+  NODE_MODULE_VERSION box) now gives the native fix, `npm rebuild better-sqlite3` or a reinstall
+  with install scripts enabled, instead of `SKILLSMITH_FORCE_WASM=true`, and the CycloneDX export's
+  refused dependency backfill gives the same fix. The server creates its database directory
+  owner-only (0700) when it does not exist. The README describes the WASM fallback as read-only and
+  drops `SKILLSMITH_USE_WASM`, which nothing read. The shutdown close no longer claims to persist
+  anything.
+
+- **Fixed**: SMI-6531 -- 8-i-a-1 (pre-merge gate): `uninstall_skill` no longer removes the
+  cross-client links of an install that claimed the same name while the removal ran; the result's
+  `warning` says they were left for that install.
+- **Changed**: SMI-6531 -- A1 step 8-i-a-1: `uninstall_skill` sets the skill folder aside instead
+  of deleting it. The result adds `parkedPath`, `notDone` (when setting it aside did not finish; the
+  manifest entry is kept, and the folder stays in place unless `status` is `held`, where the copy
+  is whole at `parkedPath`), `usageWarning` and `hints`.
+- **Fixed**: SMI-6531 -- (#3274 retro) `uninstall_skill` now reports a failed cross-client link
+  cleanup in the result's `warning` ("could not clean up cross-client links: ..."), as the CLI
+  does, instead of swallowing it. The message is the raw error, like the full paths elsewhere in
+  the result; the CLI folds home paths to `~`.
+- **Fixed**: SMI-7246 -- the `search` tool's `trust_tier` description no longer claims unknown
+  skills "never match a query". The registry never returns them for a query, but this tool falls
+  back to the local database when the registry rejects a filter, so the text now states only the
+  registry's behaviour.
+- **Changed**: SMI-7236 -- the registry's full-text search now covers tiered skills only, so a
+  query never returns unknown (unverified) skills from the registry. The `trust_tier` description
+  says so. Browsing without a query is unchanged.
+
+- **Changed**: SMI-6531 -- the update result text for a recovery record that belongs to a moved
+  root or operation folder no longer says the target needs relinking.
+
 - **Security**: SMI-7168 -- `zod` moves from 3.25.76 to 4.6.7, which fixes GHSA-mrhx-c7xc-m3w5
   (memory exhaustion when validating oversized constrained collections). The root `body-parser`
   override floor moves to `^2.4.0`, which fixes GHSA-27r3-jxmh-p828 (denial of service through

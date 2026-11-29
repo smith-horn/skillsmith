@@ -34,7 +34,7 @@ git config core.hooksPath .husky/_
 npm run prepare
 ```
 
-`onnxruntime-node` (embeddings) and `hnswlib-node` (vector index) previously had no host repair scope in `scripts/repair-host-native-deps.sh` — despite the claim once made here, both modules DO run on host whenever an MCP server is launched via a host-executing launcher script (`scripts/mcp-skillsmith-launcher.sh`, SMI-5049), since `@skillsmith/core`'s embeddings module pulls both in on that same host path. See CLAUDE.md's Troubleshooting table (`skillsmith` MCP CONNECTION_CLOSED row) for the host-side symptom and interim manual fix, and the [SMI-6221](https://linear.app/smith-horn-group/issue/SMI-6221/host-native-module-repair-and-mcp-preflight-have-zero-coverage-for) tracking issue for closing this repair-script gap durably. The entrypoint rebuild loop still covers all four native modules (better-sqlite3, onnxruntime-node, esbuild, hnswlib-node) per the SMI-4672 C1 fix for the CONTAINER side, which was never the affected surface.
+`onnxruntime-node` (embeddings) and `hnswlib-node` (vector index) previously had no host repair scope in `scripts/repair-host-native-deps.sh` — despite the claim once made here, both modules DO run on host whenever an MCP server is launched via a host-executing launcher script (`scripts/mcp-skillsmith-launcher.sh`, SMI-5049), since `@skillsmith/core`'s embeddings module pulls both in on that same host path. See [troubleshooting.md](troubleshooting.md) (`skillsmith` MCP CONNECTION_CLOSED row) for the host-side symptom and interim manual fix, and the [SMI-6221](https://linear.app/smith-horn-group/issue/SMI-6221/host-native-module-repair-and-mcp-preflight-have-zero-coverage-for) tracking issue for closing this repair-script gap durably. The entrypoint rebuild loop still covers all four native modules (better-sqlite3, onnxruntime-node, esbuild, hnswlib-node) per the SMI-4672 C1 fix for the CONTAINER side, which was never the affected surface.
 
 ## Worktree First Start
 
@@ -233,9 +233,11 @@ See [ADR-107: Async/Sync Context Separation](../adr/107-async-sync-context-separ
 
 **Root Cause**: The `better-sqlite3` native binary was compiled against the old Node ABI. After upgrading Node, the binary can't load.
 
-**Behavior since core 0.4.10**: The WASM fallback (`sql.js`) auto-activates. `isBetterSqlite3Available()` now instantiates an in-memory database to trigger the actual `dlopen`, catching ABI mismatches before the fallback decision. The MCP server logs: `[Skillsmith] Native SQLite unavailable, using WASM driver`.
+**Behavior since core 0.4.10**: The WASM fallback (`sql.js`) auto-activates. `isBetterSqlite3Available()` now instantiates an in-memory database to trigger the actual `dlopen`, catching ABI mismatches before the fallback decision.
 
-**To restore native performance**:
+**Since SMI-7260 that fallback is read-only.** The WASM driver opens an existing `skills.db` read-only and never writes the file, so syncs, installs and quarantine records are not saved until the native driver loads again. It prints one line naming the database, for example `[Skillsmith] Opened ~/.skillsmith/skills.db read-only: the native SQLite driver (better-sqlite3) did not load, so Skillsmith is using the WASM driver, which can read but not save. ...`.
+
+**To restore the native driver** (and with it, saving):
 
 ```bash
 npm rebuild better-sqlite3

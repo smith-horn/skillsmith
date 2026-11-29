@@ -6,13 +6,19 @@ Part of Skillsmith: a registry for sharing, scanning, and tracking agent skills 
 
 ## Contents
 
-- [What's New](#whats-new-in-v0140)
+- [What's New](#whats-new-in-v0150)
 - [Installation](#installation)
 - [Quick Start](#quick-start)
 - [Features](#features)
 - [Exports](#exports)
 
-## What's New in v0.14.0
+## What's New in v0.15.0
+
+- **The WASM SQLite driver never writes the database file (behaviour change):** when `better-sqlite3` can't load, core falls back to sql.js, which now opens a file-backed database read-only. Before, its saves replaced the whole file, which could lose a native Skillsmith process's writes and corrupt the search index (SMI-7260). A first run with no database works in memory. Writes fail with `DatabaseReadOnlyDriverError` (`SKILLSMITH_DB_WASM_READ_ONLY`), and the one-line notice names a fix that suits the installed driver.
+- **Only the native driver declares a database corrupt:** sql.js reports a file it can't read consistently as `DatabaseReadUnstableError` (`SKILLSMITH_DB_READ_UNSTABLE`), never with advice to move the database aside.
+- **A minor version on purpose:** `@skillsmith/mcp-server` 0.8.0 accepts core `^0.14.0`, so 0.15.0 keeps it on its old core until it is upgraded to 0.8.1, which handles the read-only database.
+
+**From 0.14.0:**
 
 - **Fail-closed install gates (behaviour change):** `SkillInstallationService.install()` now requires `confirmed: true` for any registry skill whose trust tier is not official, verified, curated, community or local, and refuses `skipScan` for those tiers (`SKIP_SCAN_FORBIDDEN`). Before, only `experimental` and `unknown` were gated, so an `unverified`, empty or unrecognised tier passed both checks. A missing or unrecognised tier is now scanned with the strictest options. Callers that never pass `confirmed` get `CONFIRMATION_REQUIRED` for these skills.
 - **New `executable_frontmatter` finding:** the scanner flags any scanned file that opens with an executable `---js` or `---javascript` frontmatter block (critical, flag-only: it doesn't change `riskScore`). Current clients refuse to install a skill whose SKILL.md carries it, unless the scan is skipped (allowed only for the official, verified, curated, community or local tiers).

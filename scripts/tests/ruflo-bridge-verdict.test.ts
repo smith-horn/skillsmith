@@ -599,7 +599,7 @@ describe('RUFLO_CLI_PIN pin coupling (SMI-6744 A1.5)', () => {
   const LAUNCHER_PATH =
     process.env.RUFLO_LAUNCHER_PATH_OVERRIDE ?? path.join(here, '..', 'mcp-ruflo-launcher.sh')
 
-  // findUnpinnedRufloLauncherPin (scripts/audit-cli-pin-drift-helpers.mjs,
+  // findUnpinnedRufloLauncherPin (scripts/audit-cli-pin-drift-ruflo.mjs,
   // SMI-5746 Check 59 sub-check 3) reads RUFLO_CLI_PIN with this exact
   // anchored regex, but only to DETECT drift: on a well-formed exact-semver
   // pin it returns null and never exposes the matched value, so it cannot
@@ -764,8 +764,9 @@ describe('predicate source drift (skips when the served ruflo seed tree is unrea
         // option's destructuring default) and `let backend = 'unknown'` are
         // different variables in the same file, and a `[:=]` scan read them
         // as enum members -- measured on both trees before this was narrowed.
-        // The per-file site count is pinned EXACTLY (2 and 1 at 3.14.2 and
-        // 3.42.4): a site upstream removes, or moves to object shorthand
+        // The per-file site count is pinned EXACTLY (2 and 1 at 3.14.2,
+        // 3.42.4 and 3.56.1; the count is unchanged at 3.56.1, measured by the
+        // V-4 drift run on 2026-11-15): a site upstream removes, or moves to object shorthand
         // where the value is a variable, fails loudly instead of shrinking
         // the set quietly. scanBackendSites (SMI-6772 F8) additionally sees
         // double-quoted and template-literal values, not single-quote only.
