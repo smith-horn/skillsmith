@@ -32,15 +32,23 @@ const CORE_GUARD = path.join(
 )
 const PROBE_MARKERS = ['log', 'info', 'debug', 'dir'].map((m) => `SMI7282-PROBE-${m}`)
 
-/** Whether a built server entry loads the stdout guard. */
+/** Whether a built server entry loads the stdout guard before any other module. */
 function entryLoadsGuard(entrySource: string): boolean {
-  return /^import ['"]@skillsmith\/core\/stdio\/install['"]/m.test(entrySource)
+  const firstImport = entrySource.split('\n').find((line) => /^\s*(import|export)\s/.test(line))
+  return (
+    firstImport !== undefined &&
+    /^\s*import ['"]@skillsmith\/core\/stdio\/install['"]/.test(firstImport)
+  )
 }
 
 /**
  * SMI-7299: a dist built before the guard existed is stale, not broken. Without
  * this, a stale dist made the spawn test time out waiting for probe output,
- * which reads as a failed guard.
+ * which reads as a failed guard. This only decides the pre-push skip and checks
+ * the build afterwards; outside pre-push the suite always rebuilds, because an
+ * old core guard file that merely exists would pass this check. A guard import
+ * removed from source is caught in pre-push regardless, by core's
+ * stdout-guard.entrypoints.test.ts, which reads source rather than dist.
  */
 function distState(): 'absent' | 'stale' | 'fresh' {
   if (!existsSync(DIST_ENTRY)) return 'absent'
@@ -67,6 +75,16 @@ describe('SMI-7299 entryLoadsGuard', () => {
       false,
     ],
     ['mentioned only in a comment', "// import '@skillsmith/core/stdio/install'\n", false],
+    [
+      'another import loads first',
+      "import './noisy.js';\nimport '@skillsmith/core/stdio/install';\n",
+      false,
+    ],
+    [
+      'export-from loads first',
+      "export * from './noisy.js';\nimport '@skillsmith/core/stdio/install';\n",
+      false,
+    ],
   ])('%s', (_name, source, expected) => {
     expect(entryLoadsGuard(source)).toBe(expected)
   })
@@ -74,15 +92,14 @@ describe('SMI-7299 entryLoadsGuard', () => {
 
 describe.skipIf(skipInPrePush)('SMI-7282 stdout guard (spawn)', () => {
   beforeAll(() => {
-    if (distState() !== 'fresh') {
-      // Core first: a dist that predates the guard lacks it in core too.
-      const build = spawnSync(
-        'npm',
-        ['run', 'build', '--workspace=@skillsmith/core', '--workspace=@skillsmith/mcp-server'],
-        { stdio: 'inherit', cwd: REPO_ROOT }
-      )
-      if (build.status !== 0) throw new Error('core/mcp-server build failed in beforeAll')
-    }
+    // Always rebuild (incremental tsc, quick when current): an old core guard
+    // that merely exists would pass distState(). Core first, then mcp-server.
+    const build = spawnSync(
+      'npm',
+      ['run', 'build', '--workspace=@skillsmith/core', '--workspace=@skillsmith/mcp-server'],
+      { stdio: 'inherit', cwd: REPO_ROOT }
+    )
+    if (build.status !== 0) throw new Error('core/mcp-server build failed in beforeAll')
     const after = distState()
     if (after !== 'fresh') {
       throw new Error(
