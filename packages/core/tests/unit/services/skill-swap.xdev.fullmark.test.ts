@@ -17,9 +17,9 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { describe, expect, it } from 'vitest'
-import type { FullDeviceMarker, SwapResult } from '../../../src/services/skill-swap.js'
+import type { FullDeviceMarker, SwapRecord, SwapResult } from '../../../src/services/skill-swap.js'
 import { computeRecordSha256 } from '../../../src/services/skill-swap.js'
-import { jsonBytes } from '../../../src/services/skill-swap.staging.js'
+import { jsonBytes, sealRecord } from '../../../src/services/skill-swap.staging.js'
 import { MAX_RECORD_BYTES, scanStagingRecords } from '../../../src/services/skill-swap.records.js'
 import { isFullDeviceLeftover } from '../../../src/services/skill-swap.fullmark.js'
 import { ALL_DELETES, runSpied } from './skill-swap.abort.helpers.js'
@@ -50,12 +50,13 @@ const temp = (fx: Fixture) => path.join(areaOf(fx), `.tmp-${OP_ID}`)
 const dest = (fx: Fixture) => path.join(areaOf(fx), OP_ID)
 
 /** `code` at the Nth file create under the copy temp (the copy's own write). */
-function failCopyCreate(fx: Fixture, code: string, nth = 2) {
+function failCopyCreate(fx: Fixture, code: string, nth = 2, onFire?: () => void) {
   const hit = counter()
   let creates = 0
   stub(fs.promises, 'open', (orig) => async (...a: unknown[]) => {
     if (isCreateUnder(a, temp(fx)) && ++creates === nth) {
       hit.fired++
+      onFire?.()
       throw errnoError(code)
     }
     return orig(...a)
@@ -445,39 +446,75 @@ describe('the marker rewrite is sealed like step 5', () => {
   })
 })
 
-describe('the marker rewrite starts from the record step 5 sealed (PR #3164 retro)', () => {
-  it('an entry whose JSON changes after step 5 is rewritten as step 5 sealed it', async () => {
+describe('the marker rewrite starts from the record step 5 sealed (PR #3164 and #3170 retros)', () => {
+  type Counts = { pre: number; post: number }
+
+  /**
+   * How many times step 5's seal serializes each entry, measured with
+   * `sealRecord` on a real record body rather than assumed, so the thresholds
+   * below follow the seal if it is refactored.
+   */
+  async function sealCallsPerEntry(): Promise<Counts> {
     const fx = xdevFixture(FILES)
     const p = plan(fx, [modify('SKILL.md', '# v2\n')])
-    let sealed = false
-    let hookCalls = 0
-    // What the record on disk held when the hook ran: recorded, not asserted
-    // there, since a throwing hook would turn into a swap failure.
-    let atHook: { marked: boolean; pre: unknown; post: unknown } | null = null
-    // 'early' until step 5 has published its record, 'late' for any later serialization.
-    const changing = () => ({ toJSON: () => ({ n: sealed ? 'late' : 'early' }) })
-    // Both entries, so a rewrite that took either from the live input would show it.
-    p.input = { ...p.input, preEntry: changing(), postEntry: changing() }
-    const copy = failCopyCreate(fx, 'ENOSPC')
-    const run = await runSpied(p, ALL_DELETES, {
-      hooks: {
-        afterRecord: () => {
-          hookCalls++
-          const r = recordOf(fx)
-          atHook = { marked: r.fullDevice !== undefined, pre: r.preEntry, post: r.postEntry }
-          sealed = true
-        },
+    failCopyCreate(fx, 'ENOSPC')
+    stoppedAtPublish(fx, (await runSpied(p, ALL_DELETES)).result)
+    const { recordSha256: _h, fullDevice: _m, ...body } = recordOf(fx)
+    const n: Counts = { pre: 0, post: 0 }
+    // Counts each serialization but always serializes the same, so the seal accepts it.
+    const stable = (k: keyof Counts) => ({
+      toJSON: () => {
+        n[k]++
+        return 'same'
       },
     })
-    // Paired: the flip happened once, between step 5's record and the marker
-    // rewrite, so a rewrite from the live input would read 'late'.
-    expect(hookCalls).toBe(1)
-    expect(atHook).toEqual({ marked: false, pre: { n: 'early' }, post: { n: 'early' } })
+    const counted: Omit<SwapRecord, 'recordSha256'> = {
+      ...body,
+      preEntry: stable('pre'),
+      postEntry: stable('post'),
+    }
+    sealRecord(counted, fs.realpathSync(fx.skillsDir), OP_ID)
+    expect(n.pre).toBeGreaterThan(0)
+    expect(n.post).toBeGreaterThan(0)
+    return n
+  }
+
+  it('an entry whose JSON changes after step 5 is rewritten as step 5 sealed it', async () => {
+    const sealCalls = await sealCallsPerEntry()
+    const fx = xdevFixture(FILES)
+    const p = plan(fx, [modify('SKILL.md', '# v2\n')])
+    const calls: Counts = { pre: 0, post: 0 }
+    // 'early' for step 5's own serializations and 'late' for any after them,
+    // wherever they happen: no hook, so no window for a rewrite to slip into.
+    // Each entry carries its own tag, so a rewrite that swapped them, or wrote
+    // one where the other belongs, can't pass as a correct one.
+    const changing = (k: keyof Counts) => ({
+      toJSON: () => ({ entry: k, n: ++calls[k] > sealCalls[k] ? 'late' : 'early' }),
+    })
+    // Both entries, so a rewrite that took either from the live input would show it.
+    p.input = { ...p.input, preEntry: changing('pre'), postEntry: changing('post') }
+    // The copy fails after step 5 wrote its sealed record and before the
+    // rewrite, so the record on disk at that moment is the one to preserve.
+    let sealed: ReturnType<typeof recordOf> | undefined
+    const copy = failCopyCreate(fx, 'ENOSPC', 2, () => {
+      sealed = recordOf(fx)
+    })
+    const run = await runSpied(p, ALL_DELETES)
     expect(copy.fired).toBe(1)
     stoppedAtPublish(fx, run.result)
     const rec = recordOf(fx)
+    // Paired: the rewrite ran, and step 5's seal used up its 'early' calls.
     expect(rec.fullDevice).toEqual(markerFor(fx, 'ENOSPC', 'copy'))
-    expect(rec.preEntry).toEqual({ n: 'early' })
-    expect(rec.postEntry).toEqual({ n: 'early' })
+    expect(calls.pre).toBeGreaterThanOrEqual(sealCalls.pre)
+    expect(calls.post).toBeGreaterThanOrEqual(sealCalls.post)
+    expect(rec.preEntry).toEqual({ entry: 'pre', n: 'early' })
+    expect(rec.postEntry).toEqual({ entry: 'post', n: 'early' })
+    // Every field of step 5's record survives the rewrite except the marker
+    // and the hash, which the rewrite must change.
+    expect(sealed).toBeDefined()
+    const { fullDevice: _m0, recordSha256: _h0, ...sealedBody } = sealed!
+    const { fullDevice: _m1, recordSha256: _h1, ...markedBody } = rec
+    expect(sealedBody.preEntry).toEqual({ entry: 'pre', n: 'early' })
+    expect(markedBody).toEqual(sealedBody)
   })
 })
