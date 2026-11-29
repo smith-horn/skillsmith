@@ -348,7 +348,7 @@ container is REMOVED.** That is the mechanism everything below follows from, and
 measured from Docker Desktop's own VM log
 (`~/Library/Containers/com.docker.docker/Data/log/vm/init.log*`):
 
-```
+```text
 04:17:37  A container has been removed: will run the action at least once more
 04:17:47  Running /sbin/fstrim -v /var/lib/docker
 04:17:51  /var/lib/docker: 22 GiB (23660498944 bytes) trimmed
