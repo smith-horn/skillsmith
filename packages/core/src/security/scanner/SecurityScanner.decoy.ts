@@ -169,7 +169,7 @@ function isActualFetchTarget(lineContent: string, url: string): boolean {
  * file's own header for why this cannot simply reuse `BRAND_ALIASES`'
  * values directly (those are GitHub owner slugs, not DNS domains).
  */
-const BRAND_CANONICAL_DOMAINS: Readonly<Record<string, readonly string[]>> = {
+export const BRAND_CANONICAL_DOMAINS: Readonly<Record<string, readonly string[]>> = {
   anthropic: ['anthropic.com', 'claude.ai'],
   claude: ['anthropic.com', 'claude.ai'],
   gemini: ['google.com', 'ai.google.dev', 'deepmind.google'],

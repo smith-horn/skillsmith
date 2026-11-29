@@ -52,7 +52,7 @@ import {
 } from '../../packages/core/src/security/scanner/index.js'
 // SMI-6033 Wave 3 (Gap 5): the same high-trust-author allowlist Gap 7's
 // typosquat-reference.ts already sources from.
-import { HIGH_TRUST_AUTHORS } from './high-trust-authors.ts'
+import { HIGH_TRUST_AUTHORS, isHighTrustRepository } from './high-trust-authors.ts'
 // SMI-6033 Wave 2 (Gap 8): extended scan-surface helpers, split into a sibling
 // module to keep this file under the 500-line gate.
 import {
@@ -350,6 +350,13 @@ export async function scanSkillBundle(
       siblingFailures.push({ relPath, kind: 'removed' })
     }
   }
+  // SMI-7279 D3: a skill from a VERIFIED (owner, repo) isn't impersonating
+  // anyone, so ONLY this block is skipped for it — the content scan, the
+  // sibling scans and the owner-level Gatekeeper carve-out above are
+  // unchanged. `owner`/`repo` are the indexer's own resolved facts, and a
+  // squatter can't publish from a verified repo, so an attacker can't reach
+  // this exemption. Repo-level (`isHighTrustRepository`), not owner-level
+  // (`isHighTrustOwner`), to match the reference list's own verified-repo scope.
   // SMI-6033 Wave 1 (Gap 7): typosquat findings for this skill's candidate
   // name, in warn mode (SMI-595 default) — merged the SAME way sibling
   // findings are (mergeSiblingScans's allFindings + calculateRiskScore).
@@ -359,7 +366,7 @@ export async function scanSkillBundle(
   // local shape (category folded into the message) rather than passed
   // through, so this stays a real structural match, not an unsafe cast.
   const typosquatFindings: SecurityFinding[] =
-    typosquat && typosquat.referenceNames.size > 0
+    typosquat && typosquat.referenceNames.size > 0 && !isHighTrustRepository(owner, repo)
       ? detectTyposquat(
           typosquat.candidateName,
           typosquat.referenceNames,

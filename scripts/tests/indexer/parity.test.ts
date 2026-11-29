@@ -1510,8 +1510,8 @@ describe('Deno <-> Node skill-processor.security parity (SMI-5436 Wave 0)', () =
         )
         // Group 2d: the type-remapping block described above.
         .replace(
-          "const typosquatFindings = typosquat && typosquat.referenceNames.size > 0 ? detectTyposquat( typosquat.candidateName, typosquat.referenceNames, resolveTyposquatEnforcementMode('warn') ) : []",
-          "// core's SecurityFinding.type union is a strict superset of this file's // local (edge-twin) union, and core's finding carries a `category` field // this file's SecurityFinding doesn't declare — mapped explicitly into the // local shape (category folded into the message) rather than passed // through, so this stays a real structural match, not an unsafe cast. const typosquatFindings: SecurityFinding[] = typosquat && typosquat.referenceNames.size > 0 ? detectTyposquat( typosquat.candidateName, typosquat.referenceNames, resolveTyposquatEnforcementMode('warn') ).map( (f): SecurityFinding => ({ type: 'typosquat', severity: f.severity, confidence: f.confidence, message: f.category ? `[${f.category}] ${f.message}` : f.message, location: f.location, }) ) : []"
+          "const typosquatFindings = typosquat && typosquat.referenceNames.size > 0 && !isHighTrustRepository(owner, repo) ? detectTyposquat( typosquat.candidateName, typosquat.referenceNames, resolveTyposquatEnforcementMode('warn') ) : []",
+          "// core's SecurityFinding.type union is a strict superset of this file's // local (edge-twin) union, and core's finding carries a `category` field // this file's SecurityFinding doesn't declare — mapped explicitly into the // local shape (category folded into the message) rather than passed // through, so this stays a real structural match, not an unsafe cast. const typosquatFindings: SecurityFinding[] = typosquat && typosquat.referenceNames.size > 0 && !isHighTrustRepository(owner, repo) ? detectTyposquat( typosquat.candidateName, typosquat.referenceNames, resolveTyposquatEnforcementMode('warn') ).map( (f): SecurityFinding => ({ type: 'typosquat', severity: f.severity, confidence: f.confidence, message: f.category ? `[${f.category}] ${f.message}` : f.message, location: f.location, }) ) : []"
         )
       expect(
         normalizeWs(node),
@@ -1735,7 +1735,7 @@ describe('core query-shape parity: typosquat-reference top-starred query (SMI-60
   const extractTopStarredQuery = (path: string): string => {
     const source = readFileSync(path, 'utf-8')
     const match = source.match(
-      /\.from\('skills'\)\s*\.select\('author, name, stars'\)[\s\S]*?\.limit\(TOP_STARRED_REFERENCE_LIMIT\)/
+      /\.from\('skills'\)\s*\.select\('id, author, name, stars, repo_url'[\s\S]*?\.limit\(REFERENCE_PAGE_SIZE\)/
     )
     if (!match) {
       throw new Error(`Could not locate the top-starred query chain in ${path}`)
