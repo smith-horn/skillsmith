@@ -260,8 +260,17 @@ fi
 # --ignore-scripts=false rebuild (mirrors docker-entrypoint.sh's NATIVE_MODULES).
 # The build is REQUIRED: the eval runs doc-retrieval-mcp's source via tsx, but its
 # cross-package imports resolve to @skillsmith/core's COMPILED dist/. Skip the
-# website package — the eval never imports it and it's the slow, Astro-heavy build.
-EVAL_PRELUDE='set -e; cd /app; npm ci; npm rebuild better-sqlite3 onnxruntime-node esbuild hnswlib-node --ignore-scripts=false; npm run build -- --filter=!@skillsmith/website'
+# website package — the eval never imports it, and building it in this container
+# hits the SMI-6426 EXDEV failure.
+#
+# Call turbo DIRECTLY (SMI-7159). The root "build" script is compound
+# (`turbo run build && bash ...`), and `npm run build -- <args>` appends <args>
+# to the end of the whole script, so a filter passed that way reaches the
+# trailing command, never turbo. The sentinel write mirrors the root script for
+# parity; it is fail-soft. Under `set -e`, a failed turbo build skips it and
+# stops the prelude before the eval. scripts/tests/eval-baseline-cron-prelude.test.ts
+# pins this.
+EVAL_PRELUDE='set -e; cd /app; npm ci; npm rebuild better-sqlite3 onnxruntime-node esbuild hnswlib-node --ignore-scripts=false; npx --no-install turbo run build --filter=!@skillsmith/website && bash scripts/lib/check-dist-fresh.sh --write-sentinel'
 
 if [ "$DRY_RUN" = "1" ]; then
   CONTAINER_UP=1
