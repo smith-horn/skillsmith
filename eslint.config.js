@@ -92,7 +92,7 @@ const tsConfig = tseslint.config(
   {
     // SMI-7282: the MCP server speaks JSON-RPC on stdout, so a console method
     // that writes there (log, info, debug, dir, table, ...) corrupts the
-    // protocol stream. stdout-guard.ts redirects them at runtime; this rule
+    // protocol stream. @skillsmith/core/stdio redirects them at runtime; this rule
     // keeps new ones from being written. Use console.error/warn or the core
     // logger. The webhook servers are standalone HTTP entry points, where
     // stdout is fine.

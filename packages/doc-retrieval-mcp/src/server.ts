@@ -1,4 +1,8 @@
 #!/usr/bin/env node
+// SMI-7282: MUST stay the first import. It points every stdout-writing console
+// method at stderr before any other module's top-level code runs, so nothing
+// but JSON-RPC reaches stdout. stdout-guard.first-import.test.ts pins this.
+import '@skillsmith/core/stdio/install'
 import { Server } from '@modelcontextprotocol/sdk/server/index.js'
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js'

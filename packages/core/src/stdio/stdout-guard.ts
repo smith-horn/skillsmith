@@ -5,14 +5,15 @@
  * there corrupts the stream, and a strict client drops the message or the
  * connection. Node's console writes `log`, `info`, `debug`, `dir`, `dirxml`,
  * `table`, `count`, `group*` and `time*` output to stdout, so a stray call in
- * any module (this package or a dependency such as @skillsmith/core) breaks
+ * any module (the server's own code or a dependency such as this package) breaks
  * the protocol.
  *
  * `installStdoutGuard()` points every stdout-writing console method at stderr.
- * The server entry point runs it by importing `stdout-guard.install.ts` first:
- * ES modules evaluate imports before the importing module's body, so a guard
- * installed inside `main()` would run after other modules' top-level code.
- * This file has no side effects, so tests can import it safely.
+ * Each stdio MCP server (@skillsmith/mcp-server, doc-retrieval-mcp) runs it by
+ * importing `@skillsmith/core/stdio/install` first: ES modules evaluate imports
+ * before the importing module's body, so a guard installed inside `main()`
+ * would run after other modules' top-level code. This file has no side
+ * effects, so tests can import it safely.
  *
  * Code that must write to stdout on purpose (the `--version`/`--help` answer,
  * printed before the server starts) uses `process.stdout.write` directly.

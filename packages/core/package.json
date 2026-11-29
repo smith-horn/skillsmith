@@ -125,6 +125,16 @@
       "types": "./dist/src/journal/index.d.ts",
       "import": "./dist/src/journal/index.js",
       "default": "./dist/src/journal/index.js"
+    },
+    "./stdio": {
+      "types": "./dist/src/stdio/stdout-guard.d.ts",
+      "import": "./dist/src/stdio/stdout-guard.js",
+      "default": "./dist/src/stdio/stdout-guard.js"
+    },
+    "./stdio/install": {
+      "types": "./dist/src/stdio/stdout-guard.install.d.ts",
+      "import": "./dist/src/stdio/stdout-guard.install.js",
+      "default": "./dist/src/stdio/stdout-guard.install.js"
     }
   },
   "scripts": {

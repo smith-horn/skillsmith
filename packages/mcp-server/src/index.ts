@@ -10,7 +10,7 @@
 // SMI-7282: MUST stay the first import. It points every stdout-writing console
 // method at stderr before any other module's top-level code runs, so nothing
 // but JSON-RPC reaches stdout. stdout-guard.first-import.test.ts pins this.
-import './stdout-guard.install.js'
+import '@skillsmith/core/stdio/install'
 
 import { Server } from '@modelcontextprotocol/sdk/server/index.js'
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
@@ -328,7 +328,7 @@ async function main() {
   // MCP SDK's stdio mode and the server runs instead of printing + exiting.
   const startupFlagOutput = resolveStartupFlag(process.argv.slice(2), PACKAGE_VERSION)
   if (startupFlagOutput !== null) {
-    // SMI-7282: console.log goes to stderr (stdout-guard.ts); a flag's answer
+    // SMI-7282: console.log goes to stderr (the core stdout guard); a flag's answer
     // belongs on stdout, so write it there explicitly.
     process.stdout.write(`${startupFlagOutput}\n`)
     return

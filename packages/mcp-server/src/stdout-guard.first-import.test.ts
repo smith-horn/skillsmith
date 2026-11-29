@@ -20,6 +20,6 @@ describe('SMI-7282 stdout guard import order', () => {
     const imports = importLines(readFileSync(INDEX, 'utf8'))
     // Presence control: the scan found the file's imports at all.
     expect(imports.length).toBeGreaterThan(10)
-    expect(imports[0]).toBe("import './stdout-guard.install.js'")
+    expect(imports[0]).toBe("import '@skillsmith/core/stdio/install'")
   })
 })
