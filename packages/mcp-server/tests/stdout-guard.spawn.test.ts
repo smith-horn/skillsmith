@@ -4,9 +4,9 @@
  * Spawns the built server with SKILLSMITH_TEST_CONSOLE_PROBE=1, which makes it
  * call console.log/info/debug/dir while serving (the same calls that used to
  * write `[install] Trust tier "verified" ...` into the protocol stream). Then
- * it sends a real `initialize` request and asserts:
+ * it sends real `initialize` and `tools/list` requests and asserts:
  *   - every stdout line parses as a JSON-RPC message,
- *   - the initialize response arrived (so stdout still works),
+ *   - both responses arrived (so stdout still works),
  *   - the probe text reached stderr (so the guard redirects, not drops).
  * Also checks `--version` still answers on stdout.
  */
@@ -116,6 +116,13 @@ describe.skipIf(skipInPrePush)('SMI-7282 stdout guard (spawn)', () => {
         }) + '\n'
       )
       await waitFor('initialize response', () => stdoutChunks.join('').includes('"id":1'), 20_000)
+      // A second request keeps the observed window open past startup, so
+      // output written while serving a request is also checked.
+      proc.stdin.write(
+        JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n'
+      )
+      proc.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list' }) + '\n')
+      await waitFor('tools/list response', () => stdoutChunks.join('').includes('"id":2'), 20_000)
     } finally {
       proc.kill('SIGTERM')
       cleanupHome()
@@ -134,6 +141,7 @@ describe.skipIf(skipInPrePush)('SMI-7282 stdout guard (spawn)', () => {
     // Presence: the initialize response is among them, so stdout still works.
     const responses = lines.map((l) => JSON.parse(l) as { id?: number; result?: unknown })
     expect(responses.some((r) => r.id === 1 && r.result !== undefined)).toBe(true)
+    expect(responses.some((r) => r.id === 2 && r.result !== undefined)).toBe(true)
     // Redirected, not dropped: every probe marker reached stderr.
     for (const marker of PROBE_MARKERS) expect(stderr).toContain(marker)
   }, 90_000)

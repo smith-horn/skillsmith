@@ -12,9 +12,22 @@ describe('SMI-7282 validateTrustTier logging', () => {
   })
 
   it('accepts a verified tier without calling any stdout console method', () => {
-    const spies = (['log', 'info', 'debug'] as const).map((m) =>
-      vi.spyOn(console, m).mockImplementation(() => {})
-    )
+    // Every console method Node writes to stdout, listed here independently of
+    // the guard's own list.
+    const STDOUT_METHODS = [
+      'log',
+      'info',
+      'debug',
+      'dir',
+      'dirxml',
+      'table',
+      'count',
+      'group',
+      'groupCollapsed',
+      'timeLog',
+      'timeEnd',
+    ] as const
+    const spies = STDOUT_METHODS.map((m) => vi.spyOn(console, m).mockImplementation(() => {}))
     // Presence: the verified branch (the one that logs) actually ran.
     expect(validateTrustTier('Verified')).toBe('verified')
     for (const spy of spies) expect(spy).not.toHaveBeenCalled()

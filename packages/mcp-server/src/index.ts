@@ -9,7 +9,7 @@
 
 // SMI-7282: MUST stay the first import. It points every stdout-writing console
 // method at stderr before any other module's top-level code runs, so nothing
-// but JSON-RPC reaches stdout. stdout-guard.first-import.test.ts pins this.
+// but JSON-RPC reaches stdout. core's stdout-guard.entrypoints.test.ts pins this.
 import '@skillsmith/core/stdio/install'
 
 import { Server } from '@modelcontextprotocol/sdk/server/index.js'
