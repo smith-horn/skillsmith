@@ -268,18 +268,30 @@ function countFlag(args: string[], flag: string): number | undefined {
   return Number(raw)
 }
 
-/** `--output <path>` or `--output=<path>`; undefined when absent. */
-function outputFlag(args: string[]): string | undefined {
+/**
+ * `--output <path>` or `--output=<path>`; undefined when absent. A flag with no
+ * value throws: an unset outputPath means the checked-in asset, so a bare
+ * `--output` must never fall through to overwriting it.
+ */
+export function parseOutputFlag(args: string[]): string | undefined {
+  const missing = (): never => {
+    throw new Error('--output needs a path (for example --output /tmp/snapshot.json)')
+  }
   const eq = args.find((a) => a.startsWith('--output='))
-  if (eq) return eq.slice('--output='.length)
+  if (eq !== undefined) {
+    const value = eq.slice('--output='.length)
+    return value ? value : missing()
+  }
   const i = args.indexOf('--output')
-  return i >= 0 ? args[i + 1] : undefined
+  if (i < 0) return undefined
+  const value = args[i + 1]
+  return value && !value.startsWith('--') ? value : missing()
 }
 
 async function main(): Promise<void> {
   const args = process.argv.slice(2)
   const { path, count } = await generateTyposquatSnapshot({
-    outputPath: outputFlag(args),
+    outputPath: parseOutputFlag(args),
     allowShrink: countFlag(args, '--allow-shrink'),
     allowGrowth: countFlag(args, '--allow-growth'),
   })
