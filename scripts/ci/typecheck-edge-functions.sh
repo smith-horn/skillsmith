@@ -43,6 +43,7 @@ MODE="${1:-check}" # check | --update
 #   fork-pr     : the plaintext is unavailable and the check CANNOT run.
 #                 Inconclusive is a warning, because "could not run" is honest
 #                 there and failing would block every external contributor.
+#   dependabot-pr : ADR-186. Same policy as fork-pr; CI alone selects it.
 #   local       : a developer's machine. Inconclusive warns.
 #
 # "not checked" is never "safe". The only context where inconclusive is tolerated
@@ -66,9 +67,9 @@ fi
 # since the auto-detected fallback is the safe one -- and nothing typechecks a
 # string in YAML.
 case "$CONTEXT" in
-  required-ci | pre-deploy | fork-pr | local) ;;
+  required-ci | pre-deploy | fork-pr | dependabot-pr | local) ;;
   *)
-    printf '[edge-typecheck] FATAL: unknown CONTEXT %s -- expected one of: required-ci pre-deploy fork-pr local\n' "$CONTEXT" >&2
+    printf '[edge-typecheck] FATAL: unknown CONTEXT %s -- expected one of: required-ci pre-deploy fork-pr dependabot-pr local\n' "$CONTEXT" >&2
     exit 1
     ;;
 esac
@@ -120,11 +121,10 @@ if has_git_crypt_magic_header "$CRYPT_SENTINEL"; then
   # and the job set `required-ci` unconditionally -- forks included -- so the
   # carve-out was reachable exactly where it must not be.
   #
-  # Ciphertext is now tolerated ONLY under `fork-pr`, and CI selects that context
-  # from GitHub's own event metadata (`pull_request.head.repo.fork`) rather than
-  # from anything this script can observe. Under required-ci or pre-deploy a
-  # locked tree means the unlock step failed, which is a real fault.
-  if [[ "$CONTEXT" == "fork-pr" ]]; then
+  # ONLY fork-pr and dependabot-pr, set from event data, tolerate ciphertext.
+  if [[ "$CONTEXT" == "dependabot-pr" ]]; then
+    NEXT_ACTION="nothing to do -- Dependabot runs receive no GIT_CRYPT_KEY by design (ADR-186) and this PR touched no encrypted path. The post-merge push to main is the first run that checks it."
+  elif [[ "$CONTEXT" == "fork-pr" ]]; then
     # Caught by reading the plan's own P-4 row 6 against this implementation: a
     # fork PR runs in GitHub Actions, so CONTEXT auto-resolves to `required-ci` --
     # and the job set it explicitly anyway -- which would have failed the gate on
@@ -133,7 +133,7 @@ if has_git_crypt_magic_header "$CRYPT_SENTINEL"; then
     # "cannot run" is structurally true and unfixable by the contributor.
     NEXT_ACTION="nothing for the contributor to do -- a fork has no GIT_CRYPT_KEY by design. Such code is first checked by this gate on the post-merge push to main, which RACES the deploy; a pre-deploy arm that would check it before deploying is Wave 5 and is NOT built."
   else
-    NEXT_ACTION="a locked tree in context '$CONTEXT' means the git-crypt unlock failed -- investigate that. Only fork-pr tolerates ciphertext, and CI selects it from the event payload."
+    NEXT_ACTION="a locked tree in context '$CONTEXT' means the git-crypt unlock failed -- investigate that. Only fork-pr and dependabot-pr tolerate ciphertext, and CI selects both from event data."
   fi
   # Ciphertext is the ONE cause marked tolerable on a fork, so that decision lives
   # in exit_for_inconclusive's own matrix rather than in an inline `exit 0` here --

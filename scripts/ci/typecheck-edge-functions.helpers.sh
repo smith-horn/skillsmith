@@ -98,13 +98,13 @@ exit_for_inconclusive() {
       say "FATAL: the check could not run, and $CONTEXT depends on it. \"Not checked\" is not \"safe\"."
       exit 1
       ;;
-    fork-pr)
+    fork-pr | dependabot-pr)
       if [[ -n "$tolerated_on_fork" ]]; then
         say "WARNING: the check could not run, and this cause is structural on a fork PR."
         exit 0
       fi
-      say "FATAL: the check could not run, for a cause a fork PR does not excuse."
-      say "Only a git-crypt-locked tree is tolerated under fork-pr; this was not that."
+      say "FATAL: the check could not run, for a cause $CONTEXT does not excuse."
+      say "Only a git-crypt-locked tree is tolerated under $CONTEXT; this was not that."
       exit 1
       ;;
     local)

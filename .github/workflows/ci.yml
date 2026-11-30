@@ -75,9 +75,29 @@ jobs:
       # advisory-mode so workspace-dep drift is still surfaced as a warning,
       # but a stuck npm publish can't blast-radius into N blocked PRs.
       version_files: ${{ steps.filter.outputs.version_files }}
+      # SMI-7298 / ADR-186: the git-crypt lane, from event data only (event name
+      # first, then head repository vs this repository, then PR AUTHOR -- not
+      # actor, so a maintainer re-run keeps the class). Key presence never
+      # selects it. Consumed by the declare-git-crypt-lane action in ten jobs,
+      # each with a direct `needs: detect-changes`.
+      lane_class: ${{ steps.lane.outputs.lane_class }}
+      encrypted_touched: ${{ steps.filter.outputs.encrypted_touched }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Classify git-crypt lane
+        id: lane
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          THIS_REPO: ${{ github.repository }}
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+        # The fallback keeps this job green if the script cannot run: a failed
+        # detect-changes SKIPS its dependents, and a skipped required job satisfies
+        # branch protection. `unclassified` makes every declaring job fail instead.
+        run: bash scripts/ci/declare-git-crypt-lane.sh classify || echo "lane_class=unclassified" >> "$GITHUB_OUTPUT"
 
       # SMI-3999: Pinned to SHA for reproducibility (v4 release). Keep in sync with
       # docs-only.yml and website-build job (ci.yml:1415) — any drift is a bug.
@@ -116,6 +136,10 @@ jobs:
             version_files:
               - 'packages/*/package.json'
               - 'package-lock.json'
+            # SMI-7298: either git-crypt-encrypted tree (.gitattributes).
+            encrypted_touched:
+              - 'supabase/functions/**'
+              - 'supabase/migrations/**'
 
       # SMI-3997 Finding #2: Observability — log the resolved output so the first
       # few carrier runs can be inspected in job logs without cross-referencing
@@ -124,6 +148,7 @@ jobs:
         run: |
           echo "Detected code=${{ steps.filter.outputs.code }}"
           echo "Detected version_files=${{ steps.filter.outputs.version_files }}"
+          echo "Detected encrypted_touched=${{ steps.filter.outputs.encrypted_touched }}"
 
   # Secret scanning with gitleaks - runs first, fast, no dependencies
   # Uses CLI directly (free) instead of gitleaks-action (requires paid license for orgs)
@@ -594,7 +619,7 @@ jobs:
   # SMI-6944. `.github/branch-protection.json` is the declared set.
   dependency-guard:
     name: Dependency Guard
-    needs: [classify]
+    needs: [classify, detect-changes]
     if: |
       needs.classify.outputs.tier == 'deps' ||
       needs.classify.outputs.tier == 'code' ||
@@ -620,13 +645,12 @@ jobs:
       # GITCRYPT magic header and emits a coverage-skipped warning (not a
       # failure) when unlock did not run. Pattern copied from ci.yml:662-672.
       # SMI-4770: composite action implements install-first-then-update for git-crypt.
-      - name: Unlock git-crypt
-        if: ${{ env.GIT_CRYPT_KEY != '' }}
-        env:
-          GIT_CRYPT_KEY: ${{ secrets.GIT_CRYPT_KEY }}
-        uses: ./.github/actions/unlock-git-crypt
+      - name: Declare git-crypt lane
+        uses: ./.github/actions/declare-git-crypt-lane
         with:
           git-crypt-key: ${{ secrets.GIT_CRYPT_KEY }}
+          lane-class: ${{ needs.detect-changes.outputs.lane_class }}
+          encrypted-touched: ${{ needs.detect-changes.outputs.encrypted_touched }}
 
       # A. GitHub-native dependency review — license + OpenSSF scorecard.
       #    Complements (does NOT duplicate) the existing `Security Audit` job
@@ -893,13 +917,12 @@ jobs:
       # Narrowed scope (SMI-2604): .claude/skills/**, .claude/plans/**, .claude/hive-mind/**,
       # supabase/functions/**, supabase/migrations/** (docs moved to private submodule)
       # SMI-4770: composite action implements install-first-then-update for git-crypt.
-      - name: Unlock git-crypt
-        if: ${{ env.GIT_CRYPT_KEY != '' }}
-        env:
-          GIT_CRYPT_KEY: ${{ secrets.GIT_CRYPT_KEY }}
-        uses: ./.github/actions/unlock-git-crypt
+      - name: Declare git-crypt lane
+        uses: ./.github/actions/declare-git-crypt-lane
         with:
           git-crypt-key: ${{ secrets.GIT_CRYPT_KEY }}
+          lane-class: ${{ needs.detect-changes.outputs.lane_class }}
+          encrypted-touched: ${{ needs.detect-changes.outputs.encrypted_touched }}
 
       # SMI-2194: Cache Docker image to skip rebuild when only TS source changes
       # Key includes: Dockerfile, lockfile, .dockerignore, and Node version
@@ -1165,13 +1188,12 @@ jobs:
 
       # SMI-2159: Decrypt git-crypt encrypted files
       # SMI-4770: composite action implements install-first-then-update for git-crypt.
-      - name: Unlock git-crypt
-        if: ${{ env.GIT_CRYPT_KEY != '' }}
-        env:
-          GIT_CRYPT_KEY: ${{ secrets.GIT_CRYPT_KEY }}
-        uses: ./.github/actions/unlock-git-crypt
+      - name: Declare git-crypt lane
+        uses: ./.github/actions/declare-git-crypt-lane
         with:
           git-crypt-key: ${{ secrets.GIT_CRYPT_KEY }}
+          lane-class: ${{ needs.detect-changes.outputs.lane_class }}
+          encrypted-touched: ${{ needs.detect-changes.outputs.encrypted_touched }}
 
       - name: Setup Node.js
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v6
@@ -1381,13 +1403,12 @@ jobs:
       # classifies as INCONCLUSIVE rather than as a clean tree. On a fork PR the
       # key is absent by design and the wrapper warns; the pre-deploy arm is the
       # backstop for that case.
-      - name: Unlock git-crypt
-        if: ${{ env.GIT_CRYPT_KEY != '' }}
-        env:
-          GIT_CRYPT_KEY: ${{ secrets.GIT_CRYPT_KEY }}
-        uses: ./.github/actions/unlock-git-crypt
+      - name: Declare git-crypt lane
+        uses: ./.github/actions/declare-git-crypt-lane
         with:
           git-crypt-key: ${{ secrets.GIT_CRYPT_KEY }}
+          lane-class: ${{ needs.detect-changes.outputs.lane_class }}
+          encrypted-touched: ${{ needs.detect-changes.outputs.encrypted_touched }}
 
       # Pinned to a SHA, per the repo's action-pin audit. Deno 2.x is chosen to
       # match `supabase/config.toml`'s `deno_version = 2`; hosted Supabase's exact
@@ -1414,10 +1435,15 @@ jobs:
           # A fork PR legitimately cannot decrypt the tree, so it gets `fork-pr`, where
           # a locked tree warns. Everything internal gets `required-ci`, where a locked
           # tree means the unlock step failed and is a real fault.
+          #
+          # SMI-7298 / ADR-186: `dependabot-pr` is chosen ONLY when detect-changes
+          # classified the PR exempt-dependabot AND it touched no encrypted path.
+          # Anything else keeps the selection above.
           SKILLSMITH_EDGE_TYPECHECK_CONTEXT: >-
-            ${{ github.event.pull_request.head.repo.fork == true && 'fork-pr' || 'required-ci' }}
+            ${{ needs.detect-changes.outputs.lane_class == 'exempt-dependabot' && needs.detect-changes.outputs.encrypted_touched == 'false' && 'dependabot-pr' || (github.event.pull_request.head.repo.fork == true && 'fork-pr' || 'required-ci') }}
           DETECT_RESULT: ${{ needs.detect-changes.result }}
           DETECT_CODE: ${{ needs.detect-changes.outputs.code }}
+          DETECT_ENCRYPTED_TOUCHED: ${{ needs.detect-changes.outputs.encrypted_touched }}
         run: |
           # `!cancelled()` admits us on a detector fault, deliberately (M-6), and that
           # is a failure here rather than a skip. This is the job's ONE decision point:
@@ -1430,6 +1456,10 @@ jobs:
             echo "::error::detect-changes concluded '$DETECT_RESULT' -- cannot establish whether this PR touches code, so this gate fails closed."
             exit 1
           fi
+          case "$DETECT_ENCRYPTED_TOUCHED" in
+            true | false) ;;
+            *) echo "::error::detect-changes emitted encrypted_touched='$DETECT_ENCRYPTED_TOUCHED', outside the expected closed set."; exit 1 ;;
+          esac
           case "$DETECT_CODE" in
             true) ;;
             false) echo "detect-changes reports no code changes; nothing to typecheck."; exit 0 ;;
@@ -1444,7 +1474,7 @@ jobs:
     name: Test (${{ matrix.package }})
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    needs: [docker-build, classify]
+    needs: [docker-build, classify, detect-changes]
     # Skip tests if classifier determines no code changes OR no affected packages
     if: |
       needs.classify.outputs.skip_tests != 'true' &&
@@ -1460,13 +1490,12 @@ jobs:
 
       # SMI-2159: Decrypt git-crypt encrypted files
       # SMI-4770: composite action implements install-first-then-update for git-crypt.
-      - name: Unlock git-crypt
-        if: ${{ env.GIT_CRYPT_KEY != '' }}
-        env:
-          GIT_CRYPT_KEY: ${{ secrets.GIT_CRYPT_KEY }}
-        uses: ./.github/actions/unlock-git-crypt
+      - name: Declare git-crypt lane
+        uses: ./.github/actions/declare-git-crypt-lane
         with:
           git-crypt-key: ${{ secrets.GIT_CRYPT_KEY }}
+          lane-class: ${{ needs.detect-changes.outputs.lane_class }}
+          encrypted-touched: ${{ needs.detect-changes.outputs.encrypted_touched }}
 
       - name: Download Docker image
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
@@ -1594,7 +1623,7 @@ jobs:
     # attempts and twice pushed the job past 10 min with no failing test.
     # Matches Test (root colocated) below. Contention itself: SMI-7052.
     timeout-minutes: 15
-    needs: [docker-build, classify]
+    needs: [docker-build, classify, detect-changes]
     # Run when code/deps tier and changes include non-package files
     if: |
       needs.classify.outputs.skip_tests != 'true' &&
@@ -1606,13 +1635,12 @@ jobs:
 
       # SMI-2250: Decrypt git-crypt encrypted files (supabase/functions tests are encrypted)
       # SMI-4770: composite action implements install-first-then-update for git-crypt.
-      - name: Unlock git-crypt
-        if: ${{ env.GIT_CRYPT_KEY != '' }}
-        env:
-          GIT_CRYPT_KEY: ${{ secrets.GIT_CRYPT_KEY }}
-        uses: ./.github/actions/unlock-git-crypt
+      - name: Declare git-crypt lane
+        uses: ./.github/actions/declare-git-crypt-lane
         with:
           git-crypt-key: ${{ secrets.GIT_CRYPT_KEY }}
+          lane-class: ${{ needs.detect-changes.outputs.lane_class }}
+          encrypted-touched: ${{ needs.detect-changes.outputs.encrypted_touched }}
 
       # Note: No npm ci fallback for test-root - these tests require Docker environment
       # for consistent behavior with root-level scripts and supabase functions
@@ -1666,6 +1694,8 @@ jobs:
       - name: Run root-level tests
         run: |
           docker run --rm --init \
+            -e GITHUB_ACTIONS \
+            -e SKILLSMITH_GIT_CRYPT_EXPECTED_LOCKED \
             -v ${{ github.workspace }}:/app \
             -w /app \
             skillsmith-ci:${{ github.sha }} \
@@ -1682,7 +1712,7 @@ jobs:
     name: Test (root colocated)
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    needs: [docker-build, classify]
+    needs: [docker-build, classify, detect-changes]
     # Match `Test (root)` gate exactly so the two jobs ungate/skip together.
     if: |
       needs.classify.outputs.skip_tests != 'true' &&
@@ -1695,13 +1725,12 @@ jobs:
       # Note: colocated tests don't read git-crypt content, but unlock matches
       # `Test (root)` so devs see consistent setup across jobs.
       # SMI-4770: composite action implements install-first-then-update for git-crypt.
-      - name: Unlock git-crypt
-        if: ${{ env.GIT_CRYPT_KEY != '' }}
-        env:
-          GIT_CRYPT_KEY: ${{ secrets.GIT_CRYPT_KEY }}
-        uses: ./.github/actions/unlock-git-crypt
+      - name: Declare git-crypt lane
+        uses: ./.github/actions/declare-git-crypt-lane
         with:
           git-crypt-key: ${{ secrets.GIT_CRYPT_KEY }}
+          lane-class: ${{ needs.detect-changes.outputs.lane_class }}
+          encrypted-touched: ${{ needs.detect-changes.outputs.encrypted_touched }}
 
       - name: Download Docker image
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
@@ -1775,6 +1804,7 @@ jobs:
           set +e
           docker run --rm --init \
             -e NODE_OPTIONS=--require=/app/scripts/raise-max-listeners.cjs \
+            -e SKILLSMITH_GIT_CRYPT_EXPECTED_LOCKED \
             -v ${{ github.workspace }}:/app \
             -w /app \
             skillsmith-ci:${{ github.sha }} \
@@ -1816,7 +1846,7 @@ jobs:
     name: Test (mcp-server integration)
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    needs: [docker-build, classify]
+    needs: [docker-build, classify, detect-changes]
     # Match the `Test (root colocated)` tier gate so this ungates/skips alongside the
     # other test jobs, AND additionally require mcp-server to be affected (mirror the
     # `Test (mcp-server)` matrix membership). On PRs that don't touch mcp-server this
@@ -1831,13 +1861,12 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       # SMI-4770: composite action implements install-first-then-update for git-crypt.
-      - name: Unlock git-crypt
-        if: ${{ env.GIT_CRYPT_KEY != '' }}
-        env:
-          GIT_CRYPT_KEY: ${{ secrets.GIT_CRYPT_KEY }}
-        uses: ./.github/actions/unlock-git-crypt
+      - name: Declare git-crypt lane
+        uses: ./.github/actions/declare-git-crypt-lane
         with:
           git-crypt-key: ${{ secrets.GIT_CRYPT_KEY }}
+          lane-class: ${{ needs.detect-changes.outputs.lane_class }}
+          encrypted-touched: ${{ needs.detect-changes.outputs.encrypted_touched }}
 
       - name: Download Docker image
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
@@ -1918,13 +1947,12 @@ jobs:
 
       # SMI-2159: Decrypt git-crypt encrypted files
       # SMI-4770: composite action implements install-first-then-update for git-crypt.
-      - name: Unlock git-crypt
-        if: ${{ env.GIT_CRYPT_KEY != '' }}
-        env:
-          GIT_CRYPT_KEY: ${{ secrets.GIT_CRYPT_KEY }}
-        uses: ./.github/actions/unlock-git-crypt
+      - name: Declare git-crypt lane
+        uses: ./.github/actions/declare-git-crypt-lane
         with:
           git-crypt-key: ${{ secrets.GIT_CRYPT_KEY }}
+          lane-class: ${{ needs.detect-changes.outputs.lane_class }}
+          encrypted-touched: ${{ needs.detect-changes.outputs.encrypted_touched }}
 
       # Note: No npm ci fallback for security - audit requires Docker for reproducible results
       # and consistent dependency resolution across environments
@@ -1991,6 +2019,8 @@ jobs:
       - name: Run security test suite
         run: |
           docker run --rm --init \
+            -e GITHUB_ACTIONS \
+            -e SKILLSMITH_GIT_CRYPT_EXPECTED_LOCKED \
             -v ${{ github.workspace }}:/app \
             -w /app \
             skillsmith-ci:${{ github.sha }} \
@@ -2008,7 +2038,7 @@ jobs:
     name: Website Build
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    needs: docker-build
+    needs: [docker-build, detect-changes]
     # Only run when website files change (PRs only)
     if: github.event_name == 'pull_request'
 
@@ -2027,13 +2057,13 @@ jobs:
 
       # SMI-2159: Decrypt git-crypt encrypted files
       # SMI-4770: composite action implements install-first-then-update for git-crypt.
-      - name: Unlock git-crypt
-        if: steps.changes.outputs.website == 'true' && env.GIT_CRYPT_KEY != ''
-        env:
-          GIT_CRYPT_KEY: ${{ secrets.GIT_CRYPT_KEY }}
-        uses: ./.github/actions/unlock-git-crypt
+      - name: Declare git-crypt lane
+        if: steps.changes.outputs.website == 'true'
+        uses: ./.github/actions/declare-git-crypt-lane
         with:
           git-crypt-key: ${{ secrets.GIT_CRYPT_KEY }}
+          lane-class: ${{ needs.detect-changes.outputs.lane_class }}
+          encrypted-touched: ${{ needs.detect-changes.outputs.encrypted_touched }}
 
       # Note: No npm ci fallback for website-build - Astro build requires consistent
       # Node environment provided by Docker

@@ -1,0 +1,42 @@
+name: Declare git-crypt lane
+description: >-
+  SMI-7298 / ADR-186. Decide from event data (never from key presence) whether
+  this lane unlocks the encrypted trees or acknowledges they stay locked, then
+  verify the decision against the tree. Replaces the bare key-presence `if:`
+  around unlock-git-crypt.
+
+inputs:
+  git-crypt-key:
+    description: Base64-encoded git-crypt key. May be empty on lanes that receive no secrets.
+    required: false
+    default: ''
+  lane-class:
+    description: needs.detect-changes.outputs.lane_class
+    required: true
+  encrypted-touched:
+    description: needs.detect-changes.outputs.encrypted_touched
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Decide git-crypt lane
+      id: decide
+      shell: bash
+      env:
+        LANE_CLASS: ${{ inputs.lane-class }}
+        ENCRYPTED_TOUCHED: ${{ inputs.encrypted-touched }}
+        GIT_CRYPT_KEY: ${{ inputs.git-crypt-key }}
+      run: bash scripts/ci/declare-git-crypt-lane.sh decide
+
+    - name: Unlock git-crypt
+      if: ${{ steps.decide.outputs.decision == 'run' }}
+      uses: ./.github/actions/unlock-git-crypt
+      with:
+        git-crypt-key: ${{ inputs.git-crypt-key }}
+
+    - name: Verify git-crypt lane against the tree
+      shell: bash
+      env:
+        DECISION: ${{ steps.decide.outputs.decision }}
+      run: bash scripts/ci/declare-git-crypt-lane.sh verify

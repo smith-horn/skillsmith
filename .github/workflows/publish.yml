@@ -446,6 +446,7 @@ jobs:
           done
           echo "::group::Test root-level (scripts/tests, supabase/functions)"
           docker run --rm --init \
+            -e GITHUB_ACTIONS \
             -v ${{ github.workspace }}:/app \
             -w /app \
             skillsmith-publish:${{ github.sha }} \
