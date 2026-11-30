@@ -83,6 +83,8 @@ jobs:
       lane_class: ${{ steps.lane.outputs.lane_class }}
       encrypted_touched: ${{ steps.filter.outputs.encrypted_touched }}
     steps:
+      - name: SMI-7298 forced failure
+        run: exit 1
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
