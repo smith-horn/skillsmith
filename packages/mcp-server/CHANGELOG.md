@@ -11,6 +11,14 @@ All notable changes to `@skillsmith/mcp-server` are documented here.
   to stderr, so stdout carries only JSON-RPC, and `--version`, `--help` and `--docs` still answer
   on stdout.
 
+- **Fixed**: SMI-7279 -- `skill_validate` and `skill_rescan` check skill names against a complete
+  typosquat reference list: 1,459 names, up from 857. The old list silently lost most of its
+  trusted names to a database row limit, so near-copies of `github`, `docx`, `xlsx` and other
+  well-known names went unflagged. The list now takes its trusted names from verified
+  repositories only, adds the most-starred skills (at most five from any one repository), and
+  always includes `docx`, `pdf`, `pptx`, `xlsx` and eight brand names. 127 names that came from
+  repositories that aren't verified leave the list.
+
 ## v0.8.1
 
 - **Fixed**: SMI-7271 -- (#3290 retro) on the WASM driver, the read-only notice and the error a
