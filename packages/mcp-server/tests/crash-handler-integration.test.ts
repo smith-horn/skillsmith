@@ -54,7 +54,10 @@ async function spawnForced(envVar: string): Promise<SpawnResult> {
       SKILLSMITH_SKIP_SKILL_INSTALL: '1',
       SKILLSMITH_AUTO_UPDATE_CHECK: 'false',
       [envVar]: '1',
+      // SMI-7299: tier-1 auto-install writes skills and .skillsmith/manifest.json relative to cwd.
+      SKILLSMITH_TIER1_AUTOINSTALL_DISABLE: '1',
     },
+    cwd: homeDir,
     stdio: ['ignore', 'pipe', 'pipe'],
   })
 
