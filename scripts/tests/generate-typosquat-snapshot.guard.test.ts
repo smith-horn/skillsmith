@@ -208,9 +208,17 @@ describe('--output parsing', () => {
     expect(parseOutputFlag(['--allow-shrink=3'])).toBeUndefined()
   })
 
-  it('throws when --output has no value, or its value is another flag', () => {
+  it('throws when --output has no value', () => {
     expect(() => parseOutputFlag(['--output'])).toThrow(/--output needs a path/)
-    expect(() => parseOutputFlag(['--output', '--allow-shrink=3'])).toThrow(/--output needs a path/)
     expect(() => parseOutputFlag(['--output='])).toThrow(/--output needs a path/)
   })
+
+  // Any following flag, not one specific one: a parser that refused only
+  // '--allow-shrink=3' would pass a single-case test (PR #3306 gate, PR-16).
+  it.each(['--allow-shrink=3', '--allow-growth=3', '--allow-shrink', '--some-future-flag', '--'])(
+    'throws when the value after --output is the flag %s',
+    (next) => {
+      expect(() => parseOutputFlag(['--output', next])).toThrow(/--output needs a path/)
+    }
+  )
 })
