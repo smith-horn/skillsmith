@@ -9,20 +9,23 @@
  * UNREADABLE. "Could not read" is never an answer about encryption.
  */
 import { execFileSync } from 'node:child_process'
-import { closeSync, lstatSync, openSync, readSync } from 'node:fs'
+import { closeSync, constants, fstatSync, openSync, readFileSync } from 'node:fs'
 
 const TREES = ['supabase/functions', 'supabase/migrations']
 const HEADER = Buffer.from('\0GITCRYPT\0', 'latin1')
 
+// One open, no symlink following (ELOOP), never blocking on a FIFO: the descriptor
+// that is type-checked is the one that is read, and it is read to end of file.
+const FLAGS = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK
+
 /** @returns {'cipher' | 'plain' | 'empty'} */
 function classify(path) {
-  if (!lstatSync(path).isFile()) throw new Error(`not a regular file: ${path}`)
-  const fd = openSync(path, 'r')
+  const fd = openSync(path, FLAGS)
   try {
-    const head = Buffer.alloc(HEADER.length)
-    const n = readSync(fd, head, 0, head.length, 0)
-    if (n === 0) return 'empty' // git-crypt leaves an empty file empty
-    return n === HEADER.length && head.equals(HEADER) ? 'cipher' : 'plain'
+    if (!fstatSync(fd).isFile()) throw new Error(`not a regular file: ${path}`)
+    const body = readFileSync(fd)
+    if (body.length === 0) return 'empty' // git-crypt leaves an empty file empty
+    return body.subarray(0, HEADER.length).equals(HEADER) ? 'cipher' : 'plain'
   } finally {
     closeSync(fd)
   }
@@ -51,7 +54,7 @@ try {
   state = treeState()
 } catch (err) {
   console.error(`[git-crypt-tree-state] ${err instanceof Error ? err.message : String(err)}`)
-  state = err?.code === 'ENOENT' && err?.syscall === 'lstat' ? 'MISSING' : 'UNREADABLE'
+  state = err?.code === 'ENOENT' && err?.syscall === 'open' ? 'MISSING' : 'UNREADABLE'
 }
 console.log(state)
 process.exitCode = state === 'PLAINTEXT' || state === 'CIPHERTEXT' ? 0 : 1

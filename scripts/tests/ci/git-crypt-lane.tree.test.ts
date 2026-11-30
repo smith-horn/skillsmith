@@ -157,6 +157,15 @@ describe('whole-tree verification', () => {
     expect(r.status).toBe(code)
   })
 
+  it('a FIFO at a tracked path is UNREADABLE, and is never waited on', () => {
+    const t = tree('PLAINTEXT', [[OTHER_FN, 'x']])
+    rmSync(join(t.cwd, OTHER_FN))
+    expect(spawnSync('mkfifo', [join(t.cwd, OTHER_FN)]).status).toBe(0)
+    const r = verify(t, 'run')
+    expect(r.stderr).toContain('not a regular file')
+    expect(r.stderr).toContain('is UNREADABLE, expected PLAINTEXT')
+  })
+
   it('a failing git is UNREADABLE, not an empty tree', () => {
     const t = makeTree('PLAINTEXT')
     rmSync(join(t.cwd, '.git'), { recursive: true })
@@ -169,16 +178,10 @@ describe('whole-tree verification', () => {
     writeFileSync(
       hook,
       `const fs = require('node:fs')
-const { openSync, readSync } = fs
-let target
-fs.openSync = (p, ...a) => {
-  const fd = openSync(p, ...a)
-  if (String(p).startsWith('supabase/')) target = fd
-  return fd
-}
-fs.readSync = (fd, ...a) => {
-  if (fd === target) throw Object.assign(new Error('EIO injected'), { code: 'EIO' })
-  return readSync(fd, ...a)
+const { readFileSync } = fs
+fs.readFileSync = (f, ...a) => {
+  if (typeof f === 'number' && f > 2) throw Object.assign(new Error('EIO injected'), { code: 'EIO' })
+  return readFileSync(f, ...a)
 }
 require('node:module').syncBuiltinESMExports()\n`
     )
@@ -188,6 +191,47 @@ require('node:module').syncBuiltinESMExports()\n`
     })
     expect(r.stderr).toContain('EIO injected')
     expect(r.stderr).toContain('is UNREADABLE, expected PLAINTEXT')
+    expect(r.status).toBe(1)
+  })
+
+  // Each hook must prove it fired, or the case asserts nothing.
+  it.each([
+    [
+      'a short first read',
+      `const { readSync } = fs
+fs.readSync = (fd, b, o, n, p) => readSync(fd, b, o, Math.min(n, 4), p)
+process.stderr.write('HOOK\\n')`,
+      'is CIPHERTEXT, expected PLAINTEXT',
+    ],
+    [
+      'a file swapped for a symlink as it is opened',
+      `const { openSync } = fs
+fs.openSync = (p, ...a) => {
+  if (String(p).startsWith('supabase/')) {
+    process.stderr.write('HOOK\\n')
+    fs.rmSync(p)
+    fs.symlinkSync(process.env.PLAIN, p)
+  }
+  return openSync(p, ...a)
+}`,
+      'is UNREADABLE, expected PLAINTEXT',
+    ],
+  ])('run rejects a ciphertext tree despite %s', (_l, body, message) => {
+    const t = makeTree('CIPHERTEXT')
+    const hook = join(t.cwd, 'hook.cjs')
+    const PLAIN = join(t.cwd, 'plain.txt')
+    writeFileSync(PLAIN, 'plain')
+    writeFileSync(
+      hook,
+      `const fs = require('node:fs')\n${body}\nrequire('node:module').syncBuiltinESMExports()\n`
+    )
+    const r = runScript(LANE_SCRIPT, ['verify'], t, {
+      DECISION: 'run',
+      NODE_OPTIONS: `--require=${hook}`,
+      PLAIN,
+    })
+    expect(r.stderr).toContain('HOOK')
+    expect(r.stderr).toContain(message)
     expect(r.status).toBe(1)
   })
 
