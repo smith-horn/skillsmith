@@ -208,6 +208,10 @@ describe('--output parsing', () => {
     expect(parseOutputFlag(['--allow-shrink=3'])).toBeUndefined()
   })
 
+  it('accepts a path that starts with a single dash: only a following --flag is refused', () => {
+    expect(parseOutputFlag(['--output', '-snapshot.json'])).toBe('-snapshot.json')
+  })
+
   it('throws when --output has no value', () => {
     expect(() => parseOutputFlag(['--output'])).toThrow(/--output needs a path/)
     expect(() => parseOutputFlag(['--output='])).toThrow(/--output needs a path/)
