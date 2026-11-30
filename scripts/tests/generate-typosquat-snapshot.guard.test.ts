@@ -8,7 +8,7 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
-import { generateTyposquatSnapshot } from '../generate-typosquat-snapshot.ts'
+import { generateTyposquatSnapshot, parseOutputFlag } from '../generate-typosquat-snapshot.ts'
 import { fetchTyposquatReferenceSet } from '../indexer/typosquat-reference.ts'
 import { HIGH_TRUST_AUTHORS } from '../indexer/high-trust-authors.ts'
 import {
@@ -197,4 +197,32 @@ describe('generateTyposquatSnapshot size guards (SMI-7279 D5)', () => {
     expect(res.count).toBe(current.length)
     expect(existsSync(out)).toBe(true)
   })
+})
+
+// SMI-7279 retro: a bare or empty --output must refuse, not fall back to the
+// checked-in asset path (an unset outputPath writes SNAPSHOT_PATH).
+describe('--output parsing', () => {
+  it('returns the path in both forms, and undefined when absent', () => {
+    expect(parseOutputFlag(['--output', '/tmp/x.json'])).toBe('/tmp/x.json')
+    expect(parseOutputFlag(['--output=/tmp/x.json'])).toBe('/tmp/x.json')
+    expect(parseOutputFlag(['--allow-shrink=3'])).toBeUndefined()
+  })
+
+  it('accepts a path that starts with a single dash: only a following --flag is refused', () => {
+    expect(parseOutputFlag(['--output', '-snapshot.json'])).toBe('-snapshot.json')
+  })
+
+  it('throws when --output has no value', () => {
+    expect(() => parseOutputFlag(['--output'])).toThrow(/--output needs a path/)
+    expect(() => parseOutputFlag(['--output='])).toThrow(/--output needs a path/)
+  })
+
+  // Any following flag, not one specific one: a parser that refused only
+  // '--allow-shrink=3' would pass a single-case test (PR #3306 gate, PR-16).
+  it.each(['--allow-shrink=3', '--allow-growth=3', '--allow-shrink', '--some-future-flag', '--'])(
+    'throws when the value after --output is the flag %s',
+    (next) => {
+      expect(() => parseOutputFlag(['--output', next])).toThrow(/--output needs a path/)
+    }
+  )
 })
