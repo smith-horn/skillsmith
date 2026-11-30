@@ -9,19 +9,22 @@
 set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
-# shellcheck source=scripts/ci/git-crypt-sentinel.sh
-source "$SCRIPT_DIR/git-crypt-sentinel.sh"
-if ! declare -F git_crypt_tree_state >/dev/null; then
-  printf '[locked-by-design] FATAL: git-crypt-sentinel.sh did not load\n' >&2
-  exit 1
-fi
+# A reader that fails never yields a state a caller would accept.
+tree_state() {
+  local out rc=0
+  out="$(node "$SCRIPT_DIR/git-crypt-tree-state.mjs")" || rc=$?
+  if [[ "$rc" -ne 0 ]]; then
+    case "$out" in MIXED | MISSING) ;; *) out="UNREADABLE" ;; esac
+  fi
+  printf '%s\n' "$out"
+}
 
 if [[ -z "${GITHUB_ENV:-}" ]]; then
   printf '[locked-by-design] FATAL: GITHUB_ENV is unset or empty; nowhere to declare the lock\n' >&2
   exit 1
 fi
 
-state="$(git_crypt_tree_state)"
+state="$(tree_state)"
 if [[ "$state" != "CIPHERTEXT" ]]; then
   printf '[locked-by-design] FAIL: the encrypted tree is %s, expected CIPHERTEXT. This lane is locked by design and must not hold plaintext; nothing was declared.\n' \
     "$state" >&2

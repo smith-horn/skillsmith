@@ -3,7 +3,8 @@
  * case here leaves the sentinel file in the state the decision wants and puts
  * the disagreement somewhere else.
  */
-import { mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import { spawnSync } from 'node:child_process'
+import { chmodSync, mkdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import {
@@ -12,6 +13,8 @@ import {
   LANE_SCRIPT,
   LOCKED_SCRIPT,
   MIGRATION,
+  REPO_ROOT,
+  gitAdd,
   makeTree,
   runScript,
   type SentinelState,
@@ -26,6 +29,7 @@ function tree(base: SentinelState, files: Array<[string, Body]>) {
     mkdirSync(dirname(join(t.cwd, rel)), { recursive: true })
     writeFileSync(join(t.cwd, rel), body)
   }
+  gitAdd(t.cwd)
   return t
 }
 const verify = (t: ReturnType<typeof makeTree>, DECISION: string) =>
@@ -63,7 +67,7 @@ describe('whole-tree verification', () => {
       const gone = makeTree(state)
       rmSync(join(gone.cwd, 'supabase/migrations'), { recursive: true })
       const empty = makeTree(state)
-      rmSync(join(empty.cwd, MIGRATION))
+      writeFileSync(join(empty.cwd, MIGRATION), '')
       for (const t of [gone, empty]) {
         const r = verify(t, decision)
         expect(r.stderr).toContain('is MISSING, expected')
@@ -72,10 +76,125 @@ describe('whole-tree verification', () => {
     }
   })
 
+  it.each([
+    ['PLAINTEXT', 'run'],
+    ['CIPHERTEXT', 'ack'],
+  ] as const)('a tracked symlink in a %s tree is UNREADABLE for %s', (state, decision) => {
+    const t = makeTree(state)
+    const real = join(t.cwd, 'elsewhere.sql')
+    renameSync(join(t.cwd, MIGRATION), real)
+    symlinkSync(real, join(t.cwd, MIGRATION))
+    const r = verify(t, decision)
+    expect(r.stderr).toContain('is UNREADABLE, expected')
+    expect(r.status).toBe(1)
+  })
+
+  it.each([
+    ['PLAINTEXT', CIPHER_BODY, 'run'],
+    ['CIPHERTEXT', 'plain', 'ack'],
+  ] as const)('an untracked file does not change a %s tree', (state, body, decision) => {
+    const t = makeTree(state)
+    writeFileSync(join(t.cwd, 'supabase/functions/untracked.ts'), body)
+    expect(verify(t, decision).status).toBe(0)
+  })
+
+  it.each([
+    ['newline', 'supabase/migrations/a\nb.sql'],
+    ['non-ASCII', 'supabase/migrations/\u00e9.sql'],
+    ['leading dash', 'supabase/migrations/-n.sql'],
+  ])('a tracked name with a %s is read', (_l, rel) => {
+    const r = verify(tree('PLAINTEXT', [[rel, CIPHER_BODY]]), 'run')
+    expect(r.stderr).toContain('is MIXED, expected PLAINTEXT')
+  })
+
+  it.each([
+    ['prints PLAINTEXT but exits 1', 'echo PLAINTEXT; exit 1'],
+    ['prints nothing', 'exit 0'],
+    ['crashes', 'exit 134'],
+  ])('run: a state reader that %s is not trusted', (_l, body) => {
+    const t = makeTree('PLAINTEXT')
+    const bin = join(t.cwd, 'bin')
+    mkdirSync(bin)
+    writeFileSync(join(bin, 'node'), `#!/bin/sh\n${body}\n`)
+    chmodSync(join(bin, 'node'), 0o755)
+    const PATH = `${bin}:${process.env.PATH ?? ''}`
+    const lane = runScript(LANE_SCRIPT, ['verify'], t, { DECISION: 'run', PATH })
+    expect(lane.status).toBe(1)
+    expect(lane.stderr).toContain('expected PLAINTEXT')
+    // Same reader, claiming CIPHERTEXT, under the locked-by-design script.
+    writeFileSync(join(bin, 'node'), `#!/bin/sh\n${body.replace('PLAINTEXT', 'CIPHERTEXT')}\n`)
+    const locked = runScript(LOCKED_SCRIPT, [], t, { PATH })
+    expect(locked.status).toBe(1)
+    expect(locked.env).toBe('PRE_EXISTING=1\n')
+  })
+
+  it('a deleted tracked file is MISSING even when its tree has others', () => {
+    for (const [state, body, decision] of [
+      ['PLAINTEXT', 'x', 'run'],
+      ['CIPHERTEXT', CIPHER_BODY, 'ack'],
+    ] as const) {
+      const t = tree(state, [[OTHER_FN, body]])
+      rmSync(join(t.cwd, OTHER_FN))
+      const r = verify(t, decision)
+      expect(r.stderr).toContain('is MISSING, expected')
+      expect(r.status).toBe(1)
+    }
+  })
+
+  it.each([
+    ['PLAINTEXT', tree('PLAINTEXT', []), 0],
+    ['CIPHERTEXT', tree('CIPHERTEXT', []), 0],
+    ['MIXED', tree('PLAINTEXT', [[MIGRATION, CIPHER_BODY]]), 1],
+    ['MISSING', makeTree('MISSING'), 1],
+    ['UNREADABLE', makeTree('UNREADABLE'), 1],
+  ])('the reader alone: prints exactly %s with its exit code', (word, t, code) => {
+    const r = spawnSync('node', [join(REPO_ROOT, 'scripts/ci/git-crypt-tree-state.mjs')], {
+      cwd: t.cwd,
+      env: { PATH: process.env.PATH ?? '' },
+      encoding: 'utf8',
+    })
+    expect(r.stdout).toBe(`${word}\n`)
+    expect(r.status).toBe(code)
+  })
+
+  it('a failing git is UNREADABLE, not an empty tree', () => {
+    const t = makeTree('PLAINTEXT')
+    rmSync(join(t.cwd, '.git'), { recursive: true })
+    expect(verify(t, 'run').stderr).toContain('is UNREADABLE, expected PLAINTEXT')
+  })
+
+  it('a read error after the type check is UNREADABLE', () => {
+    const t = makeTree('PLAINTEXT')
+    const hook = join(t.cwd, 'hook.cjs')
+    writeFileSync(
+      hook,
+      `const fs = require('node:fs')
+const { openSync, readSync } = fs
+let target
+fs.openSync = (p, ...a) => {
+  const fd = openSync(p, ...a)
+  if (String(p).startsWith('supabase/')) target = fd
+  return fd
+}
+fs.readSync = (fd, ...a) => {
+  if (fd === target) throw Object.assign(new Error('EIO injected'), { code: 'EIO' })
+  return readSync(fd, ...a)
+}
+require('node:module').syncBuiltinESMExports()\n`
+    )
+    const r = runScript(LANE_SCRIPT, ['verify'], t, {
+      DECISION: 'run',
+      NODE_OPTIONS: `--require=${hook}`,
+    })
+    expect(r.stderr).toContain('EIO injected')
+    expect(r.stderr).toContain('is UNREADABLE, expected PLAINTEXT')
+    expect(r.status).toBe(1)
+  })
+
   it('CONTROL: uniform trees pass, empty files and the word GITCRYPT are ignored', () => {
     const plain = verify(
       tree('PLAINTEXT', [
-        [OTHER_FN, 'const word = "GITCRYPT"\n'],
+        [OTHER_FN, 'GITCRYPT is only a word here\n'],
         ['supabase/functions/empty.ts', ''],
       ]),
       'run'

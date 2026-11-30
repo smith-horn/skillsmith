@@ -4,7 +4,7 @@
  * nothing from the host (GITHUB_*, a real key) leaks into the case.
  */
 import { spawnSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -38,22 +38,31 @@ export interface Tree {
   outFile: string
 }
 
+/** Stage everything; nothing is committed. GIT_* from a hook must not leak in. */
+export function gitAdd(cwd: string): void {
+  const env = { PATH: process.env.PATH ?? '/usr/bin:/bin' }
+  for (const args of [
+    ['init', '-q'],
+    ['add', '-f', 'supabase'],
+  ]) {
+    const r = spawnSync('git', args, { cwd, env, encoding: 'utf8' })
+    if (r.status !== 0) throw new Error(`fixture git ${args[0]} failed: ${r.stderr}`)
+  }
+}
+
 export function makeTree(state: SentinelState, scratch?: string): Tree {
   const cwd = mkdtempSync(join(scratch ?? tmpdir(), 'lane-'))
-  const path = join(cwd, SENTINEL)
-  mkdirSync(dirname(path), { recursive: true })
-  if (state === 'CIPHERTEXT') {
-    writeFileSync(path, CIPHER_BODY)
-  } else if (state === 'PLAINTEXT') {
-    writeFileSync(path, '// plain typescript\nexport const x = 1\n')
-  } else if (state === 'UNREADABLE') {
-    // A directory at the sentinel path: exists, is not a readable regular file.
-    // (chmod 000 would not stop root, which is what the container runs as.)
-    mkdirSync(path)
+  const body = state === 'CIPHERTEXT' ? CIPHER_BODY : '// plain\nselect 1;\n'
+  for (const rel of [SENTINEL, MIGRATION]) {
+    mkdirSync(dirname(join(cwd, rel)), { recursive: true })
+    writeFileSync(join(cwd, rel), body)
   }
-  const migration = join(cwd, MIGRATION)
-  mkdirSync(dirname(migration), { recursive: true })
-  writeFileSync(migration, state === 'CIPHERTEXT' ? CIPHER_BODY : 'select 1;\n')
+  gitAdd(cwd)
+  const path = join(cwd, SENTINEL)
+  if (state === 'MISSING' || state === 'UNREADABLE') rmSync(path)
+  // A directory where a tracked file belongs: exists, is not a regular file.
+  // (chmod 000 would not stop root, which is what the container runs as.)
+  if (state === 'UNREADABLE') mkdirSync(path)
   const envFile = join(cwd, 'github_env')
   const outFile = join(cwd, 'github_output')
   writeFileSync(envFile, 'PRE_EXISTING=1\n')

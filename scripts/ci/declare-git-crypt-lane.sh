@@ -11,12 +11,15 @@
 set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
-# shellcheck source=scripts/ci/git-crypt-sentinel.sh
-source "$SCRIPT_DIR/git-crypt-sentinel.sh"
-if ! declare -F git_crypt_tree_state >/dev/null; then
-  printf '[git-crypt-lane] FATAL: git-crypt-sentinel.sh did not load\n' >&2
-  exit 1
-fi
+# A reader that fails never yields a state a caller would accept.
+tree_state() {
+  local out rc=0
+  out="$(node "$SCRIPT_DIR/git-crypt-tree-state.mjs")" || rc=$?
+  if [[ "$rc" -ne 0 ]]; then
+    case "$out" in MIXED | MISSING) ;; *) out="UNREADABLE" ;; esac
+  fi
+  printf '%s\n' "$out"
+}
 
 fail() {
   printf '[git-crypt-lane] FAIL: %s\n' "$1" >&2
@@ -96,14 +99,14 @@ cmd_verify() {
   local state
   case "${DECISION:-}" in
     run)
-      state="$(git_crypt_tree_state)"
+      state="$(tree_state)"
       if [[ "$state" != "PLAINTEXT" ]]; then
         fail "decision=run but the encrypted tree is $state, expected PLAINTEXT. The unlock did not take effect."
       fi
       printf '[git-crypt-lane] verified: encrypted trees are plaintext after unlock\n'
       ;;
     ack)
-      state="$(git_crypt_tree_state)"
+      state="$(tree_state)"
       if [[ "$state" != "CIPHERTEXT" ]]; then
         fail "decision=ack but the encrypted tree is $state, expected CIPHERTEXT. Nothing was declared."
       fi
