@@ -119,10 +119,29 @@ const REGISTRY_VERBS: Record<string, { done: string; attempt: string }> = {
   content_read: { done: 'downloaded', attempt: 'download' },
 }
 
+/**
+ * The renderer's vocabulary for non-success registry results. It is not checked
+ * against the writers (two in TypeScript, two in SQL, none authoritative alone);
+ * `registrySentence()`'s fallback is what keeps it safe: any `result` not listed
+ * here renders as "did not complete", never as success. Add a writer's new
+ * outcome for a better sentence.
+ *
+ * `team_invitation:email_sent` (the one event that writes `result: 'failure'`,
+ * from `team-invite-send`) has its own two-branch sentence below and does not
+ * use this map.
+ */
 const ATTEMPT_OUTCOMES: Record<string, string> = {
   denied: 'was refused',
   not_found: 'matched nothing',
   error: 'failed',
+}
+
+/**
+ * Own keys only: an empty string or a prototype name such as `constructor` must
+ * fall through to the default, not index the prototype chain.
+ */
+function isAttemptOutcomeKey(value: string): value is keyof typeof ATTEMPT_OUTCOMES {
+  return Object.prototype.hasOwnProperty.call(ATTEMPT_OUTCOMES, value)
 }
 
 /** `private skill ns/skill@1.0.0`, or `a private skill` when metadata does not name one. */
@@ -149,9 +168,8 @@ function registrySentence(ev: ActivityEvent, who: string | null, operation: stri
   if (result === 'success') {
     return withActor(who, `${verbs.done} ${subject}`, `${capitalize(subject)} was ${verbs.done}`)
   }
-  // Own keys only: an empty string or a prototype name such as `constructor` must fall back too.
   const outcome =
-    typeof result === 'string' && Object.prototype.hasOwnProperty.call(ATTEMPT_OUTCOMES, result)
+    typeof result === 'string' && isAttemptOutcomeKey(result)
       ? ATTEMPT_OUTCOMES[result]
       : 'did not complete'
   return withActor(
@@ -161,7 +179,11 @@ function registrySentence(ev: ActivityEvent, who: string | null, operation: stri
   )
 }
 
-/** Build the plain-English sentence for one event. Never includes the raw resource/UUID. */
+/**
+ * Build the plain-English sentence for one event. Never includes the raw
+ * resource/UUID. Only `email_sent` can carry a non-success `result`; the other
+ * arms are written by SQL RPCs that record success or nothing.
+ */
 function buildSentence(ev: ActivityEvent, who: string | null): string {
   if (ev.event_type?.startsWith('private_registry:')) {
     return registrySentence(ev, who, ev.event_type.slice('private_registry:'.length))
@@ -174,7 +196,11 @@ function buildSentence(ev: ActivityEvent, who: string | null): string {
         'An invitation was created'
       )
     case 'team_invitation:email_sent':
-      return 'An invitation email was sent'
+      // A failed send must never read as sent. Strict `=== 'success'` so a
+      // missing or unknown result doesn't read as sent either.
+      return ev.result === 'success'
+        ? 'An invitation email was sent'
+        : 'An invitation email failed to send'
     case 'team_invitation:accepted':
       return withActor(who, 'accepted their invitation', 'An invitation was accepted')
     case 'team_invitation:revoked':
