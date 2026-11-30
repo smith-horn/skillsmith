@@ -119,12 +119,17 @@ describe('detect-changes producer', () => {
     expect(JSON.stringify(env)).not.toMatch(/actor|secrets\./i)
   })
 
-  it('the filter an encrypted_touched output maps to covers both encrypted trees', () => {
+  it('the filter an encrypted_touched output maps to covers both encrypted trees and what decides encryption', () => {
     const step = dc.steps.find((s) => s.id === 'filter') as unknown as {
       with: { filters: string }
     }
     const filters = parseYaml(step.with.filters) as Record<string, string[]>
-    expect(filters.encrypted_touched).toEqual(['supabase/functions/**', 'supabase/migrations/**'])
+    expect(filters.encrypted_touched).toEqual([
+      'supabase/functions/**',
+      'supabase/migrations/**',
+      '**/.gitattributes',
+      '.git-crypt/**',
+    ])
   })
 
   it('docs-only, detector-failure and detector-skipped: the six added needs change nothing', () => {

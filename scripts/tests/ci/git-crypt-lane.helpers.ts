@@ -29,6 +29,9 @@ export const CRYPT_HEADER = Buffer.concat([
   Buffer.from([0]),
 ])
 
+export const CIPHER_BODY = Buffer.concat([CRYPT_HEADER, Buffer.from('opaque-bytes-0123456789')])
+export const MIGRATION = 'supabase/migrations/20260101000000_x.sql'
+
 export interface Tree {
   cwd: string
   envFile: string
@@ -40,7 +43,7 @@ export function makeTree(state: SentinelState, scratch?: string): Tree {
   const path = join(cwd, SENTINEL)
   mkdirSync(dirname(path), { recursive: true })
   if (state === 'CIPHERTEXT') {
-    writeFileSync(path, Buffer.concat([CRYPT_HEADER, Buffer.from('opaque-bytes-0123456789')]))
+    writeFileSync(path, CIPHER_BODY)
   } else if (state === 'PLAINTEXT') {
     writeFileSync(path, '// plain typescript\nexport const x = 1\n')
   } else if (state === 'UNREADABLE') {
@@ -48,6 +51,9 @@ export function makeTree(state: SentinelState, scratch?: string): Tree {
     // (chmod 000 would not stop root, which is what the container runs as.)
     mkdirSync(path)
   }
+  const migration = join(cwd, MIGRATION)
+  mkdirSync(dirname(migration), { recursive: true })
+  writeFileSync(migration, state === 'CIPHERTEXT' ? CIPHER_BODY : 'select 1;\n')
   const envFile = join(cwd, 'github_env')
   const outFile = join(cwd, 'github_output')
   writeFileSync(envFile, 'PRE_EXISTING=1\n')

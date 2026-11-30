@@ -140,6 +140,9 @@ jobs:
             encrypted_touched:
               - 'supabase/functions/**'
               - 'supabase/migrations/**'
+              # What decides encryption counts as touching it.
+              - '**/.gitattributes'
+              - '.git-crypt/**'
 
       # SMI-3997 Finding #2: Observability — log the resolved output so the first
       # few carrier runs can be inspected in job logs without cross-referencing

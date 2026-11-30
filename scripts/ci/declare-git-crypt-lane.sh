@@ -13,7 +13,7 @@ set -uo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 # shellcheck source=scripts/ci/git-crypt-sentinel.sh
 source "$SCRIPT_DIR/git-crypt-sentinel.sh"
-if ! declare -F git_crypt_sentinel_state >/dev/null; then
+if ! declare -F git_crypt_tree_state >/dev/null; then
   printf '[git-crypt-lane] FATAL: git-crypt-sentinel.sh did not load\n' >&2
   exit 1
 fi
@@ -96,22 +96,22 @@ cmd_verify() {
   local state
   case "${DECISION:-}" in
     run)
-      state="$(git_crypt_sentinel_state)"
+      state="$(git_crypt_tree_state)"
       if [[ "$state" != "PLAINTEXT" ]]; then
-        fail "decision=run but sentinel $GIT_CRYPT_SENTINEL_PATH is $state, expected PLAINTEXT. The unlock did not take effect."
+        fail "decision=run but the encrypted tree is $state, expected PLAINTEXT. The unlock did not take effect."
       fi
-      printf '[git-crypt-lane] verified: sentinel is plaintext after unlock\n'
+      printf '[git-crypt-lane] verified: encrypted trees are plaintext after unlock\n'
       ;;
     ack)
-      state="$(git_crypt_sentinel_state)"
+      state="$(git_crypt_tree_state)"
       if [[ "$state" != "CIPHERTEXT" ]]; then
-        fail "decision=ack but sentinel $GIT_CRYPT_SENTINEL_PATH is $state, expected CIPHERTEXT. Nothing was declared."
+        fail "decision=ack but the encrypted tree is $state, expected CIPHERTEXT. Nothing was declared."
       fi
       if [[ -z "${GITHUB_ENV:-}" ]]; then
         fail "decision=ack but GITHUB_ENV is unset or empty; nowhere to declare the lock."
       fi
       printf 'SKILLSMITH_GIT_CRYPT_EXPECTED_LOCKED=1\n' >>"$GITHUB_ENV"
-      printf '[git-crypt-lane] verified: sentinel is ciphertext; declared SKILLSMITH_GIT_CRYPT_EXPECTED_LOCKED=1\n'
+      printf '[git-crypt-lane] verified: encrypted trees are ciphertext; declared SKILLSMITH_GIT_CRYPT_EXPECTED_LOCKED=1\n'
       ;;
     *) fail "decision '${DECISION:-}' is outside the closed set (run ack)." ;;
   esac
