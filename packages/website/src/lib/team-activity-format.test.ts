@@ -80,6 +80,17 @@ describe('humanizeActivity — actor resolution (three branches)', () => {
     expect(out.text).toBe('An invitation email failed to send')
   })
 
+  it.each(['SUCCESS', ' success ', 'Success', 'successful'])(
+    'a near-miss result %j on email_sent does not read as sent (SMI-6680)',
+    (result) => {
+      const out = humanizeActivity(
+        ev({ event_type: 'team_invitation:email_sent', actor: 'authenticated_user', result }),
+        nameMap
+      )
+      expect(out.text).toBe('An invitation email failed to send')
+    }
+  )
+
   it('a missing/unknown result on email_sent never reads as sent either (SMI-6114 retro F4)', () => {
     const out = humanizeActivity(
       ev({ event_type: 'team_invitation:email_sent', actor: 'authenticated_user' }),
@@ -310,7 +321,7 @@ describe('humanizeActivity — private registry (SMI-6114)', () => {
   // (a non-nullish object, via the JS accessor) under the OLD code, so `??` does NOT fire and the
   // outcome renders wrong -- a real, detectable divergence. Verified in node before writing this
   // down (measure, don't reason): reverting the guard makes exactly this case fail.
-  it.each(['__proto__', 'constructor', 'toString'])(
+  it.each(['__proto__', 'constructor', 'toString', 'hasOwnProperty'])(
     'an unknown `result` %j falls back to "did not complete", never an empty or prototype outcome',
     (result) => {
       const out = humanizeActivity(
