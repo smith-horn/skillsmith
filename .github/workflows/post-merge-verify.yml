@@ -99,14 +99,18 @@ jobs:
             exit 1
           }
 
+      # SMI-7298 / ADR-186: this lane receives no key by design (SMI-4221). The
+      # script requires the sentinel to be ciphertext and only then declares the
+      # lock; a workflow never assigns SKILLSMITH_GIT_CRYPT_EXPECTED_LOCKED itself.
+      - name: Declare git-crypt locked by design
+        run: bash scripts/ci/declare-git-crypt-locked-by-design.sh
+
       - name: Root vitest config (SMI-3502 runner)
         # PR-review correction (SMI-5984): scripts/tests/private-registry-rls.test.ts only
-        # accepts a git-crypt-locked checkout as legitimate when this env var is set — this
-        # is the one workflow genuinely expected to run locked by design (SMI-4221, no unlock
-        # step). Anywhere else, a detected lock now fails loudly instead of silently
+        # accepts a git-crypt-locked checkout as legitimate when the lock is declared by the
+        # step above. Anywhere else, a detected lock now fails loudly instead of silently
         # downgrading to an existence-only check.
         env:
-          SKILLSMITH_GIT_CRYPT_EXPECTED_LOCKED: '1'
           # SMI-6564: this lane has no unlock step by design, so every Deno twin is
           # encrypted here and each it.skipIf(...) parity assertion already skips.
           # The guard this silences REPORTS that absence rather than providing
