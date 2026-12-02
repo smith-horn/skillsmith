@@ -61,7 +61,9 @@ describe('SMI-7308: recheck live last_seen_at index migration', () => {
 
   it('creates the index only when the name is absent, and raises on a different definition', () => {
     const text = code()
-    const lookup = text.search(/SELECT\s+pg_get_indexdef\(c\.oid\)\s+INTO\s+v_def/i)
+    const lookup = text.search(
+      /SELECT\s+pg_get_indexdef\(c\.oid\),\s*i\.indisvalid,\s*i\.indisready\s+INTO\s+v_def,\s*v_valid,\s*v_ready/i
+    )
     const guard = text.search(/IF\s+v_def\s+IS\s+NULL\s+THEN/i)
     const create = text.search(/CREATE\s+INDEX\s+idx_skills_live_last_seen_at\b/i)
     const raise = text.search(/ELSIF\s+v_def\s*<>[\s\S]*?RAISE\s+EXCEPTION/i)
@@ -71,11 +73,34 @@ describe('SMI-7308: recheck live last_seen_at index migration', () => {
     expect(raise).toBeGreaterThan(create)
   })
 
-  it('keeps CONCURRENTLY out of the in-band transaction, and bounds the lock wait', () => {
-    // The statement form only: the COMMENT ON INDEX text mentions CONCURRENTLY in prose.
+  it('refuses an index that exists with the right definition but is not valid and ready', () => {
+    // A cancelled CONCURRENTLY build leaves exactly that, and the planner never uses it (PR #3319 gate).
+    const text = code()
+    expect(text).toMatch(/JOIN\s+pg_index\s+i\s+ON\s+i\.indexrelid\s*=\s*c\.oid/i)
+    const defRaise = text.search(/ELSIF\s+v_def\s*<>/i)
+    const validRaise = text.search(
+      /ELSIF\s+NOT\s+\(\s*v_valid\s+AND\s+v_ready\s*\)\s+THEN\s+RAISE\s+EXCEPTION/i
+    )
+    expect(defRaise).toBeGreaterThan(-1)
+    expect(validRaise).toBeGreaterThan(defRaise)
+  })
+
+  it('runs in one bounded transaction, with CONCURRENTLY kept out of it', () => {
+    // The statement form only: the COMMENT ON INDEX text and a RAISE message mention CONCURRENTLY.
     expect(code()).not.toMatch(/\b(CREATE|DROP)\s+INDEX\s+CONCURRENTLY\b/i)
-    // The raw text: code() empties literals, and '3s' is one.
+    const text = code()
+    const begin = text.search(/^\s*BEGIN\s*;/im)
+    const doBlock = text.search(/^\s*DO\s+\$\$/im)
+    const comment = text.search(/COMMENT\s+ON\s+INDEX\s+public\.idx_skills_live_last_seen_at\b/i)
+    const commit = text.search(/^\s*COMMIT\s*;/im)
+    expect(begin).toBeGreaterThan(-1)
+    expect(doBlock).toBeGreaterThan(begin)
+    expect(comment).toBeGreaterThan(doBlock)
+    expect(commit).toBeGreaterThan(comment)
+    // The raw text: code() empties literals. The fallback build (a missing index on a small table)
+    // needs a usable statement budget; the lock wait stays short.
     expect(sql()).toMatch(/SET\s+LOCAL\s+lock_timeout\s*=\s*'3s'/i)
+    expect(sql()).toMatch(/SET\s+LOCAL\s+statement_timeout\s*=\s*'60s'/i)
   })
 
   it('the rollback drops the same index concurrently', () => {
