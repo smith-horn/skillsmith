@@ -15,7 +15,8 @@
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import * as nodeMod from '../../indexer/indexer-runners.batch.ts'
-import * as denoMod from '../../../supabase/functions/indexer/indexer-runners.batch.ts'
+import { fileURLToPath } from 'node:url'
+import { importDecrypted } from '../lib/git-crypt-lock.ts'
 import {
   T0,
   HOUR,
@@ -34,13 +35,24 @@ import {
 } from './batch-upsert-waf.test-helpers.ts'
 
 type Mod = typeof nodeMod
+
+// SMI-7298: a static import of the ciphertext Deno twin fails at transform time on a locked lane,
+// before any skip can run. importDecrypted loads it only when decrypted, registers a skipped suite
+// with the reason when the lock was declared, and throws when it was not.
+const denoMod = await importDecrypted(
+  fileURLToPath(
+    new URL('../../../supabase/functions/indexer/indexer-runners.batch.ts', import.meta.url)
+  ),
+  'flushUpsertAccumulator upstream-WAF handling (Deno twin)',
+  () => import('../../../supabase/functions/indexer/indexer-runners.batch.ts')
+)
 const flush = (m: Mod, db: ReturnType<typeof makeDb>, n: number, waf = {}, chunk = 2000) =>
   m.flushUpsertAccumulator(db.db, makeItems(n), new Set(), chunk, { nowMs: T0, ...waf })
 
-describe.each([
-  ['scripts twin', nodeMod],
-  ['Deno twin', denoMod],
-] as [string, Mod][])('flushUpsertAccumulator upstream-WAF handling (%s)', (_label, m) => {
+describe.each([['scripts twin', nodeMod], ...(denoMod ? [['Deno twin', denoMod]] : [])] as [
+  string,
+  Mod,
+][])('flushUpsertAccumulator upstream-WAF handling (%s)', (_label, m) => {
   // The identity log is expected output; keep the run quiet (individual tests re-spy to read it).
   beforeEach(() => {
     vi.spyOn(console, 'warn').mockImplementation(() => undefined)

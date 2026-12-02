@@ -39,10 +39,15 @@ The CI system classifies changes into tiers to run appropriate checks:
 
 ### Git-Crypt and root vitest config (SMI-4221)
 
-`vitest.config.root-tests.ts` detects git-crypt lock state at load by reading
-the first 9 bytes of `supabase/functions/_shared/cors.ts` and checking for the
-`\x00GITCRYPT` magic header. When locked, it appends `supabase/functions/**`
-to the exclude list.
+Both root configs (`vitest.config.ts`, `vitest.config.root-tests.ts`) read the
+state of both encrypted trees at load through `vitest.git-crypt-excludes.ts`
+(SMI-7298, ADR-186). When the trees are ciphertext they exclude
+`supabase/functions/**`. On CI (`GITHUB_ACTIONS=true`) a locked tree that no
+lane declared (`SKILLSMITH_GIT_CRYPT_EXPECTED_LOCKED=1`, written only by
+`scripts/ci/declare-git-crypt-lane.sh` and
+`scripts/ci/declare-git-crypt-locked-by-design.sh`) makes config load throw, as
+does a mixed or unreadable tree. Tests that read encrypted files go through
+`scripts/tests/lib/git-crypt-lock.ts`.
 
 | Workflow            | Unlocks git-crypt | Vitest config                     | Encrypted tests run? |
 |---------------------|-------------------|-----------------------------------|----------------------|

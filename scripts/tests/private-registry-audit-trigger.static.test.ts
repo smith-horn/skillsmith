@@ -80,6 +80,7 @@
  */
 
 import { describe, expect, it } from 'vitest'
+import { lockedTitle } from './lib/git-crypt-lock.ts'
 import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import {
@@ -616,189 +617,192 @@ function auditSinkViolations(): string[] {
   return offenders
 }
 
-describe.skipIf(locked)('20260913000000_private_registry_audit_trigger.sql (SMI-6114)', () => {
-  const sql = triggerSql ?? ''
-  const code = stripLineComments(sql)
+describe.skipIf(locked)(
+  lockedTitle('20260913000000_private_registry_audit_trigger.sql (SMI-6114)', locked),
+  () => {
+    const sql = triggerSql ?? ''
+    const code = stripLineComments(sql)
 
-  it(
-    'parses every CREATE FUNCTION mention of audit_private_registry_skills_change() -- fails ' +
-      'closed on anything it cannot read (SMI-6114 retro F1)',
-    () => {
-      const mentionCounts = new Map<string, number>()
-      for (const file of allMigrationFiles()) {
-        const content = readMigration(file)
-        if (content === null) continue
-        const n = [...content.matchAll(FUNCTION_CREATE_MENTION_RE)].length
-        if (n > 0) mentionCounts.set(file, n)
+    it(
+      'parses every CREATE FUNCTION mention of audit_private_registry_skills_change() -- fails ' +
+        'closed on anything it cannot read (SMI-6114 retro F1)',
+      () => {
+        const mentionCounts = new Map<string, number>()
+        for (const file of allMigrationFiles()) {
+          const content = readMigration(file)
+          if (content === null) continue
+          const n = [...content.matchAll(FUNCTION_CREATE_MENTION_RE)].length
+          if (n > 0) mentionCounts.set(file, n)
+        }
+        const defCounts = new Map<string, number>()
+        for (const d of allFunctionDefinitions()) {
+          defCounts.set(d.file, (defCounts.get(d.file) ?? 0) + 1)
+        }
+        const unparsed = [...mentionCounts.entries()]
+          .filter(([file, count]) => (defCounts.get(file) ?? 0) < count)
+          .map(
+            ([file, count]) =>
+              `${file}: ${count} CREATE FUNCTION mention(s), only ${defCounts.get(file) ?? 0} parsed`
+          )
+        expect(
+          unparsed,
+          'a migration CREATEs the function in a form this parser cannot read'
+        ).toEqual([])
       }
-      const defCounts = new Map<string, number>()
-      for (const d of allFunctionDefinitions()) {
-        defCounts.set(d.file, (defCounts.get(d.file) ?? 0) + 1)
-      }
-      const unparsed = [...mentionCounts.entries()]
-        .filter(([file, count]) => (defCounts.get(file) ?? 0) < count)
-        .map(
-          ([file, count]) =>
-            `${file}: ${count} CREATE FUNCTION mention(s), only ${defCounts.get(file) ?? 0} parsed`
-        )
-      expect(
-        unparsed,
-        'a migration CREATEs the function in a form this parser cannot read'
-      ).toEqual([])
-    }
-  )
+    )
 
-  it(
-    'pins the function header (RETURNS / LANGUAGE / SECURITY DEFINER / SET search_path) against ' +
-      'a reviewed hash -- ADR-164 (SMI-6114 retro F1/F2)',
-    () => {
+    it(
+      'pins the function header (RETURNS / LANGUAGE / SECURITY DEFINER / SET search_path) against ' +
+        'a reviewed hash -- ADR-164 (SMI-6114 retro F1/F2)',
+      () => {
+        const defs = allFunctionDefinitions()
+        // Denominator first: an empty defs list would make the hash check below vacuous.
+        expect(defs.length, 'no parseable definition found in any migration').toBeGreaterThan(0)
+        const header = defs[defs.length - 1].header // RAW: no comment stripping, no normalizing.
+        expect(
+          sha256(header),
+          'the function header changed -- review against ADR-164 before updating PINNED_HEADER_SHA256'
+        ).toBe(PINNED_HEADER_SHA256)
+      }
+    )
+
+    it('pins the function body against a reviewed hash -- ADR-164 (SMI-6114 retro F1/F2)', () => {
       const defs = allFunctionDefinitions()
-      // Denominator first: an empty defs list would make the hash check below vacuous.
       expect(defs.length, 'no parseable definition found in any migration').toBeGreaterThan(0)
-      const header = defs[defs.length - 1].header // RAW: no comment stripping, no normalizing.
+      const body = defs[defs.length - 1].body // RAW: no comment stripping, no normalizing.
       expect(
-        sha256(header),
-        'the function header changed -- review against ADR-164 before updating PINNED_HEADER_SHA256'
-      ).toBe(PINNED_HEADER_SHA256)
-    }
-  )
+        sha256(body),
+        'the function body changed -- review against ADR-164 before updating PINNED_BODY_SHA256'
+      ).toBe(PINNED_BODY_SHA256)
+    })
 
-  it('pins the function body against a reviewed hash -- ADR-164 (SMI-6114 retro F1/F2)', () => {
-    const defs = allFunctionDefinitions()
-    expect(defs.length, 'no parseable definition found in any migration').toBeGreaterThan(0)
-    const body = defs[defs.length - 1].body // RAW: no comment stripping, no normalizing.
-    expect(
-      sha256(body),
-      'the function body changed -- review against ADR-164 before updating PINNED_BODY_SHA256'
-    ).toBe(PINNED_BODY_SHA256)
-  })
-
-  it('pins the triggers trg_prs_audit and trg_prs_audit_truncate against reviewed expected text (SMI-6114 retro F1)', () => {
-    const auditDefs = triggerDefinitions('trg_prs_audit')
-    const truncateDefs = triggerDefinitions('trg_prs_audit_truncate')
-    expect(
-      auditDefs.length,
-      'trg_prs_audit: no CREATE TRIGGER found in any migration'
-    ).toBeGreaterThan(0)
-    expect(
-      truncateDefs.length,
-      'trg_prs_audit_truncate: no CREATE TRIGGER found in any migration'
-    ).toBeGreaterThan(0)
-    expect(auditDefs[auditDefs.length - 1].text).toBe(EXPECTED_TRG_PRS_AUDIT)
-    expect(truncateDefs[truncateDefs.length - 1].text).toBe(EXPECTED_TRG_PRS_AUDIT_TRUNCATE)
-  })
-
-  it('no later migration drops or alters the pinned function or triggers by name (SMI-6114 retro F1)', () => {
-    expect(triggerOrFunctionTamperViolations()).toEqual([])
-  })
-
-  it(
-    'no later migration disables an audit trigger via ALTER TABLE, or re-enables it under a ' +
-      'non-default firing mode (SMI-6114 retro round 2, finding 1)',
-    () => {
-      expect(disableTriggerViolations()).toEqual([])
-    }
-  )
-
-  it(
-    'no later migration creates another trigger on private_registry_skills, or an overload of ' +
-      'the pinned function (SMI-6114 retro round 2, finding 2)',
-    () => {
-      expect(laterTriggerViolations()).toEqual([])
-    }
-  )
-
-  it(
-    'no later migration rewrites, drops, renames or adds a trigger/rule to the audit_logs sink ' +
-      '(SMI-6114 retro round 2, finding 3)',
-    () => {
-      expect(auditSinkViolations()).toEqual([])
-    }
-  )
-
-  it(
-    'revokes EXECUTE from anon and authenticated (Check 51/52), and no later migration re-grants ' +
-      'it to anon, authenticated or PUBLIC (SMI-6114)',
-    () => {
-      // Scoped to MIGRATION_FILE only (not every migration): the whole-directory form picks up
-      // pre-existing, out-of-scope SECDEF functions elsewhere in the migration history (e.g.
-      // 20260819000002_fix_check_team_tier_access.sql) that are this test's business no more than
-      // they were before -- broadening this call is not what "keep the existing check" meant.
+    it('pins the triggers trg_prs_audit and trg_prs_audit_truncate against reviewed expected text (SMI-6114 retro F1)', () => {
+      const auditDefs = triggerDefinitions('trg_prs_audit')
+      const truncateDefs = triggerDefinitions('trg_prs_audit_truncate')
       expect(
-        helpers.auditSecdefAnonGrants([{ name: MIGRATION_FILE, content: sql }], {
-          cutoff: '20260704000000',
-        })
-      ).toEqual([])
-      expect(grantExecuteViolations()).toEqual([])
-    }
-  )
+        auditDefs.length,
+        'trg_prs_audit: no CREATE TRIGGER found in any migration'
+      ).toBeGreaterThan(0)
+      expect(
+        truncateDefs.length,
+        'trg_prs_audit_truncate: no CREATE TRIGGER found in any migration'
+      ).toBeGreaterThan(0)
+      expect(auditDefs[auditDefs.length - 1].text).toBe(EXPECTED_TRG_PRS_AUDIT)
+      expect(truncateDefs[truncateDefs.length - 1].text).toBe(EXPECTED_TRG_PRS_AUDIT_TRUNCATE)
+    })
 
-  it('fails closed: the function body has no exception handler around the audit write, in the LATEST definition', () => {
-    expect(latestFunctionBody()).not.toMatch(/\bEXCEPTION\b/i)
-  })
+    it('no later migration drops or alters the pinned function or triggers by name (SMI-6114 retro F1)', () => {
+      expect(triggerOrFunctionTamperViolations()).toEqual([])
+    })
 
-  it(
-    'writes metadata.team_id only under the member-visibility rule, via only the two allowed ' +
-      'value expressions, in the LATEST definition (SMI-6114 untag, retro F2)',
-    () => {
+    it(
+      'no later migration disables an audit trigger via ALTER TABLE, or re-enables it under a ' +
+        'non-default firing mode (SMI-6114 retro round 2, finding 1)',
+      () => {
+        expect(disableTriggerViolations()).toEqual([])
+      }
+    )
+
+    it(
+      'no later migration creates another trigger on private_registry_skills, or an overload of ' +
+        'the pinned function (SMI-6114 retro round 2, finding 2)',
+      () => {
+        expect(laterTriggerViolations()).toEqual([])
+      }
+    )
+
+    it(
+      'no later migration rewrites, drops, renames or adds a trigger/rule to the audit_logs sink ' +
+        '(SMI-6114 retro round 2, finding 3)',
+      () => {
+        expect(auditSinkViolations()).toEqual([])
+      }
+    )
+
+    it(
+      'revokes EXECUTE from anon and authenticated (Check 51/52), and no later migration re-grants ' +
+        'it to anon, authenticated or PUBLIC (SMI-6114)',
+      () => {
+        // Scoped to MIGRATION_FILE only (not every migration): the whole-directory form picks up
+        // pre-existing, out-of-scope SECDEF functions elsewhere in the migration history (e.g.
+        // 20260819000002_fix_check_team_tier_access.sql) that are this test's business no more than
+        // they were before -- broadening this call is not what "keep the existing check" meant.
+        expect(
+          helpers.auditSecdefAnonGrants([{ name: MIGRATION_FILE, content: sql }], {
+            cutoff: '20260704000000',
+          })
+        ).toEqual([])
+        expect(grantExecuteViolations()).toEqual([])
+      }
+    )
+
+    it('fails closed: the function body has no exception handler around the audit write, in the LATEST definition', () => {
+      expect(latestFunctionBody()).not.toMatch(/\bEXCEPTION\b/i)
+    })
+
+    it(
+      'writes metadata.team_id only under the member-visibility rule, via only the two allowed ' +
+        'value expressions, in the LATEST definition (SMI-6114 untag, retro F2)',
+      () => {
+        const body = latestFunctionBody()
+        // audit_logs_team_scoped_read reads exactly this key, so it may be WRITTEN in one place
+        // only (`'team_id'::TEXT` in the changed-columns list is a column name, not a metadata key).
+        expect(body.match(/'team_id'\s*,/g)).toHaveLength(1)
+        expect(body).toMatch(
+          /CASE WHEN v_tagged THEN jsonb_build_object\('team_id', v_row\.team_id\)\s+ELSE '\{\}'::JSONB END/
+        )
+        expect(body).toMatch(/v_visible_before := OLD\.approval_status = 'approved';/)
+        expect(body).toMatch(/v_visible_after := NEW\.approval_status = 'approved';/)
+        expect(body).toMatch(
+          /v_tagged := CASE v_event\s+WHEN 'publish' THEN v_visible_after\s+WHEN 'approve' THEN v_visible_after\s+WHEN 'delete'\s+THEN v_visible_before\s+ELSE v_visible_before AND v_visible_after\s+END;/
+        )
+        // Value-level guard: every NEW|OLD|v_row.team_id reference is either the resource-string
+        // concatenation, the always-present registry_team_id entry, the tagged CASE arm, or the
+        // changed-column-list comparison -- never a bare copy into a new or unconditional key.
+        const teamIdValueRefs = body.match(/(NEW|OLD|v_row)\.team_id\b/g)?.length ?? 0
+        const inResourceConcat = body.match(/\|\|\s*v_row\.team_id\s*\|\|/g)?.length ?? 0
+        const inRegistryTeamId = body.match(/'registry_team_id',\s*v_row\.team_id/g)?.length ?? 0
+        const inCaseArm = body.match(/'team_id',\s*v_row\.team_id/g)?.length ?? 0
+        const changeListMatches =
+          body.match(
+            /IF\s+NEW\.team_id\s+IS DISTINCT FROM\s+OLD\.team_id\s+THEN\s+v_changed\s*:=\s*v_changed\s*\|\|\s*'team_id'::TEXT;\s*END IF;/g
+          )?.length ?? 0
+        expect(teamIdValueRefs).toBe(
+          inResourceConcat + inRegistryTeamId + inCaseArm + changeListMatches * 2
+        )
+      }
+    )
+
+    it('compares every private_registry_skills column the migrations create, in the LATEST definition', () => {
+      const columns = columnsFromMigrations()
+      // Denominator first: an extractor that found nothing would make the loop below vacuous.
+      expect([...columns].sort()).toEqual([...PROD_COLUMNS].sort())
       const body = latestFunctionBody()
-      // audit_logs_team_scoped_read reads exactly this key, so it may be WRITTEN in one place
-      // only (`'team_id'::TEXT` in the changed-columns list is a column name, not a metadata key).
-      expect(body.match(/'team_id'\s*,/g)).toHaveLength(1)
-      expect(body).toMatch(
-        /CASE WHEN v_tagged THEN jsonb_build_object\('team_id', v_row\.team_id\)\s+ELSE '\{\}'::JSONB END/
+      const uncovered = [...columns].filter(
+        (col) => !new RegExp(`NEW\\.${col} IS DISTINCT FROM OLD\\.${col}\\b`).test(body)
       )
-      expect(body).toMatch(/v_visible_before := OLD\.approval_status = 'approved';/)
-      expect(body).toMatch(/v_visible_after := NEW\.approval_status = 'approved';/)
-      expect(body).toMatch(
-        /v_tagged := CASE v_event\s+WHEN 'publish' THEN v_visible_after\s+WHEN 'approve' THEN v_visible_after\s+WHEN 'delete'\s+THEN v_visible_before\s+ELSE v_visible_before AND v_visible_after\s+END;/
+      expect(uncovered).toEqual([])
+    })
+
+    // SMI-6114: pin the schema_version registration (migration insert, rollback delete) so a later
+    // edit can't silently drop either half.
+    it('registers schema_version 116 exactly once, idempotently, before the transaction COMMIT', () => {
+      const inserts = code.match(
+        /INSERT INTO schema_version \(version\) VALUES \(116\) ON CONFLICT DO NOTHING;/g
       )
-      // Value-level guard: every NEW|OLD|v_row.team_id reference is either the resource-string
-      // concatenation, the always-present registry_team_id entry, the tagged CASE arm, or the
-      // changed-column-list comparison -- never a bare copy into a new or unconditional key.
-      const teamIdValueRefs = body.match(/(NEW|OLD|v_row)\.team_id\b/g)?.length ?? 0
-      const inResourceConcat = body.match(/\|\|\s*v_row\.team_id\s*\|\|/g)?.length ?? 0
-      const inRegistryTeamId = body.match(/'registry_team_id',\s*v_row\.team_id/g)?.length ?? 0
-      const inCaseArm = body.match(/'team_id',\s*v_row\.team_id/g)?.length ?? 0
-      const changeListMatches =
-        body.match(
-          /IF\s+NEW\.team_id\s+IS DISTINCT FROM\s+OLD\.team_id\s+THEN\s+v_changed\s*:=\s*v_changed\s*\|\|\s*'team_id'::TEXT;\s*END IF;/g
-        )?.length ?? 0
-      expect(teamIdValueRefs).toBe(
-        inResourceConcat + inRegistryTeamId + inCaseArm + changeListMatches * 2
-      )
-    }
-  )
+      // Denominator first: a pattern that matched nothing would make the ordering check below vacuous.
+      expect(inserts).toHaveLength(1)
+      const commits = code.match(/\bCOMMIT;/g)
+      expect(commits).toHaveLength(1)
+      expect(code.indexOf(inserts![0])).toBeLessThan(code.indexOf(commits![0]))
+    })
 
-  it('compares every private_registry_skills column the migrations create, in the LATEST definition', () => {
-    const columns = columnsFromMigrations()
-    // Denominator first: an extractor that found nothing would make the loop below vacuous.
-    expect([...columns].sort()).toEqual([...PROD_COLUMNS].sort())
-    const body = latestFunctionBody()
-    const uncovered = [...columns].filter(
-      (col) => !new RegExp(`NEW\\.${col} IS DISTINCT FROM OLD\\.${col}\\b`).test(body)
-    )
-    expect(uncovered).toEqual([])
-  })
-
-  // SMI-6114: pin the schema_version registration (migration insert, rollback delete) so a later
-  // edit can't silently drop either half.
-  it('registers schema_version 116 exactly once, idempotently, before the transaction COMMIT', () => {
-    const inserts = code.match(
-      /INSERT INTO schema_version \(version\) VALUES \(116\) ON CONFLICT DO NOTHING;/g
-    )
-    // Denominator first: a pattern that matched nothing would make the ordering check below vacuous.
-    expect(inserts).toHaveLength(1)
-    const commits = code.match(/\bCOMMIT;/g)
-    expect(commits).toHaveLength(1)
-    expect(code.indexOf(inserts![0])).toBeLessThan(code.indexOf(commits![0]))
-  })
-
-  it('the standalone rollback file deletes schema_version 116 as a real (uncommented) statement', () => {
-    const rollbackCode = stripLineComments(readFileSync(ROLLBACK_FILE, 'utf8'))
-    expect(rollbackCode.match(/DELETE FROM schema_version WHERE version = 116;/g)).toHaveLength(1)
-  })
-})
+    it('the standalone rollback file deletes schema_version 116 as a real (uncommented) statement', () => {
+      const rollbackCode = stripLineComments(readFileSync(ROLLBACK_FILE, 'utf8'))
+      expect(rollbackCode.match(/DELETE FROM schema_version WHERE version = 116;/g)).toHaveLength(1)
+    })
+  }
+)
 
 /**
  * stripComments() escape-string case table (SMI-6114 retro round 4, gate finding on PR #2855).

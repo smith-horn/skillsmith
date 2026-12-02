@@ -106,6 +106,7 @@
  */
 
 import { describe, it, expect, afterEach } from 'vitest'
+import { lockedTitle } from '../lib/git-crypt-lock.ts'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -220,7 +221,10 @@ function tamperViolations(dir?: string): { scanned: string[]; offenders: string[
 }
 
 describe.skipIf(migrationTextLocked())(
-  'SMI-6651/SMI-6690 — release_private_registry_skill_content() step-4 re-read (PG-free)',
+  lockedTitle(
+    'SMI-6651/SMI-6690 — release_private_registry_skill_content() step-4 re-read (PG-free)',
+    migrationTextLocked()
+  ),
   () => {
     afterEach(() => {
       for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true })

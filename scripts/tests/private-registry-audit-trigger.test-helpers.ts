@@ -26,7 +26,7 @@
  * does not read.
  */
 
-import { readFileSync } from 'node:fs'
+import { readDecrypted } from './lib/git-crypt-lock.ts'
 import { join } from 'node:path'
 import {
   queryRows,
@@ -161,7 +161,11 @@ export async function resetSchema(conn: PgConnParams, schema: string): Promise<P
   await runPsql(conn, `DROP SCHEMA IF EXISTS "${schema}" CASCADE; CREATE SCHEMA "${schema}";`)
   const scoped: PgConnParams = { ...conn, searchPath: `${schema}` }
   await runPsql(scoped, fixturesSql(schema))
-  const migration = readFileSync(MIGRATION_PATH, 'utf8').replace(/\bpublic\b/g, schema)
+  // SMI-7298: read through the shared guard; a declared lock cannot apply a migration it cannot read.
+  const text = readDecrypted(MIGRATION_PATH)
+  if (text === null)
+    throw new Error(`${MIGRATION_PATH} is git-crypt locked; its schema cannot be applied`)
+  const migration = text.replace(/\bpublic\b/g, schema)
   await runPsql(scoped, migration)
   return scoped
 }

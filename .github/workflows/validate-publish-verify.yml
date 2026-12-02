@@ -34,6 +34,12 @@ on:
       # Its predicates live here. Omit this and an edit to one changes behaviour
       # without scheduling the job that checks it -- the same never-ran class.
       - 'scripts/tests/publish-smoke-tail-guards.helpers.ts'
+      # SMI-7298: this lane is locked by design and declares it; the root vitest config throws on a
+      # locked CI run that does not. An edit to either must schedule the job that exercises them.
+      - 'scripts/ci/declare-git-crypt-locked-by-design.sh'
+      - 'scripts/ci/git-crypt-tree-state.mjs'
+      - 'vitest.git-crypt-excludes.ts'
+      - 'vitest.config.ts'
 
 permissions:
   contents: read
@@ -91,6 +97,12 @@ jobs:
         # native module. vitest pulls esbuild, which requires platform-specific
         # optional deps (`@esbuild/linux-x64`); do NOT pass `--omit=optional` here.
         run: npm ci --ignore-scripts --no-audit --no-fund
+
+      # SMI-7298 / ADR-186: this lane receives no key by design. The root vitest config throws on a
+      # locked CI run that did not declare it, so declare it first. The script requires every
+      # encrypted file to be ciphertext and only then writes the declaration.
+      - name: Declare git-crypt locked by design
+        run: bash scripts/ci/declare-git-crypt-locked-by-design.sh
 
       # Explicit paths, and deliberately NO --passWithNoTests: if either filter
       # selects nothing, this step must go red. That flag is what makes ci.yml's

@@ -26,8 +26,8 @@
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
-import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
+import { lockedSkipReason, readDecrypted } from '../lib/git-crypt-lock.ts'
 import { dirname, resolve } from 'node:path'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { reconcileStaleSkills } from '../../indexer/stale-reconciliation.ts'
@@ -431,9 +431,8 @@ describe('loadRecheckCandidates — stale-threshold boundary (strict <)', () => 
 // flip there would ship to prod with the suites above still green. This text
 // drift guard closes that gap: it reads BOTH twins as source text and asserts
 // each uses strict `.lt('last_seen_at'` and neither uses `.lte('last_seen_at'`.
-// (git-crypt may leave the supabase/functions twin encrypted in some checkouts;
-// the assertion is skipped for that file when the decrypted text is absent so
-// the suite never false-fails on a locked tree.)
+// (A DECLARED git-crypt lock skips the supabase/functions twin with a reason in the
+// title; an undeclared lock throws. See scripts/tests/lib/git-crypt-lock.ts.)
 // ---------------------------------------------------------------------------
 describe('stale-reconciliation twin parity — strict .lt(last_seen_at) (SMI-5358)', () => {
   const twins = [
@@ -442,13 +441,12 @@ describe('stale-reconciliation twin parity — strict .lt(last_seen_at) (SMI-535
   ]
 
   for (const rel of twins) {
-    it(`${rel} uses strict .lt('last_seen_at' and never .lte`, () => {
-      const src = readFileSync(resolve(REPO_ROOT, rel), 'utf8')
-      // Skip the assertion if this file is a git-crypt blob in this checkout.
-      if (src.includes('GITCRYPT')) {
-        expect(src.includes('GITCRYPT')).toBe(true) // documents the skip
-        return
-      }
+    // SMI-7298: ciphertext that was declared skips with the reason in the title; ciphertext that
+    // was not declared throws here, at collection (it no longer reads as a pass).
+    const reason = lockedSkipReason(resolve(REPO_ROOT, rel))
+    const title = `${rel} uses strict .lt('last_seen_at' and never .lte`
+    it.skipIf(reason !== null)(reason === null ? title : `${title} [skipped: ${reason}]`, () => {
+      const src = readDecrypted(resolve(REPO_ROOT, rel)) as string
       expect(src).toContain(".lt('last_seen_at'")
       expect(src).not.toContain(".lte('last_seen_at'")
     })

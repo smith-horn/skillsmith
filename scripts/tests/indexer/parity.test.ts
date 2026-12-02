@@ -39,6 +39,7 @@ import {
   extractScannerBody,
   isGitCryptEncrypted,
 } from './parity-utils.ts'
+import { lockedSkipReason } from '../lib/git-crypt-lock.ts'
 
 const __filename = fileURLToPath(import.meta.url)
 const __dirname = dirname(__filename)
@@ -641,36 +642,26 @@ describe('SMI-5879 — Deno <-> Node evidence-tier machinery parity', () => {
     }
   )
 
-  // Design §6.4: encrypted-twin hard-fail guard. Every `it.skipIf(denoXEncrypted)`
-  // assertion above (plus the pre-existing scanner/context/exec/patterns twins)
-  // silently no-ops when the Deno twin is git-crypt-encrypted — correct for a
-  // CI lane that genuinely never receives the key (dependabot/fork PRs), but a
-  // silent skip is indistinguishable from a passing assertion on a PR run that
-  // SHOULD have the key. This guard fails LOUDLY instead, unless the
-  // environment explicitly opts out (registered in
-  // docs/internal/process/guards-and-opt-outs.md).
-  if (process.env.SKILLSMITH_PARITY_ALLOW_ENCRYPTED_DENO !== '1') {
-    it('no Deno scanner twin is git-crypt-encrypted in this environment (opt out: SKILLSMITH_PARITY_ALLOW_ENCRYPTED_DENO=1)', () => {
-      const denoScannerPaths = [
-        DENO_SCANNER,
-        DENO_SCANNER_CONTEXT,
-        DENO_SCANNER_EXEC,
-        DENO_SCANNER_PATTERNS,
-        DENO_SCANNER_EVIDENCE,
-        DENO_SCANNER_MULTILINE,
-        DENO_SCANNER_REGEX_UTILS,
-      ]
-      for (const path of denoScannerPaths) {
-        expect(
-          isGitCryptEncrypted(path),
-          `${path} is git-crypt-encrypted — every skipIf(...) assertion above for this twin was ` +
-            'silently skipped, not passed. Unlock git-crypt, or set ' +
-            'SKILLSMITH_PARITY_ALLOW_ENCRYPTED_DENO=1 if this environment is documented as ' +
-            'legitimately without the key (docs/internal/process/guards-and-opt-outs.md).'
-        ).toBe(false)
-      }
-    })
-  }
+  // Design §6.4 / SMI-7298: encrypted-twin hard-fail guard. Every `it.skipIf(denoXEncrypted)`
+  // assertion above silently no-ops when the Deno twin is ciphertext. That is correct only for a
+  // lane DECLARED locked (SKILLSMITH_GIT_CRYPT_EXPECTED_LOCKED=1, written by the lane scripts); a
+  // lane that should have the key and does not must fail. The shared guard (lib/git-crypt-lock.ts)
+  // throws for ciphertext that was not declared, so this test pins that every twin classifies
+  // cleanly. The opt-out variable that used to bypass this guard is retired (SMI-7298).
+  it('every Deno scanner twin is decrypted, or the lock was declared (SMI-7298)', () => {
+    const denoScannerPaths = [
+      DENO_SCANNER,
+      DENO_SCANNER_CONTEXT,
+      DENO_SCANNER_EXEC,
+      DENO_SCANNER_PATTERNS,
+      DENO_SCANNER_EVIDENCE,
+      DENO_SCANNER_MULTILINE,
+      DENO_SCANNER_REGEX_UTILS,
+    ]
+    for (const path of denoScannerPaths) {
+      expect(() => lockedSkipReason(path), path).not.toThrow()
+    }
+  })
 })
 
 // SMI-5402: core <-> edge suspicious_pattern parity. The twin-pair guards above

@@ -71,6 +71,11 @@ export const CLOSURE_TEST_FILES = [
  *     `SSRF_INSTRUCTION_PATTERNS` from it and executes `assertScopeCoverage()`
  *     against it at module load, so a dirty patterns.ts changes what the
  *     watched patterns.scope.ts actually evaluates.
+ *   - `vitest.git-crypt-excludes.ts` (SMI-7298) — the lock-state decision `vitest.config.ts`
+ *     delegates to; a dirty copy changes which test paths the run excludes (or whether
+ *     config load throws).
+ *   - `scripts/tests/lib/git-crypt-lock.ts` (SMI-7298) — `parity-utils.ts` routes its
+ *     encryption check through it, so it is part of what the fixtures evaluate.
  *   - `vitest.preset.ts` — round-3 re-verification finding: `vitest.config.ts`
  *     imports `sharedTestConfig`/`coverageDefaults`/`coverageThresholds` from
  *     it, so it is as much a part of "the repository-pinned config" as
@@ -106,6 +111,11 @@ export const CLOSURE_WATCHED_SOURCE_PATHS = [
   'supabase/functions/_shared/security-scanner-edge.patterns.ts',
   'supabase/functions/_shared/cors.ts',
   'vitest.config.ts',
+  // SMI-7298: the lock state that decides whether supabase/functions/** test paths are excluded
+  // (shared by vitest.config.ts and vitest.config.root-tests.ts), and the guard parity-utils.ts
+  // now routes its encryption check through.
+  'vitest.git-crypt-excludes.ts',
+  'scripts/tests/lib/git-crypt-lock.ts',
   'vitest.preset.ts',
   'vitest.setup.ts',
   // SMI-5879 Wave 1: everything the fixture-corpus corroboration tests read

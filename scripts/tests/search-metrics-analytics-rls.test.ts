@@ -40,6 +40,7 @@
 import { describe, it, expect } from 'vitest'
 import { readdirSync, readFileSync } from 'node:fs'
 import { computeExpectedCoverage } from '../e2e-smi6362-analytics-fixtures.js'
+import { readDecrypted } from './lib/git-crypt-lock.ts'
 import {
   AC9_MATRIX,
   ANALYTICS_RPCS,
@@ -304,6 +305,15 @@ describe('T-PROV-1 static half — p_user_id provenance preconditions (D-2f rule
   const IDENTITY_MODULE = 'supabase/functions/_shared/telemetry-identity.ts'
   const ROW_BUILDER = 'supabase/functions/events/row-builder.ts'
 
+  // SMI-7298: every read of the encrypted function tree goes through the shared guard. A declared
+  // lock never gets here (MIGRATIONS.locked returns first); a null means a MIXED tree, which is an
+  // infrastructure failure, and an undeclared lock throws inside readDecrypted.
+  const decrypted = (path: string): string => {
+    const text = readDecrypted(path)
+    if (text === null) throw new Error(`${path} is ciphertext inside an otherwise decrypted suite`)
+    return text
+  }
+
   // SMI-6402: both files above live under `supabase/functions/**`, which locks and
   // unlocks together with `supabase/migrations/**` (same git-crypt key, same checkout) —
   // `MIGRATIONS.locked` is therefore a valid proxy for whether these are readable too.
@@ -334,7 +344,7 @@ describe('T-PROV-1 static half — p_user_id provenance preconditions (D-2f rule
       (f) => !/\.test\.ts$/.test(f) && !f.includes('/_tests_/')
     )
     const sites = files.flatMap((f) => {
-      const hits = readFileSync(f, 'utf8').match(call) ?? []
+      const hits = decrypted(f).match(call) ?? []
       return hits.map(() => f)
     })
     expect(
@@ -348,7 +358,7 @@ describe('T-PROV-1 static half — p_user_id provenance preconditions (D-2f rule
     if (MIGRATIONS.locked) return
     // Adding it — for any reason, including a plausible "let the client tell us who it is
     // for debugging" — converts D-2f rule 2 from structurally-true to merely-currently-true.
-    const src = readFileSync(ROW_BUILDER, 'utf8')
+    const src = decrypted(ROW_BUILDER)
     const start = src.indexOf('const allowed')
     expect(start, `no 'const allowed' allowlist found in ${ROW_BUILDER}`).toBeGreaterThan(-1)
     const allowlist = src.slice(start, src.indexOf(']', start))

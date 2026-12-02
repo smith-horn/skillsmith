@@ -9,9 +9,10 @@
  * SQL comments are stripped before every match, so commenting a line out
  * cannot keep a test green (review finding).
  */
-import { describe, expect, it } from 'vitest'
-import { readdirSync, readFileSync } from 'node:fs'
+import { expect, it } from 'vitest'
+import { readdirSync } from 'node:fs'
 import { join } from 'node:path'
+import { describeDecrypted, readDecrypted } from './lib/git-crypt-lock.ts'
 
 const DIR = 'supabase/migrations'
 const FIX = '20261118000000_search_skills_tiered_only.sql'
@@ -25,7 +26,12 @@ function stripComments(sql: string): string {
 }
 
 function read(file: string): string {
-  return stripComments(readFileSync(join(DIR, file), 'utf8'))
+  // SMI-7298: a suite below is wrapped in describeDecrypted, so a declared lock never reaches here;
+  // a null means a MIXED tree (some other migration is ciphertext), which is an infra failure.
+  const text = readDecrypted(join(DIR, file))
+  if (text === null)
+    throw new Error(`${file} is git-crypt ciphertext inside an otherwise decrypted suite`)
+  return stripComments(text)
 }
 
 // A CREATE of search_skills( in any quoting/schema form, but not
@@ -46,7 +52,7 @@ function migrations(): string[] {
     .sort()
 }
 
-describe('SMI-7236: compact tiered search', () => {
+describeDecrypted([join(DIR, FIX), join(DIR, PRE_FIX)], 'SMI-7236: compact tiered search', () => {
   it('sees both the pre-fix and the fix definitions (presence control)', () => {
     const defining = migrations().filter((f) => DEFINES_SEARCH_SKILLS.test(read(f)))
     expect(defining).toContain(PRE_FIX)

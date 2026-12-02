@@ -9,11 +9,10 @@
  */
 
 import { describe, it, expect, vi, afterEach } from 'vitest'
-import { readFileSync } from 'node:fs'
+import { describeDecrypted, importDecrypted, readDecrypted } from '../lib/git-crypt-lock.ts'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import * as nodeMod from '../../indexer/indexer-runners.batch.ts'
-import * as denoMod from '../../../supabase/functions/indexer/indexer-runners.batch.ts'
 import { runUpsertPhase } from '../../indexer/indexer-runners.ts'
 import { applyUpsertResult } from '../../indexer/discovery-orchestrator.phase-split.ts'
 import { newRateLimitTelemetry } from '../../indexer/_shared/rate-limit.ts'
@@ -31,10 +30,20 @@ import {
 const CLEAN_SKILL_MD =
   '---\nname: skill-0\ndescription: A helpful skill for everyday work in projects.\n---\n\n# Skill\n\nDocumented steps for safe use in projects.\n'
 
-const twins = [
-  ['scripts twin', nodeMod],
-  ['Deno twin', denoMod],
-] as [string, typeof nodeMod][]
+// SMI-7298: a static import of a ciphertext Deno twin fails at transform time on a locked lane,
+// before any skip can run. importDecrypted loads it only when decrypted, registers a skipped suite
+// with the reason when the lock was declared, and throws when it was not.
+const denoMod = await importDecrypted(
+  fileURLToPath(
+    new URL('../../../supabase/functions/indexer/indexer-runners.batch.ts', import.meta.url)
+  ),
+  'isUpstreamBlock case table (Deno twin)',
+  () => import('../../../supabase/functions/indexer/indexer-runners.batch.ts')
+)
+const twins = [['scripts twin', nodeMod], ...(denoMod ? [['Deno twin', denoMod]] : [])] as [
+  string,
+  typeof nodeMod,
+][]
 
 describe.each(twins)('isUpstreamBlock case table (%s)', (_label, m) => {
   const cases: [
@@ -257,21 +266,28 @@ describe('call-site plumbing', () => {
   })
 })
 
-describe('twin parity (drift detector only)', () => {
-  const here = dirname(fileURLToPath(import.meta.url))
-  const root = resolve(here, '..', '..', '..')
-  /** Body after the header comment, minus the SupabaseClient import, whitespace-insensitive. */
-  const body = (rel: string) => {
-    const src = readFileSync(join(root, rel), 'utf8')
-    const afterHeader = src.slice(src.indexOf('*/') + 2)
-    return afterHeader
-      .replace(/^import type \{ SupabaseClient \} from .*$/m, '')
-      .replace(/\s+/g, '')
+describeDecrypted(
+  [
+    'supabase/functions/indexer/indexer-runners.batch.ts',
+    'supabase/functions/indexer/indexer-runners.waf.ts',
+  ],
+  'twin parity (drift detector only)',
+  () => {
+    const here = dirname(fileURLToPath(import.meta.url))
+    const root = resolve(here, '..', '..', '..')
+    /** Body after the header comment, minus the SupabaseClient import, whitespace-insensitive. */
+    const body = (rel: string) => {
+      const src = readDecrypted(join(root, rel)) as string
+      const afterHeader = src.slice(src.indexOf('*/') + 2)
+      return afterHeader
+        .replace(/^import type \{ SupabaseClient \} from .*$/m, '')
+        .replace(/\s+/g, '')
+    }
+    it.each(['indexer-runners.batch.ts', 'indexer-runners.waf.ts'])('%s bodies match', (file) => {
+      const a = body(`scripts/indexer/${file}`)
+      const b = body(`supabase/functions/indexer/${file}`)
+      expect(a.length).toBeGreaterThan(1000)
+      expect(b).toBe(a)
+    })
   }
-  it.each(['indexer-runners.batch.ts', 'indexer-runners.waf.ts'])('%s bodies match', (file) => {
-    const a = body(`scripts/indexer/${file}`)
-    const b = body(`supabase/functions/indexer/${file}`)
-    expect(a.length).toBeGreaterThan(1000)
-    expect(b).toBe(a)
-  })
-})
+)
