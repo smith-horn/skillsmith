@@ -382,7 +382,7 @@
     "package:check": "vsce package --no-dependencies --out skillsmith.vsix && node scripts/validate-vsix.mjs skillsmith.vsix && rm skillsmith.vsix"
   },
   "dependencies": {
-    "cross-spawn": "7.0.6",
+    "cross-spawn": "7.1.2",
     "marked": "15.0.7",
     "sanitize-html": "2.18.0"
   },
