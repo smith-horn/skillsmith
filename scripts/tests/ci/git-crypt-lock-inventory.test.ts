@@ -55,12 +55,24 @@ const RAW = /\breadFileSync\s*\(|\breadFile\s*\(/g
 const ALIASED =
   /\breadFile(?:Sync)?\s+as\s+\w+|import\s+(?:\*\s+as\s+\w+|\w+)\s+from\s+'(?:node:)?fs(?:\/promises)?'/
 
+// Files whose guarded suite must stay guarded: a describe.skip in its place keeps the import and
+// the read count, and silently drops every encrypted-content test on a decrypted tree.
+const MUST_CALL: Array<[string, RegExp]> = [
+  ['scripts/tests/recheck-live-last-seen-index-migration.test.ts', /\bdescribeDecrypted\(\s*MIG,/],
+]
+
 describe('converted git-crypt readers', () => {
   it.each(CONVERTED)('%s imports the guard and adds no raw read', (file, ceiling) => {
     const text = readFileSync(join(REPO_ROOT, file), 'utf8')
     expect(GUARD.test(text)).toBe(true)
     expect(text).not.toMatch(ALIASED)
     expect((text.match(RAW) ?? []).length).toBeLessThanOrEqual(ceiling)
+  })
+
+  it.each(MUST_CALL)('%s keeps its guarded suite', (file, call) => {
+    const text = readFileSync(join(REPO_ROOT, file), 'utf8')
+    expect(text).toMatch(call)
+    expect(text).not.toMatch(/\bdescribe\.skip\(/)
   })
 
   it('CONTROL: each pattern matches what it must and refuses what it must not', () => {
