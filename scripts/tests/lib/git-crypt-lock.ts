@@ -72,12 +72,12 @@ function undeclaredError(path: string): Error {
  */
 export function lockedSkipReason(paths: string | readonly string[]): string | null {
   const list = typeof paths === 'string' ? [paths] : paths
-  for (const p of list) {
-    if (encryptedState(p) !== 'cipher') continue
-    if (!lockDeclared()) throw undeclaredError(p)
-    return `git-crypt locked (${EXPECT_LOCKED_ENV_VAR}=1)`
-  }
-  return null
+  // Classify every path before deciding: a later missing or unreadable path must throw whatever
+  // came before it, so the outcome never depends on argument order.
+  const locked = list.filter((p) => encryptedState(p) === 'cipher')
+  if (locked.length === 0) return null
+  if (!lockDeclared()) throw undeclaredError(locked[0])
+  return `git-crypt locked (${EXPECT_LOCKED_ENV_VAR}=1)`
 }
 
 /**

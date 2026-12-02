@@ -135,3 +135,33 @@ describe('SMI-7298 git-crypt-lock: three-way outcome', () => {
     ).rejects.toThrow(/git-crypt-locked/)
   })
 })
+
+// SMI-7298 review round 1: the outcome of a multi-path check must not depend on argument order,
+// and a loader failure must never become the null that means "declared lock".
+describe('multi-path and loader failures', () => {
+  const missing = join(dir, 'does-not-exist.sql')
+  it.each([
+    ['cipher then missing', [cipher, missing]],
+    ['missing then cipher', [missing, cipher]],
+    ['cipher then symlink', [cipher, link]],
+    ['symlink then cipher', [link, cipher]],
+    ['cipher then directory', [cipher, sub]],
+  ])('declared lock, %s: throws instead of skipping', (_l, paths) => {
+    expect(() => withDeclared('1', () => lockedSkipReason(paths))).toThrow()
+  })
+
+  it('CONTROL: declared lock over two ciphertext paths skips, in either order', () => {
+    expect(withDeclared('1', () => lockedSkipReason([cipher, cipher]))).toMatch(/git-crypt locked/)
+  })
+
+  it('a plaintext loader that rejects propagates its own error', async () => {
+    const boom = new Error('SMI-7298 loader rejection')
+    await expect(
+      withDeclared(undefined, () =>
+        importDecrypted(plain, 'loader rejection must not register a skip', async () => {
+          throw boom
+        })
+      )
+    ).rejects.toBe(boom)
+  })
+})

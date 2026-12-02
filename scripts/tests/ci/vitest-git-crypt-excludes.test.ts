@@ -119,6 +119,25 @@ describe('the config walk agrees with the lane scripts', () => {
   })
 })
 
+describe('untracked files: where the config walk and the lane reader differ on purpose', () => {
+  it('an untracked plaintext file in a ciphertext tree is MIXED to the config and throws on CI', () => {
+    const root = fixture([
+      [FN, CIPHER_BODY],
+      [MIG, CIPHER_BODY],
+    ])
+    writeFileSync(join(root, 'supabase/functions/untracked.ts'), PLAIN)
+    expect(scriptState(root)).toBe('CIPHERTEXT')
+    expect(encryptedTreeState(root)).toBe('MIXED')
+    expect(() =>
+      encryptedTestExcludes({
+        root,
+        env: { GITHUB_ACTIONS: 'true', SKILLSMITH_GIT_CRYPT_EXPECTED_LOCKED: '1' },
+        log: () => undefined,
+      })
+    ).toThrow(/MIXED/)
+  })
+})
+
 describe('encryptedTestExcludes decision table', () => {
   const run = (
     files: Files,
