@@ -35,6 +35,7 @@ const CONVERTED: Array<[string, number]> = [
   ['scripts/tests/purge-schedule-dedup.test.ts', 1],
   ['scripts/tests/rbac-tools.meta-permission-migration.test.ts', 1],
   ['scripts/tests/search-metrics-analytics-rls.test.ts', 1],
+  ['scripts/tests/recheck-live-last-seen-index-migration.test.ts', 3],
   ['scripts/tests/search-skills-tiered-migration.test.ts', 0],
   ['scripts/tests/supabase/backfill-autochain-markers.structural.test.ts', 2],
   ['scripts/tests/supabase/backfill-autochain-resume.structural.test.ts', 1],
