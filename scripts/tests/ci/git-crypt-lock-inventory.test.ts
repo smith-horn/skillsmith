@@ -45,21 +45,32 @@ const CONVERTED: Array<[string, number]> = [
   ['scripts/tests/supabase/registry-audit-volume-monitor.structural.test.ts', 2],
   ['scripts/tests/supabase/skills-refresh-metadata-pg-cron.structural.test.ts', 2],
 ]
+// A real import line (not a comment or a string) of the guard, directly or through its wrappers.
 const GUARD =
-  "from '(?:\\./|\\.\\./)+(?:lib/git-crypt-lock|lib/migration-text-guards|indexer/parity-utils|parity-utils|[\\w./-]*test-helpers)(?:\\.ts)?'"
+  /^import[^\n]*\bfrom '(?:\.\/|\.\.\/)+(?:lib\/git-crypt-lock|lib\/migration-text-guards|indexer\/parity-utils|parity-utils|[\w./-]*test-helpers)(?:\.ts)?'/m
+// Direct reads, including a namespace call such as fs.readFileSync( .
 const RAW = /\breadFileSync\s*\(|\breadFile\s*\(/g
+// An aliased, namespace or default import of fs would let a read escape RAW, so none is allowed.
+const ALIASED =
+  /\breadFile(?:Sync)?\s+as\s+\w+|import\s+(?:\*\s+as\s+\w+|\w+)\s+from\s+'(?:node:)?fs(?:\/promises)?'/
 
 describe('converted git-crypt readers', () => {
   it.each(CONVERTED)('%s imports the guard and adds no raw read', (file, ceiling) => {
     const text = readFileSync(join(REPO_ROOT, file), 'utf8')
-    expect(new RegExp(GUARD).test(text)).toBe(true)
+    expect(GUARD.test(text)).toBe(true)
+    expect(text).not.toMatch(ALIASED)
     expect((text.match(RAW) ?? []).length).toBeLessThanOrEqual(ceiling)
   })
 
-  it('CONTROL: the raw-read pattern counts a readFileSync call and the guard pattern a guard import', () => {
+  it('CONTROL: each pattern matches what it must and refuses what it must not', () => {
     expect("readFileSync('supabase/migrations/x.sql', 'utf8')".match(RAW)?.length).toBe(1)
-    expect(new RegExp(GUARD).test("import { readDecrypted } from './lib/git-crypt-lock.ts'")).toBe(
-      true
-    )
+    expect("fs.readFileSync('x', 'utf8')".match(RAW)?.length).toBe(1)
+    expect(GUARD.test("import { readDecrypted } from './lib/git-crypt-lock.ts'")).toBe(true)
+    expect(GUARD.test("// from '../lib/git-crypt-lock'")).toBe(false)
+    expect(GUARD.test('const s = "import x from \'../lib/git-crypt-lock\'"')).toBe(false)
+    expect("import { readFileSync as loadText } from 'node:fs'").toMatch(ALIASED)
+    expect("import * as fs from 'node:fs'").toMatch(ALIASED)
+    expect("import fs from 'fs'").toMatch(ALIASED)
+    expect("import { readdirSync, readFileSync } from 'node:fs'").not.toMatch(ALIASED)
   })
 })

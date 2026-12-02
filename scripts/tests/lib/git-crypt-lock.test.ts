@@ -150,6 +150,12 @@ describe('multi-path and loader failures', () => {
     expect(() => withDeclared('1', () => lockedSkipReason(paths))).toThrow()
   })
 
+  it('undeclared lock, cipher then missing: the missing path is reported, not the lock', () => {
+    expect(() => withDeclared(undefined, () => lockedSkipReason([cipher, missing]))).toThrow(
+      /ENOENT/
+    )
+  })
+
   it('CONTROL: declared lock over two ciphertext paths skips, in either order', () => {
     expect(withDeclared('1', () => lockedSkipReason([cipher, cipher]))).toMatch(/git-crypt locked/)
   })
