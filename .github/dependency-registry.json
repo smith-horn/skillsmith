@@ -82,7 +82,7 @@
       "advisories": ["GHSA-q3j6-qgpj-74h6", "GHSA-4c8g-83qw-93j6", "GHSA-w74x-v6f9-j3xg"],
       "introducedBy": ["SMI-4818", "SMI-5788", "SMI-5912", "SMI-6883", "SMI-7315"],
       "crossesMajor": "forces @fastify/ajv-compiler and fast-json-stringify (declare 2.x) up to 3.x (SMI-6891)",
-      "removeWhen": "Installed @fastify/ajv-compiler and fast-json-stringify declare fast-uri ^3.1.8 or higher."
+      "removeWhen": "Installed @fastify/ajv-compiler and fast-json-stringify declare fast-uri ^3.1.9 or higher (GHSA-w74x-v6f9-j3xg is fixed in 3.1.9)."
     },
     "ip-address": {
       "pin": "^10.7.7",
@@ -90,7 +90,7 @@
       "advisories": ["GHSA-j6r3-76f7-8jcv", "GHSA-h3mg-xc3c-68pw", "GHSA-rxp7-6hxx-x8q5"],
       "introducedBy": ["SMI-5912", "SMI-6883", "SMI-7315"],
       "crossesMajor": null,
-      "removeWhen": "It is a floor: remove when a scratch delete and fresh resolve still yields 10.7.2 or higher and the repo adopts npm update as its lock refresh convention."
+      "removeWhen": "It is a floor: remove when a scratch delete and fresh resolve still yields 10.7.4 or higher (GHSA-rxp7-6hxx-x8q5 is fixed in 10.7.4) and the repo adopts npm update as its lock refresh convention."
     },
     "tar": {
       "pin": "^7.5.24",
@@ -248,7 +248,7 @@
       ],
       "introducedBy": ["SMI-3984", "SMI-5799", "SMI-7315"],
       "crossesMajor": "forces @modelcontextprotocol/sdk@1.29.0 (declares ^1.19.9) up from 1.x to 2.x",
-      "removeWhen": "Installed @modelcontextprotocol/sdk declares a @hono/node-server range whose lowest version is outside both advisories (verify 2.0.5 is unaffected)."
+      "removeWhen": "Installed @modelcontextprotocol/sdk declares a @hono/node-server range whose lowest version is outside every advisory listed here: at least 2.1.6 on the 2.x line (GHSA-jpvv-r467-5p4w and GHSA-qv5m-9pm6-hqp3) and 1.19.18 on 1.x."
     },
     "protobufjs": {
       "pin": "^7.6.5",
