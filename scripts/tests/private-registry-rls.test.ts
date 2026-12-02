@@ -42,15 +42,14 @@
  */
 
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { readDecrypted } from './lib/git-crypt-lock.ts'
 
 const MIGRATIONS_DIR = 'supabase/migrations'
 
-// git-crypt magic header — same 9-byte signature vitest.config.root-tests.ts's
-// gitCryptLocked() checks, applied here to this specific migration file instead of the
-// CORS sentinel. Buffer.equals() avoids a binary->string round-trip for the comparison.
+// Fixture bytes only: the detector itself is scripts/tests/lib/git-crypt-lock.ts (SMI-7298).
 const GIT_CRYPT_MAGIC = Buffer.from([0x00, 0x47, 0x49, 0x54, 0x43, 0x52, 0x59, 0x50, 0x54]) // "\x00GITCRYPT"
 
 // PR-review correction (SMI-5984): set only by post-merge-verify.yml, the one workflow
@@ -86,21 +85,11 @@ function loadPrivateRegistryMigration(dir: string = MIGRATIONS_DIR): LoadedMigra
     )
   }
   const path = join(dir, files[0])
-  const raw = readFileSync(path)
+  // SMI-7298: the header bytes and the declaration live in the shared guard; a locked and
+  // undeclared file throws there, a locked and declared one reads back as null.
+  const content = readDecrypted(path)
+  if (content === null) return { locked: true, path }
 
-  if (raw.subarray(0, GIT_CRYPT_MAGIC.length).equals(GIT_CRYPT_MAGIC)) {
-    if (process.env[EXPECT_LOCKED_ENV_VAR] !== '1') {
-      throw new Error(
-        `${path} appears git-crypt-locked, but ${EXPECT_LOCKED_ENV_VAR} isn't set — this ` +
-          'checkout is not expected to be locked here. If this is post-merge-verify.yml, set ' +
-          `${EXPECT_LOCKED_ENV_VAR}=1 on the job. Otherwise this may mean git-crypt failed to ` +
-          'unlock — treat as a real failure, not a lock-state edge case.'
-      )
-    }
-    return { locked: true, path }
-  }
-
-  const content = raw.toString('utf8')
   if (!/CREATE TABLE[^;]*private_registry_skills/i.test(content)) {
     throw new Error('No migration found that CREATEs private_registry_skills')
   }

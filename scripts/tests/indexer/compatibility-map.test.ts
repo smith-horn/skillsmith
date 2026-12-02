@@ -12,9 +12,10 @@
  */
 
 import { describe, it, expect } from 'vitest'
-import { readFileSync, readdirSync } from 'node:fs'
+import { readdirSync } from 'node:fs'
 import { resolve, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { lockedSkipReason, readDecrypted } from '../lib/git-crypt-lock.ts'
 import {
   deriveCompatibility,
   compatibilityCaseSql,
@@ -110,20 +111,17 @@ describe('SMI-5177: migration backfill matches the generated CASE', () => {
     return match ? resolve(migrationsDir, match) : null
   }
 
-  function isGitCryptEncrypted(p: string): boolean {
-    try {
-      const head = readFileSync(p).subarray(0, 9)
-      return head[0] === 0 && head.toString('utf-8', 1, 9) === 'GITCRYPT'
-    } catch {
-      return false
-    }
-  }
-
   const migrationPath = findMigration()
-  const skip = !migrationPath || isGitCryptEncrypted(migrationPath)
+  // SMI-7298: ciphertext that was declared skips with the reason in the title; ciphertext that was
+  // not declared throws here, at collection. A migration that is not authored yet skips on its own.
+  const skipReason = migrationPath ? lockedSkipReason(migrationPath) : 'migration not authored yet'
+  const title = 'migration embeds the generated backfill CASE byte-for-byte'
 
-  it.skipIf(skip)('migration embeds the generated backfill CASE byte-for-byte', () => {
-    const sql = readFileSync(migrationPath as string, 'utf8')
-    expect(sql).toContain(compatibilityCaseSql())
-  })
+  it.skipIf(skipReason !== null)(
+    skipReason === null ? title : `${title} [skipped: ${skipReason}]`,
+    () => {
+      const sql = readDecrypted(migrationPath as string)
+      expect(sql).toContain(compatibilityCaseSql())
+    }
+  )
 })

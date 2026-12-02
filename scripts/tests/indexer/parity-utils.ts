@@ -11,6 +11,7 @@
  */
 
 import { readFileSync } from 'node:fs'
+import { lockedSkipReason } from '../lib/git-crypt-lock.ts'
 
 /** Collapse all runs of whitespace to a single space and trim. */
 export function normalizeWs(s: string): string {
@@ -205,18 +206,21 @@ export function extractGeneratedPayload(filePath: string): string {
   return source.slice(markerIdx)
 }
 
+const announced = new Set<string>()
+
 /**
- * SMI-4852: Returns true when the file is git-crypt-encrypted (e.g.
- * post-merge-verify.yml runs without unlocking the key). The encrypted file
- * begins with the literal magic `\x00GITCRYPT\x00`. Callers `it.skipIf` on this
- * so the parity invariant is enforced in unlocked contexts (PR matrix, local
- * Docker) where every diff lands.
+ * SMI-4852 / SMI-7298: true when the file is git-crypt ciphertext AND that was declared
+ * (SKILLSMITH_GIT_CRYPT_EXPECTED_LOCKED=1): callers `it.skipIf` on this, so the parity invariant is
+ * enforced wherever the key is present. Ciphertext that was NOT declared throws (a failed unlock
+ * must never read as a skip), and so does a missing or unreadable file. The header bytes and the
+ * declaration live in lib/git-crypt-lock.ts only. A skip is announced once per path, because a
+ * bare `skipIf` carries no reason of its own.
  */
 export function isGitCryptEncrypted(filePath: string): boolean {
-  try {
-    const head = readFileSync(filePath).subarray(0, 10)
-    return head[0] === 0 && head.toString('utf-8', 1, 9) === 'GITCRYPT\x00'.slice(0, 8)
-  } catch {
-    return false
+  const reason = lockedSkipReason(filePath)
+  if (reason !== null && !announced.has(filePath)) {
+    announced.add(filePath)
+    console.info(`[git-crypt-lock] skipping assertions that read ${filePath}: ${reason}`)
   }
+  return reason !== null
 }

@@ -16,33 +16,21 @@
  * @module scripts/tests/lib/migration-text-guards
  */
 
-import { readFileSync, readdirSync } from 'node:fs'
+import { readdirSync } from 'node:fs'
 import { join } from 'node:path'
+import { readDecrypted } from './git-crypt-lock.ts'
 
-// Module-private on purpose (SMI-6690 retro, finding 2): a caller that needs the lock contract
-// calls `readMigrationText`; a caller that needs these constants is re-implementing it.
-const GIT_CRYPT_MAGIC = Buffer.from([0x00, 0x47, 0x49, 0x54, 0x43, 0x52, 0x59, 0x50, 0x54])
-const EXPECT_LOCKED_ENV_VAR = 'SKILLSMITH_GIT_CRYPT_EXPECTED_LOCKED'
 const MIGRATIONS_DIR = 'supabase/migrations'
 
 /**
  * Reads a migration, returning `null` when it is git-crypt ciphertext AND that was declared
  * expected, and THROWING when it is ciphertext and was not (SMI-5984). The three-way outcome is
  * the point: treating locked-and-undeclared as "just skip" would absorb a real unlock failure
- * into a green run.
+ * into a green run. The header bytes and the declaration live in `git-crypt-lock.ts` only
+ * (SMI-7298); this is a path-joining wrapper over `readDecrypted`.
  */
 export function readMigrationText(name: string, dir: string = MIGRATIONS_DIR): string | null {
-  const raw = readFileSync(join(dir, name))
-  if (raw.subarray(0, GIT_CRYPT_MAGIC.length).equals(GIT_CRYPT_MAGIC)) {
-    if (process.env[EXPECT_LOCKED_ENV_VAR] !== '1') {
-      throw new Error(
-        `${name} is git-crypt-locked but ${EXPECT_LOCKED_ENV_VAR} is not set — treat as an unlock ` +
-          'failure, not a lock-state edge case (SMI-5984).'
-      )
-    }
-    return null
-  }
-  return raw.toString('utf8')
+  return readDecrypted(join(dir, name))
 }
 
 /** Every `.sql` migration, filename-sorted. */

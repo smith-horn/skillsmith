@@ -45,8 +45,8 @@
  * only `PERFORM`s it and the tier machinery is not what this suite tests.
  */
 
-import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { readDecrypted } from './lib/git-crypt-lock.ts'
 import {
   runPsql,
   queryRows,
@@ -67,32 +67,14 @@ export const TEST_DB = 'smi6318_purge_dedup'
 /** True when no live test Postgres is configured; every test skips rather than failing. */
 export const noLiveTestPg = !testConnParamsFromEnv()
 
-/** "\x00GITCRYPT" — `supabase/migrations/**` is encrypted (`.gitattributes`). */
-const GIT_CRYPT_MAGIC = Buffer.from([0x00, 0x47, 0x49, 0x54, 0x43, 0x52, 0x59, 0x50, 0x54])
-
 /**
- * Set only by `post-merge-verify.yml`, the one workflow genuinely expected to run on a
- * locked checkout (SMI-4221: a workflow holding `issues: write` must not also hold a
- * decrypt key). Same convention, and same reasoning, as
- * `scripts/tests/private-registry-rls.test.ts` (SMI-5984): a byte-header match alone is
- * NOT proof the lock is intentional. This repo has a documented history of git-crypt
- * filter fragility (SMI-5702/SMI-5861), so a lock detected anywhere else is a REAL
- * failure — silently degrading to "skip the content checks" there would mask exactly the
- * unlock failure this should surface.
- */
-const EXPECT_LOCKED_ENV_VAR = 'SKILLSMITH_GIT_CRYPT_EXPECTED_LOCKED'
-
-function isLockedFile(path: string): boolean {
-  return readFileSync(path).subarray(0, GIT_CRYPT_MAGIC.length).equals(GIT_CRYPT_MAGIC)
-}
-
-/**
- * True when the SMI-6318 migration is git-crypt ciphertext AND this job is one that
- * legitimately runs locked. Callers gate their content assertions on it. A lock WITHOUT
- * the env var is deliberately NOT reported here — `readMigration()` throws for that case.
+ * True when the SMI-6318 migration is git-crypt ciphertext AND this job declared it expected
+ * (SMI-7298: the header bytes and the declaration live in lib/git-crypt-lock.ts only). Callers gate
+ * their content assertions on it. A lock WITHOUT the declaration throws from the guard, so it is
+ * never mistaken for 'unlocked'.
  */
 export function dedupMigrationLocked(): boolean {
-  return isLockedFile(join(MIGRATIONS_DIR, DEDUP_FIX)) && process.env[EXPECT_LOCKED_ENV_VAR] === '1'
+  return readDecrypted(join(MIGRATIONS_DIR, DEDUP_FIX)) === null
 }
 
 /** Filenames stay plaintext under git-crypt, so existence is checkable in either state. */
@@ -102,16 +84,14 @@ export function dedupMigrationPath(): string {
 
 export function readMigration(file: string): string {
   const path = join(MIGRATIONS_DIR, file)
-  const raw = readFileSync(path)
-  if (raw.subarray(0, GIT_CRYPT_MAGIC.length).equals(GIT_CRYPT_MAGIC)) {
+  const text = readDecrypted(path)
+  if (text === null) {
     throw new Error(
-      `${path} appears git-crypt-locked, but ${EXPECT_LOCKED_ENV_VAR} isn't set — this ` +
-        'checkout is not expected to be locked here. If this is post-merge-verify.yml, set ' +
-        `${EXPECT_LOCKED_ENV_VAR}=1 on the job. Otherwise this may mean git-crypt failed to ` +
-        'unlock — treat as a real failure, not a lock-state edge case.'
+      `${path} is git-crypt-locked (declared): its content cannot be read. Gate the caller on ` +
+        'dedupMigrationLocked() so a declared lock skips instead of reading.'
     )
   }
-  return raw.toString('utf8')
+  return text
 }
 
 /**

@@ -18,6 +18,7 @@
 
 import { existsSync, readFileSync } from 'node:fs'
 import { describe, it, expect, beforeAll } from 'vitest'
+import { describeDecrypted, registerLockedSkip } from './lib/git-crypt-lock.ts'
 import {
   noLiveTestPg,
   dedupMigrationLocked,
@@ -43,9 +44,9 @@ const TIMEOUT_MS = 60_000
  * `post-merge-verify.yml` runs `scripts/tests/**` on a DELIBERATELY git-crypt-locked
  * checkout (SMI-4221/SMI-5984), where `supabase/migrations/**` is ciphertext and nothing
  * below can read the migration. Content assertions skip there; the filename-existence
- * check stays on, since filenames survive encryption. A lock detected WITHOUT that
- * workflow's own env var is not handled here at all — `readMigration()` throws for it, so
- * a failed unlock in any other lane fails loudly instead of silently degrading.
+ * check stays on, since filenames survive encryption. A lock detected WITHOUT the
+ * declaration throws from the shared guard (lib/git-crypt-lock.ts), so a failed unlock in any
+ * other lane fails loudly instead of silently degrading.
  */
 const MIGRATION_LOCKED = dedupMigrationLocked()
 
@@ -55,6 +56,13 @@ async function setup(applyFix: boolean): Promise<{ conn: PgConnParams; stderr: s
   await seedTeams(conn)
   const stderr = applyFix ? await applyDedupFix(conn) : ''
   return { conn, stderr }
+}
+
+if (MIGRATION_LOCKED) {
+  registerLockedSkip(
+    'SMI-6318 live-Postgres suite',
+    'git-crypt locked (SKILLSMITH_GIT_CRYPT_EXPECTED_LOCKED=1)'
+  )
 }
 
 describe.skipIf(noLiveTestPg || MIGRATION_LOCKED)(
@@ -331,12 +339,11 @@ describe('SMI-6318 migration exists', () => {
   })
 })
 
-describe.skipIf(MIGRATION_LOCKED)(
+describeDecrypted(
+  dedupMigrationPath(),
   'SMI-6318 migration text keeps the properties the design depends on',
   () => {
-    const sql = MIGRATION_LOCKED
-      ? ''
-      : readMigration('20260831130000_purge_schedule_pending_dedup.sql')
+    const sql = readMigration('20260831130000_purge_schedule_pending_dedup.sql')
 
     it("arbitrates on user_id alone, with the sweep's own pending predicate", () => {
       const conflicts = sql.match(

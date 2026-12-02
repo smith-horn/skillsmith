@@ -13,6 +13,7 @@
  */
 
 import { describe, it, expect } from 'vitest'
+import { lockedTitle } from '../lib/git-crypt-lock.ts'
 import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { extractFunction } from './pg-session.ts'
@@ -50,7 +51,7 @@ const namedConflictTarget = (sql: string) =>
   /ON CONFLICT \(actor\) DO UPDATE/.test(sql) && !/ON CONFLICT\s+DO\b/.test(sql)
 
 describe.skipIf(locked)(
-  'SMI-7050 -- volume monitor state + dispatcher migrations (PG-free)',
+  lockedTitle('SMI-7050 -- volume monitor state + dispatcher migrations (PG-free)', locked),
   () => {
     it('the files, their paired rollbacks and the schema_version numbers', () => {
       for (const p of [ROLLBACK_A, ROLLBACK_B])

@@ -10,7 +10,9 @@
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
+import { fileURLToPath } from 'node:url'
 import { emptyBlockReport } from '../../indexer/indexer-runners.waf.ts'
+import { importDecrypted } from '../lib/git-crypt-lock.ts'
 
 const { flushCalls, recorder } = vi.hoisted(() => {
   const calls: { waf: { backfillMode?: boolean } }[] = []
@@ -43,7 +45,16 @@ vi.mock('../../../supabase/functions/indexer/indexer-runners.batch.ts', async (o
 }))
 
 import { runUpsertPhase as nodeRun } from '../../indexer/indexer-runners.ts'
-import { runUpsertPhase as denoRun } from '../../../supabase/functions/indexer/indexer-runners.ts'
+// SMI-7298: the Deno twin is git-crypt ciphertext on a locked lane, and a static import of
+// ciphertext fails at transform time before any skip can run. importDecrypted loads it only when it
+// is decrypted, registers a skipped suite with the reason when the lock was declared, and throws
+// when the lock was not.
+const denoMod = await importDecrypted(
+  fileURLToPath(new URL('../../../supabase/functions/indexer/indexer-runners.ts', import.meta.url)),
+  'runUpsertPhase -> flush backfill wiring (Deno twin)',
+  () => import('../../../supabase/functions/indexer/indexer-runners.ts')
+)
+const denoRun = denoMod?.runUpsertPhase
 import { newRateLimitTelemetry } from '../../indexer/_shared/rate-limit.ts'
 
 const CLEAN_SKILL_MD =
@@ -108,18 +119,22 @@ const twins: [string, Invoke][] = [
         b
       ),
   ],
-  [
-    'Deno twin',
-    (b) =>
-      denoRun(
-        db as never,
-        [repo as never],
-        new Map([[URL0, author as never]]),
-        new Map(),
-        false,
-        b
-      ),
-  ],
+  ...(denoRun
+    ? ([
+        [
+          'Deno twin',
+          (b) =>
+            denoRun(
+              db as never,
+              [repo as never],
+              new Map([[URL0, author as never]]),
+              new Map(),
+              false,
+              b
+            ),
+        ],
+      ] as [string, Invoke][])
+    : []),
 ]
 
 describe.each(twins)('runUpsertPhase -> flush backfill wiring (%s)', (_label, invoke) => {

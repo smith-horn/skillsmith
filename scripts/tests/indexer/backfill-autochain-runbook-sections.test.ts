@@ -14,6 +14,7 @@ import { describe, it, expect } from 'vitest'
 import { existsSync, readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { readDecrypted } from '../lib/git-crypt-lock.ts'
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..', '..')
 // Every migration that defines the watcher's alert text: 20261017000000 (SMI-7142) replaces the
@@ -25,10 +26,10 @@ const MIGRATIONS = [
 const WORKFLOW = join(ROOT, '.github', 'workflows', 'indexer-backfill-autochain.yml')
 const RUNBOOK = join(ROOT, 'docs', 'internal', 'runbooks', 'backfill-autochain-handover.md')
 
-const migrationBytes = MIGRATIONS.map((m) => (existsSync(m) ? readFileSync(m) : null))
-const migrationEncrypted = migrationBytes.some(
-  (b) => b !== null && b.subarray(0, 9).toString('latin1') === '\0GITCRYPT'
-)
+// SMI-7298: undefined = the migration is missing (asserted below, never a skip); null = ciphertext
+// AND the lock was declared; ciphertext that was not declared throws here, at collection.
+const migrationTexts = MIGRATIONS.map((m) => (existsSync(m) ? readDecrypted(m) : undefined))
+const migrationEncrypted = migrationTexts.some((t) => t === null)
 const runbookPresent = existsSync(RUNBOOK)
 
 const skipReason = !runbookPresent
@@ -140,9 +141,9 @@ describe('watcher runbook sections exist', () => {
     'each section the migration names is a heading in backfill-autochain-handover.md',
     () => {
       MIGRATIONS.forEach((m, i) =>
-        expect(migrationBytes[i], `migration missing: ${m}`).not.toBeNull()
+        expect(migrationTexts[i], `migration missing: ${m}`).not.toBeUndefined()
       )
-      const names = migrationBytes.flatMap((b) => sectionNames(b!.toString('utf8')))
+      const names = migrationTexts.flatMap((t) => sectionNames(t!))
       // positive control: the two sections the plan requires before Wave 2b merges, and the
       // resume-dispatch failure section SMI-7142 adds (its heading carries the backticks)
       expect(names).toEqual(

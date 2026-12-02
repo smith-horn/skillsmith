@@ -5,7 +5,8 @@
 import { describe, it, expect, vi, afterEach } from 'vitest'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import * as nodeTwin from '../../indexer/typosquat-reference.ts'
-import * as denoTwin from '../../../supabase/functions/indexer/typosquat-reference.ts'
+import { fileURLToPath } from 'node:url'
+import { importDecrypted } from '../lib/git-crypt-lock.ts'
 import { HIGH_TRUST_AUTHORS } from '../../indexer/high-trust-authors.ts'
 import { PINNED_REFERENCE_NAMES } from '../../../packages/core/src/security/scanner/typosquat-reference-list.ts'
 import {
@@ -20,10 +21,20 @@ import {
 const VERIFIED = HIGH_TRUST_AUTHORS[0]
 const VERIFIED_BARE = `https://github.com/${VERIFIED.owner}/${VERIFIED.repo}`
 
-const twins = [
-  ['node', nodeTwin],
-  ['deno', denoTwin],
-] as const
+// SMI-7298: a static import of a ciphertext Deno twin fails at transform time on a locked lane,
+// before any skip can run. importDecrypted loads it only when decrypted, registers a skipped suite
+// with the reason when the lock was declared, and throws when it was not.
+const denoTwin = await importDecrypted(
+  fileURLToPath(
+    new URL('../../../supabase/functions/indexer/typosquat-reference.ts', import.meta.url)
+  ),
+  'typosquat reference builder (deno twin)',
+  () => import('../../../supabase/functions/indexer/typosquat-reference.ts')
+)
+const twins = [['node', nodeTwin], ...(denoTwin ? [['deno', denoTwin]] : [])] as [
+  string,
+  typeof nodeTwin,
+][]
 
 // 90% of the verified repos must match (a ratio of the input, not a hard-coded count).
 const FLOOR = Math.ceil(0.9 * VERIFIED_URL_COUNT)

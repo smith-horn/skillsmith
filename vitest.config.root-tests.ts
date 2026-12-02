@@ -3,28 +3,17 @@
 // without re-running workspace tests/ directories.
 // Colocated src/ tests are here (not in package configs) because adding them
 // to core's config caused CI OOM (147 files vs 120 with memory benchmarks).
-import { existsSync, readFileSync } from 'node:fs'
 import { defineConfig } from 'vitest/config'
 import { sharedTestConfig } from './vitest.preset'
+import { encryptedTestExcludes } from './vitest.git-crypt-excludes'
 
-// SMI-4221: Detect git-crypt lock state at config load. If a known-encrypted
-// sentinel file starts with the git-crypt magic header (\x00GITCRYPT), the
-// working tree is locked here — typical of a vanilla CI checkout without the
-// git-crypt key (e.g. post-merge-verify.yml). Skip encrypted test paths in
-// that case. Pre-push and ci.yml PR matrix both unlock first, so those paths
-// still run there. Ref: SMI-4221, SMI-2672.
-function gitCryptLocked(): boolean {
-  const sentinel = 'supabase/functions/_shared/cors.ts'
-  if (!existsSync(sentinel)) return false
-  try {
-    const head = readFileSync(sentinel).subarray(0, 9).toString('binary')
-    return head.startsWith('\x00GITCRYPT')
-  } catch {
-    return false
-  }
-}
-
-const encryptedPathsExcluded = gitCryptLocked() ? ['supabase/functions/**'] : []
+// SMI-4221 / SMI-7298: whether supabase/functions/** is ciphertext is decided in ONE place,
+// vitest.git-crypt-excludes.ts, shared with vitest.config.ts. A vanilla CI checkout without the
+// git-crypt key (post-merge-verify.yml, validate-publish-verify.yml) is locked by design and
+// declares it through scripts/ci/declare-git-crypt-locked-by-design.sh; pre-push and the ci.yml PR
+// matrix unlock first. A CI run that is locked and did NOT declare it throws at config load.
+// Ref: SMI-4221, SMI-2672.
+const encryptedPathsExcluded = encryptedTestExcludes()
 
 export default defineConfig({
   test: {

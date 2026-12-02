@@ -1,32 +1,14 @@
-import { existsSync, readFileSync } from 'node:fs'
 import { defineConfig } from 'vitest/config'
 import { sharedTestConfig, coverageDefaults, coverageThresholds } from './vitest.preset'
+import { encryptedTestExcludes } from './vitest.git-crypt-excludes'
 
-// SMI-5617: Detect git-crypt lock state at config load, mirroring the
-// gitCryptLocked() sentinel check in vitest.config.root-tests.ts (SMI-4221)
-// and the independent reimplementation in scripts/audit-standards.mjs Check
-// 47 predicate 5 ("Sentinel pattern mirrors vitest.config.root-tests.ts:
-// gitCryptLocked"). dependabot/fork PRs never receive secrets.GIT_CRYPT_KEY
-// (SMI-2159), so the `Test (root)` ci.yml job's "Unlock git-crypt" step is
-// skipped and supabase/functions/** remains \x00GITCRYPT ciphertext at test
-// time. THIS is the config that job (and publish.yml's identical
-// `npx vitest run scripts/tests supabase/functions` invocation) loads
-// implicitly with no --config flag — vitest.config.root-tests.ts's existing
-// guard does not protect either of them. Skip encrypted test paths when
-// locked; pre-push and the ci.yml PR matrix's own git-crypt unlock steps run
-// first in trusted contexts, so those paths still run there.
-function gitCryptLocked(): boolean {
-  const sentinel = 'supabase/functions/_shared/cors.ts'
-  if (!existsSync(sentinel)) return false
-  try {
-    const head = readFileSync(sentinel).subarray(0, 9).toString('binary')
-    return head.startsWith('\x00GITCRYPT')
-  } catch {
-    return false
-  }
-}
-
-const encryptedPathsExcluded = gitCryptLocked() ? ['supabase/functions/**'] : []
+// SMI-5617 / SMI-7298: whether supabase/functions/** is ciphertext is decided in ONE place,
+// vitest.git-crypt-excludes.ts, shared with vitest.config.root-tests.ts. dependabot/fork PRs never
+// receive secrets.GIT_CRYPT_KEY (SMI-2159), so the `Test (root)` ci.yml job (and publish.yml's
+// identical `npx vitest run scripts/tests supabase/functions` invocation) load this config
+// implicitly with no --config flag, with the tree locked. On a declared lock the encrypted paths
+// are skipped; on a CI run that did NOT declare one, config load throws.
+const encryptedPathsExcluded = encryptedTestExcludes()
 
 export default defineConfig({
   test: {

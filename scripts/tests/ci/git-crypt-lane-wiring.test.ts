@@ -8,7 +8,7 @@
  * locked-by-design adoption.
  */
 import { mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { parse as parseYaml } from 'yaml'
 import { describe, it, expect } from 'vitest'
 import { spawnSync } from 'node:child_process'
@@ -234,13 +234,20 @@ describe('env forwarding into vitest containers', () => {
 // --- locked-by-design adoption ----------------------------------------------
 describe('locked-by-design adoption', () => {
   const SCRIPT = 'bash scripts/ci/declare-git-crypt-locked-by-design.sh'
-  it('post-merge-verify calls the script before its vitest step', () => {
-    const steps = Object.values(load('post-merge-verify.yml').jobs).flatMap((j) => j.steps)
-    const decl = steps.findIndex((s) => s.run === SCRIPT)
-    const vitest = steps.findIndex((s) => (s.run ?? '').includes('vitest.config.root-tests.ts'))
-    expect(decl).toBeGreaterThanOrEqual(0)
-    expect(vitest).toBeGreaterThan(decl)
-  })
+  // Both locked-by-design lanes must declare before their FIRST vitest step: the root config throws
+  // on a locked CI run that has not declared (SMI-7298). A lane that runs vitest and never declares
+  // is exactly the one that goes red the day that throw ships.
+  it.each(['post-merge-verify.yml', 'validate-publish-verify.yml'])(
+    '%s calls the script before its first vitest step',
+    (file) => {
+      const steps = Object.values(load(file).jobs).flatMap((j) => j.steps)
+      const decl = steps.findIndex((s) => s.run === SCRIPT)
+      const vitest = steps.findIndex((s) => /\bvitest\b/.test(s.run ?? ''))
+      expect(decl, `${file} never calls the declaration script`).toBeGreaterThanOrEqual(0)
+      expect(vitest, `${file} has no vitest step`).toBeGreaterThanOrEqual(0)
+      expect(vitest).toBeGreaterThan(decl)
+    }
+  )
 
   it('no workflow assigns SKILLSMITH_GIT_CRYPT_EXPECTED_LOCKED (only the scripts write it)', () => {
     const offenders: string[] = []
@@ -253,5 +260,61 @@ describe('locked-by-design adoption', () => {
             offenders.push(`${f}:${i + 1}`)
         })
     expect(offenders).toEqual([])
+  })
+})
+
+// --- consumers of the guard (one-sided detection, SMI-7298 D-1) ---------------
+// A test file that reaches scripts/tests/lib/git-crypt-lock.ts through static imports needs the
+// declaration in whatever container runs it. Every consumer today sits under scripts/tests, which
+// only the registered `scripts/tests` invocations run. A consumer anywhere else (a package's own
+// matrix job) is a container the registry does not forward to, so it fails here until the registry
+// and ci.yml change together. An extra flag is never a failure: a static walk cannot prove the
+// absence of dynamic consumers.
+describe('consumers of the shared git-crypt guard', () => {
+  const GUARD = 'scripts/tests/lib/git-crypt-lock.ts'
+  const SKIP_DIRS = new Set(['node_modules', 'dist', '.git', '.worktrees', 'docs', 'supabase'])
+  const walkTs = (dir: string, out: string[] = []): string[] => {
+    for (const e of readdirSync(join(REPO_ROOT, dir), { withFileTypes: true })) {
+      if (SKIP_DIRS.has(e.name)) continue
+      const rel = `${dir}/${e.name}`
+      if (e.isDirectory()) walkTs(rel, out)
+      else if (/\.ts$/.test(e.name)) out.push(rel)
+    }
+    return out
+  }
+  const importsOf = (rel: string): string[] => {
+    const src = readFileSync(join(REPO_ROOT, rel), 'utf8')
+    const specs = [...src.matchAll(/(?:from|import\()\s*['"](\.[^'"]+)['"]/g)].map((m) => m[1])
+    return specs.map((s) => join(dirname(rel), s).replace(/\.js$/, '.ts'))
+  }
+  const consumers = (): string[] => {
+    const all = [...walkTs('scripts/tests'), ...walkTs('packages')].filter((f) => f !== GUARD)
+    const graph = new Map(all.map((f) => [f, importsOf(f)]))
+    const reaches = new Set<string>()
+    let grew = true
+    while (grew) {
+      grew = false
+      for (const [f, deps] of graph)
+        if (!reaches.has(f) && deps.some((d) => d === GUARD || reaches.has(d))) {
+          reaches.add(f)
+          grew = true
+        }
+    }
+    return [...reaches].filter((f) => /\.(test|spec)\.ts$/.test(f))
+  }
+
+  it('CONTROL: the walk finds the known consumers, so an empty result cannot pass', () => {
+    const found = consumers()
+    expect(found).toContain('scripts/tests/lib/git-crypt-lock.test.ts')
+    expect(found).toContain('scripts/tests/indexer/parity.test.ts') // reaches it through parity-utils
+    expect(found.length).toBeGreaterThan(20)
+  })
+
+  it('every consumer runs in a container the registry forwards the declaration to', () => {
+    const outside = consumers().filter((f) => !f.startsWith('scripts/tests/'))
+    expect(
+      outside,
+      'a consumer outside scripts/tests runs in a job the registry does not cover'
+    ).toEqual([])
   })
 })

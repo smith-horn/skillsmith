@@ -13,6 +13,7 @@
  */
 
 import { describe, it, expect } from 'vitest'
+import { lockedTitle } from '../lib/git-crypt-lock.ts'
 import { allMigrationFiles, readMigrationText } from '../lib/migration-text-guards.ts'
 import { splitStatements, stripComments } from '../lib/sql-statement-guards.ts'
 import {
@@ -102,128 +103,140 @@ function synthetic(
 }
 const ALL3 = 'REVOKE EXECUTE ON FUNCTION public.foo() FROM PUBLIC, anon, authenticated;'
 
-describe.skipIf(locked)('SMI-7075 -- cron-called functions are locked to non-API roles', () => {
-  it('presence: the extractor finds the 21 cron-called functions measured on staging', () => {
-    expect(corpus.length, 'migrations were actually read').toBeGreaterThan(100)
-    const found = cronCalledFunctions(orderedStatements(corpus))
-    const missing = MEASURED_CRON_FNS.filter((f) => !found.has(f))
-    expect(missing, 'measured cron functions the extractor missed').toEqual([])
-  })
+describe.skipIf(locked)(
+  lockedTitle('SMI-7075 -- cron-called functions are locked to non-API roles', locked),
+  () => {
+    it('presence: the extractor finds the 21 cron-called functions measured on staging', () => {
+      expect(corpus.length, 'migrations were actually read').toBeGreaterThan(100)
+      const found = cronCalledFunctions(orderedStatements(corpus))
+      const missing = MEASURED_CRON_FNS.filter((f) => !found.has(f))
+      expect(missing, 'measured cron functions the extractor missed').toEqual([])
+    })
 
-  it('full corpus: no cron-called function is executable by PUBLIC, anon or authenticated', () => {
-    expect(cronFnGrantViolations(corpus)).toEqual([])
-  })
+    it('full corpus: no cron-called function is executable by PUBLIC, anon or authenticated', () => {
+      expect(cronFnGrantViolations(corpus)).toEqual([])
+    })
 
-  it('known-negative: without the SMI-7075 migration, exactly the seven measured-exposed functions fail', () => {
-    expect(
-      corpus.some((f) => f.name === NEW_MIGRATION),
-      'new migration present'
-    ).toBe(true)
-    expect(fnNames(without)).toEqual(MEASURED_EXPOSED)
-  })
+    it('known-negative: without the SMI-7075 migration, exactly the seven measured-exposed functions fail', () => {
+      expect(
+        corpus.some((f) => f.name === NEW_MIGRATION),
+        'new migration present'
+      ).toBe(true)
+      expect(fnNames(without)).toEqual(MEASURED_EXPOSED)
+    })
 
-  it('check_scan_coverage (not cron-called) is revoked from all three roles by the new migration', () => {
-    const revokes = (files: MigrationFile[]) =>
-      files
-        .flatMap((f) => splitStatements(stripComments(f.sql)))
-        .filter((s) =>
-          /REVOKE\s+EXECUTE\s+ON\s+FUNCTION\s+public\.check_scan_coverage\s*\(\s*INT\s*\)\s+FROM\s+PUBLIC\s*,\s*anon\s*,\s*authenticated\b/i.test(
-            s
+    it('check_scan_coverage (not cron-called) is revoked from all three roles by the new migration', () => {
+      const revokes = (files: MigrationFile[]) =>
+        files
+          .flatMap((f) => splitStatements(stripComments(f.sql)))
+          .filter((s) =>
+            /REVOKE\s+EXECUTE\s+ON\s+FUNCTION\s+public\.check_scan_coverage\s*\(\s*INT\s*\)\s+FROM\s+PUBLIC\s*,\s*anon\s*,\s*authenticated\b/i.test(
+              s
+            )
           )
-        )
-    const mine = corpus.filter((f) => f.name === NEW_MIGRATION)
-    expect(revokes(mine)).toHaveLength(1)
-    expect(revokes(without), 'known-negative: earlier migrations never did').toHaveLength(0)
-  })
-})
+      const mine = corpus.filter((f) => f.name === NEW_MIGRATION)
+      expect(revokes(mine)).toHaveLength(1)
+      expect(revokes(without), 'known-negative: earlier migrations never did').toHaveLength(0)
+    })
+  }
+)
 
-describe.skipIf(locked)('SMI-7114 -- the refresh functions are covered by the grants guard', () => {
-  const mine = () => corpus.filter((f) => f.name === REFRESH_MIGRATION)
-  const without7114 = () => corpus.filter((f) => f.name !== REFRESH_MIGRATION)
+describe.skipIf(locked)(
+  lockedTitle('SMI-7114 -- the refresh functions are covered by the grants guard', locked),
+  () => {
+    const mine = () => corpus.filter((f) => f.name === REFRESH_MIGRATION)
+    const without7114 = () => corpus.filter((f) => f.name !== REFRESH_MIGRATION)
 
-  it('presence: the extractor finds all three new cron-called functions, and none is a violation', () => {
-    expect(mine(), 'refresh migration present').toHaveLength(1)
-    const found = cronCalledFunctions(orderedStatements(corpus))
-    for (const fn of REFRESH_CRON_FNS) expect(found.has(fn), `${fn} extracted`).toBe(true)
-    expect(fnNames(corpus).filter((f) => REFRESH_CRON_FNS.includes(f))).toEqual([])
-  })
+    it('presence: the extractor finds all three new cron-called functions, and none is a violation', () => {
+      expect(mine(), 'refresh migration present').toHaveLength(1)
+      const found = cronCalledFunctions(orderedStatements(corpus))
+      for (const fn of REFRESH_CRON_FNS) expect(found.has(fn), `${fn} extracted`).toBe(true)
+      expect(fnNames(corpus).filter((f) => REFRESH_CRON_FNS.includes(f))).toEqual([])
+    })
 
-  it('known-negative: with the migration present but its revokes removed, all three are flagged', () => {
-    const stripped = mine().map((f) => ({
-      ...f,
-      sql: f.sql.replace(/REVOKE EXECUTE ON FUNCTION public\.[^;]*;/g, ''),
-    }))
-    const flagged = fnNames([...without7114(), ...stripped])
-    for (const fn of REFRESH_CRON_FNS) expect(flagged, `${fn} flagged`).toContain(fn)
-  })
+    it('known-negative: with the migration present but its revokes removed, all three are flagged', () => {
+      const stripped = mine().map((f) => ({
+        ...f,
+        sql: f.sql.replace(/REVOKE EXECUTE ON FUNCTION public\.[^;]*;/g, ''),
+      }))
+      const flagged = fnNames([...without7114(), ...stripped])
+      for (const fn of REFRESH_CRON_FNS) expect(flagged, `${fn} flagged`).toContain(fn)
+    })
 
-  it('refresh_metadata_health (not cron-called) is revoked from all three roles exactly once', () => {
-    const re = new RegExp(
-      `REVOKE\\s+EXECUTE\\s+ON\\s+FUNCTION\\s+public\\.${REFRESH_RPC}\\s*\\(\\s*interval\\s*\\)\\s+FROM\\s+PUBLIC\\s*,\\s*anon\\s*,\\s*authenticated\\b`,
-      'i'
-    )
-    const revokes = (files: MigrationFile[]) =>
-      files.flatMap((f) => splitStatements(stripComments(f.sql))).filter((s) => re.test(s))
-    expect(revokes(mine())).toHaveLength(1)
-    expect(revokes(without7114()), 'known-negative: no other migration does').toHaveLength(0)
-  })
-})
+    it('refresh_metadata_health (not cron-called) is revoked from all three roles exactly once', () => {
+      const re = new RegExp(
+        `REVOKE\\s+EXECUTE\\s+ON\\s+FUNCTION\\s+public\\.${REFRESH_RPC}\\s*\\(\\s*interval\\s*\\)\\s+FROM\\s+PUBLIC\\s*,\\s*anon\\s*,\\s*authenticated\\b`,
+        'i'
+      )
+      const revokes = (files: MigrationFile[]) =>
+        files.flatMap((f) => splitStatements(stripComments(f.sql))).filter((s) => re.test(s))
+      expect(revokes(mine())).toHaveLength(1)
+      expect(revokes(without7114()), 'known-negative: no other migration does').toHaveLength(0)
+    })
+  }
+)
 
-describe.skipIf(locked)('SMI-7121 -- the marker functions are covered by the grants guard', () => {
-  const mine = () => corpus.filter((f) => f.name === MARKERS_MIGRATION)
-  // The watcher is revoked by BOTH migrations that define it (SMI-7142 redefines it), so the
-  // known-negative below must strip both, or the later migration's revoke still covers it.
-  const definers = () =>
-    corpus.filter((f) => f.name === MARKERS_MIGRATION || f.name === RESUME_MIGRATION)
-  const without7121 = () => corpus.filter((f) => f.name !== MARKERS_MIGRATION)
+describe.skipIf(locked)(
+  lockedTitle('SMI-7121 -- the marker functions are covered by the grants guard', locked),
+  () => {
+    const mine = () => corpus.filter((f) => f.name === MARKERS_MIGRATION)
+    // The watcher is revoked by BOTH migrations that define it (SMI-7142 redefines it), so the
+    // known-negative below must strip both, or the later migration's revoke still covers it.
+    const definers = () =>
+      corpus.filter((f) => f.name === MARKERS_MIGRATION || f.name === RESUME_MIGRATION)
+    const without7121 = () => corpus.filter((f) => f.name !== MARKERS_MIGRATION)
 
-  it('presence: the extractor finds the watcher, and it is not a violation', () => {
-    expect(mine(), 'marker migration present').toHaveLength(1)
-    expect(cronCalledFunctions(orderedStatements(corpus)).has(MARKERS_CRON_FN)).toBe(true)
-    expect(fnNames(corpus)).not.toContain(MARKERS_CRON_FN)
-  })
+    it('presence: the extractor finds the watcher, and it is not a violation', () => {
+      expect(mine(), 'marker migration present').toHaveLength(1)
+      expect(cronCalledFunctions(orderedStatements(corpus)).has(MARKERS_CRON_FN)).toBe(true)
+      expect(fnNames(corpus)).not.toContain(MARKERS_CRON_FN)
+    })
 
-  it('known-negative: with the migrations present but their revokes removed, the watcher is flagged', () => {
-    const stripped = definers().map((f) => ({
-      ...f,
-      sql: f.sql.replace(/REVOKE EXECUTE ON FUNCTION public\.[^;]*;/g, ''),
-    }))
-    const others = corpus.filter((f) => !definers().includes(f))
-    expect(fnNames([...others, ...stripped])).toContain(MARKERS_CRON_FN)
-  })
+    it('known-negative: with the migrations present but their revokes removed, the watcher is flagged', () => {
+      const stripped = definers().map((f) => ({
+        ...f,
+        sql: f.sql.replace(/REVOKE EXECUTE ON FUNCTION public\.[^;]*;/g, ''),
+      }))
+      const others = corpus.filter((f) => !definers().includes(f))
+      expect(fnNames([...others, ...stripped])).toContain(MARKERS_CRON_FN)
+    })
 
-  it('backfill_autochain_marker_transition (not cron-called) is revoked from all three roles exactly once', () => {
-    const re = new RegExp(
-      `REVOKE\\s+EXECUTE\\s+ON\\s+FUNCTION\\s+public\\.${MARKERS_RPC}\\s*\\(\\s*text\\s*,\\s*text\\s*,\\s*text\\s*,\\s*jsonb\\s*\\)\\s+FROM\\s+PUBLIC\\s*,\\s*anon\\s*,\\s*authenticated\\b`,
-      'i'
-    )
-    const revokes = (files: MigrationFile[]) =>
-      files.flatMap((f) => splitStatements(stripComments(f.sql))).filter((s) => re.test(s))
-    expect(revokes(mine())).toHaveLength(1)
-    expect(revokes(without7121()), 'known-negative: no other migration does').toHaveLength(0)
-    // the transition function is not cron-called, so the extractor alone would never see it
-    expect(cronCalledFunctions(orderedStatements(corpus)).has(MARKERS_RPC)).toBe(false)
-  })
-})
+    it('backfill_autochain_marker_transition (not cron-called) is revoked from all three roles exactly once', () => {
+      const re = new RegExp(
+        `REVOKE\\s+EXECUTE\\s+ON\\s+FUNCTION\\s+public\\.${MARKERS_RPC}\\s*\\(\\s*text\\s*,\\s*text\\s*,\\s*text\\s*,\\s*jsonb\\s*\\)\\s+FROM\\s+PUBLIC\\s*,\\s*anon\\s*,\\s*authenticated\\b`,
+        'i'
+      )
+      const revokes = (files: MigrationFile[]) =>
+        files.flatMap((f) => splitStatements(stripComments(f.sql))).filter((s) => re.test(s))
+      expect(revokes(mine())).toHaveLength(1)
+      expect(revokes(without7121()), 'known-negative: no other migration does').toHaveLength(0)
+      // the transition function is not cron-called, so the extractor alone would never see it
+      expect(cronCalledFunctions(orderedStatements(corpus)).has(MARKERS_RPC)).toBe(false)
+    })
+  }
+)
 
-describe.skipIf(locked)('SMI-7142 -- the resume dispatcher is covered by the grants guard', () => {
-  const mine = () => corpus.filter((f) => f.name === RESUME_MIGRATION)
+describe.skipIf(locked)(
+  lockedTitle('SMI-7142 -- the resume dispatcher is covered by the grants guard', locked),
+  () => {
+    const mine = () => corpus.filter((f) => f.name === RESUME_MIGRATION)
 
-  it('presence: the extractor finds the dispatcher, and it is not a violation', () => {
-    expect(mine(), 'resume migration present').toHaveLength(1)
-    expect(cronCalledFunctions(orderedStatements(corpus)).has(RESUME_CRON_FN)).toBe(true)
-    expect(fnNames(corpus)).not.toContain(RESUME_CRON_FN)
-  })
+    it('presence: the extractor finds the dispatcher, and it is not a violation', () => {
+      expect(mine(), 'resume migration present').toHaveLength(1)
+      expect(cronCalledFunctions(orderedStatements(corpus)).has(RESUME_CRON_FN)).toBe(true)
+      expect(fnNames(corpus)).not.toContain(RESUME_CRON_FN)
+    })
 
-  it('known-negative: with the migration present but its revokes removed, the dispatcher is flagged', () => {
-    const stripped = mine().map((f) => ({
-      ...f,
-      sql: f.sql.replace(/REVOKE EXECUTE ON FUNCTION public\.[^;]*;/g, ''),
-    }))
-    const others = corpus.filter((f) => f.name !== RESUME_MIGRATION)
-    expect(fnNames([...others, ...stripped])).toContain(RESUME_CRON_FN)
-  })
-})
+    it('known-negative: with the migration present but its revokes removed, the dispatcher is flagged', () => {
+      const stripped = mine().map((f) => ({
+        ...f,
+        sql: f.sql.replace(/REVOKE EXECUTE ON FUNCTION public\.[^;]*;/g, ''),
+      }))
+      const others = corpus.filter((f) => f.name !== RESUME_MIGRATION)
+      expect(fnNames([...others, ...stripped])).toContain(RESUME_CRON_FN)
+    })
+  }
+)
 
 describe('SMI-7075 -- checker mutation cases (synthetic corpora)', () => {
   const flagged = (files: MigrationFile[]) => fnNames(files)
