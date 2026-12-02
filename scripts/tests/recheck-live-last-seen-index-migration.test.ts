@@ -4,9 +4,14 @@
  * Static guard over the migration text and the query code (CI has no live Postgres). The behavioural
  * proof is the staging rehearsal and prod build recorded on SMI-7308. SQL comments are stripped before
  * every match, so commenting a line out cannot keep a test green.
+ *
+ * SMI-7298: the migration is git-crypt encrypted, so its tests read through the shared guard. On a
+ * declared lock they skip with the reason; undeclared, they throw. The rollback and the indexer code
+ * are plaintext and are checked on every tree.
  */
 import { describe, expect, it } from 'vitest'
 import { readFileSync } from 'node:fs'
+import { describeDecrypted, readDecrypted } from './lib/git-crypt-lock.ts'
 
 const MIG = 'supabase/migrations/20261202000000_smi7308_skills_live_last_seen_index.sql'
 const DOWN = 'supabase/rollbacks/20261202000000_smi7308_skills_live_last_seen_index_down.sql'
@@ -19,7 +24,12 @@ function stripSqlComments(sql: string): string {
 }
 
 const squash = (s: string) => s.replace(/\s+/g, ' ').trim()
-const sql = () => stripSqlComments(readFileSync(MIG, 'utf8'))
+function sql(): string {
+  // Only reached inside describeDecrypted(MIG): a null here means the tree changed under the suite.
+  const text = readDecrypted(MIG)
+  if (text === null) throw new Error(`${MIG} is git-crypt ciphertext inside a decrypted suite`)
+  return stripSqlComments(text)
+}
 
 /**
  * SQL with every single-quoted literal emptied. Statement searches run on this, so the expected
@@ -39,7 +49,7 @@ function expectedDefinition(text: string): string {
   return m ? m[1] : ''
 }
 
-describe('SMI-7308: recheck live last_seen_at index migration', () => {
+describeDecrypted(MIG, 'SMI-7308: recheck live last_seen_at index migration', () => {
   it('the index it creates is the definition it checks for (presence control first)', () => {
     const created = createStatement(code())
     const expected = expectedDefinition(sql())
@@ -106,7 +116,9 @@ describe('SMI-7308: recheck live last_seen_at index migration', () => {
     expect(sql()).toMatch(/SET\s+LOCAL\s+lock_timeout\s*=\s*'3s'/i)
     expect(sql()).toMatch(/SET\s+LOCAL\s+statement_timeout\s*=\s*'60s'/i)
   })
+})
 
+describe('SMI-7308: rollback and query code (plaintext, every tree)', () => {
   it('the rollback drops the same index concurrently', () => {
     const down = stripSqlComments(readFileSync(DOWN, 'utf8'))
     expect(down).toMatch(

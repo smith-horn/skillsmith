@@ -35,6 +35,7 @@ const CONVERTED: Array<[string, number]> = [
   ['scripts/tests/purge-schedule-dedup.test.ts', 1],
   ['scripts/tests/rbac-tools.meta-permission-migration.test.ts', 1],
   ['scripts/tests/search-metrics-analytics-rls.test.ts', 1],
+  ['scripts/tests/recheck-live-last-seen-index-migration.test.ts', 3],
   ['scripts/tests/search-skills-tiered-migration.test.ts', 0],
   ['scripts/tests/supabase/backfill-autochain-markers.structural.test.ts', 2],
   ['scripts/tests/supabase/backfill-autochain-resume.structural.test.ts', 1],
@@ -54,12 +55,24 @@ const RAW = /\breadFileSync\s*\(|\breadFile\s*\(/g
 const ALIASED =
   /\breadFile(?:Sync)?\s+as\s+\w+|import\s+(?:\*\s+as\s+\w+|\w+)\s+from\s+'(?:node:)?fs(?:\/promises)?'/
 
+// Files whose guarded suite must stay guarded: a describe.skip in its place keeps the import and
+// the read count, and silently drops every encrypted-content test on a decrypted tree.
+const MUST_CALL: Array<[string, RegExp]> = [
+  ['scripts/tests/recheck-live-last-seen-index-migration.test.ts', /\bdescribeDecrypted\(\s*MIG,/],
+]
+
 describe('converted git-crypt readers', () => {
   it.each(CONVERTED)('%s imports the guard and adds no raw read', (file, ceiling) => {
     const text = readFileSync(join(REPO_ROOT, file), 'utf8')
     expect(GUARD.test(text)).toBe(true)
     expect(text).not.toMatch(ALIASED)
     expect((text.match(RAW) ?? []).length).toBeLessThanOrEqual(ceiling)
+  })
+
+  it.each(MUST_CALL)('%s keeps its guarded suite', (file, call) => {
+    const text = readFileSync(join(REPO_ROOT, file), 'utf8')
+    expect(text).toMatch(call)
+    expect(text).not.toMatch(/\bdescribe\.skip\(/)
   })
 
   it('CONTROL: each pattern matches what it must and refuses what it must not', () => {
