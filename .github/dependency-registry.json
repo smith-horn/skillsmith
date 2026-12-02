@@ -93,17 +93,31 @@
       "removeWhen": "It is a floor: remove when a scratch delete and fresh resolve still yields 10.7.2 or higher and the repo adopts npm update as its lock refresh convention."
     },
     "tar": {
-      "pin": "^7.5.22",
-      "reason": "Fixes tar path handling advisories; raises @vercel/fun, which exact-pins 7.5.7.",
+      "pin": "^7.5.24",
+      "reason": "Floor for the two dev tools that keep tar 7 (@vercel/fun exact-pins 7.5.7; @mapbox/node-pre-gyp declares ^7.4.0). GHSA-ph3c-p786-j4rp is fixed in 7.5.24. They cannot take tar 8: its t/x/extract return a Promise without a file, and both pipe into them (SMI-7307). Their 7.x advisories fixed only in 8.0.0 stay open in dev scope, which the production gate does not scan.",
       "advisories": [
         "GHSA-8qq5-rm4j-mr97",
         "GHSA-83g3-92jg-28cx",
         "CVE-2026-53655",
-        "GHSA-r292-9mhp-454m"
+        "GHSA-r292-9mhp-454m",
+        "GHSA-ph3c-p786-j4rp"
       ],
-      "introducedBy": ["158e79689", "45f3bd2a9", "d6b175024", "500ee65c4"],
+      "introducedBy": ["158e79689", "45f3bd2a9", "d6b175024", "500ee65c4", "SMI-7307"],
       "crossesMajor": null,
-      "removeWhen": "The @vercel/fun version locked in package-lock.json declares a patched tar, and every other consumer range admits only patched versions. @vercel/fun 1.3.6 (latest, checked 2026-10-03) exact-pins tar 7.5.22."
+      "removeWhen": "@vercel/fun and @mapbox/node-pre-gyp both declare a patched tar range, or move to tar 8."
+    },
+    "onnxruntime-node > tar": {
+      "pin": "^8.0.5",
+      "reason": "onnxruntime-node (production, via @skillsmith/core's optional @huggingface/transformers) declares tar ^7.0.1; 18 advisories published 2026-12-01 and 2026-12-02 are fixed only in tar 8 (GHSA-25mm-r35j-6hgm and others). Scoped to onnxruntime-node because tar 8 changes its stream API. onnxruntime-node calls tar only in script/install.js for the optional CUDA download, which pipes into tar.t and so breaks on 8; that download already returns 404 upstream on tar 7 and 8 alike (measured 2026-12-02). Consumers of our published packages still resolve tar 7: root overrides do not reach them.",
+      "advisories": [
+        "GHSA-25mm-r35j-6hgm",
+        "GHSA-72fp-85cc-g945",
+        "GHSA-6wwr-g865-f46r",
+        "GHSA-98v3-7xjr-fg83"
+      ],
+      "introducedBy": ["SMI-7307"],
+      "crossesMajor": "forces onnxruntime-node (^7.0.1) up to tar 8; its CUDA install path breaks (already 404s upstream)",
+      "removeWhen": "onnxruntime-node declares a patched tar range, or @huggingface/transformers stops depending on it."
     },
     "toml": {
       "pin": "^4.2.0",
