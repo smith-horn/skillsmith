@@ -76,7 +76,11 @@ describe('SMI-7308: recheck live last_seen_at index migration', () => {
   it('refuses an index that exists with the right definition but is not valid and ready', () => {
     // A cancelled CONCURRENTLY build leaves exactly that, and the planner never uses it (PR #3319 gate).
     const text = code()
-    expect(text).toMatch(/JOIN\s+pg_index\s+i\s+ON\s+i\.indexrelid\s*=\s*c\.oid/i)
+    // Exactly this join and nothing more: a filter such as AND i.indisvalid would hide an invalid
+    // index from the lookup, so the block would reach CREATE INDEX instead of the repair message
+    // (PR #3319 confirmation round).
+    expect(text).toMatch(/JOIN\s+pg_index\s+i\s+ON\s+i\.indexrelid\s*=\s*c\.oid\s+WHERE\s/i)
+    expect(text).not.toMatch(/i\.indisvalid\s*(AND|\bWHERE\b|=)|AND\s+i\.indis(valid|ready)/i)
     const defRaise = text.search(/ELSIF\s+v_def\s*<>/i)
     const validRaise = text.search(
       /ELSIF\s+NOT\s+\(\s*v_valid\s+AND\s+v_ready\s*\)\s+THEN\s+RAISE\s+EXCEPTION/i
