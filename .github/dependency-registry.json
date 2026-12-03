@@ -2,15 +2,15 @@
   "description": "Registry of every root package.json override and every accepted dev-scope npm-audit advisory, plus (under \"seeds\", keyed by lockfile path) every override and accepted advisory of each other tracked lockfile, which the root overrides and the production audit gate never reach (SMI-6954, ADR-176 section 6), with reason, provenance, removal condition (removeWhen, recorded prose that people re-read; Check 76 requires it to be present and non-empty and never evaluates it) and expiry. Every override and every accepted advisory must have an entry here. audit:standards Check 76 enforces it (SMI-6949, ADR-176): override keys and pins must match package.json, and an acceptance fails CI on and after its expiry date. dependency-registry-expiry.yml re-runs the check daily, since Check 76 otherwise runs only on code PRs, and keeps one GitHub issue open while an acceptance is failing or within its 14-day warn window, and also runs check-dependency-registry.mjs --reconcile-audit against npm audit output (an acceptance absent from the report, for the wrong package or with the wrong severity, or an advisory with no acceptance, fails, unless an install npm reports as affected by it (the report's nodes, looked up in package-lock.json) is a production install: that one is informational and left to the production audit gate, which fails only at high or above, so below-high production advisories are reported by the job and enforced by no gate, and affected installs that cannot be determined fail closed). Every tracked lockfile other than the root needs a \"seeds\" entry; a seed acceptance has scope \"seed\" and tier R3, or R4 with pinnedBy; the daily job audits each seed inside its own directory and fails on every unaccepted seed advisory, at any severity and install scope, because no other blocking gate or scheduled npm audit job evaluates the standing seed tree (Dependency Guard checks only a PR's added or changed seed dependencies, at high or above; Dependabot alerts cover it but do not block).",
   "overrides": {
     "undici": {
-      "pin": "^7.30.0",
-      "reason": "Forces every consumer onto patched 7.x. The nine @vercel/node copies exact-pin 5.28.4, which 15 advisories affect (3 high listed here); GHSA-w293-vg96-wgc3 covers 7.24.1 to below 7.29.1.",
+      "pin": "^7.30.3",
+      "reason": "Forces every consumer onto patched 7.x. The nine @vercel/node copies exact-pin 5.28.4, which 15 advisories affect (3 high listed here); GHSA-w293-vg96-wgc3 covers 7.24.1 to below 7.29.1. Raised to 7.30.3 with Dependabot #3317 (SMI-7315).",
       "advisories": [
         "GHSA-vxpw-j846-p89q",
         "GHSA-vrm6-8vpv-qv8q",
         "GHSA-v9p9-hfj2-hcw8",
         "GHSA-w293-vg96-wgc3"
       ],
-      "introducedBy": ["SMI-1280", "SMI-5912", "aff9c26f6"],
+      "introducedBy": ["SMI-1280", "SMI-5912", "aff9c26f6", "SMI-7315"],
       "crossesMajor": "forces @vercel/node (exact 5.28.4, x9) up from 5.x, @vercel/blob, wdio-vscode-service and webdriver up from 6.x, and unifont (^8.0.0) down from 8.x to 7.x (SMI-6891); also forces miniflare (exact 7.28.0) within 7.x",
       "removeWhen": "A scratch delete followed by npm audit --json reports no undici advisory (blocked while @vercel/node exact-pins 5.28.4)."
     },
@@ -77,20 +77,20 @@
       "removeWhen": "The onnxruntime-node version locked in package-lock.json declares global-agent ^4 or higher. Today the locked 1.21.0 declares ^3.0.0; onnxruntime-node 1.30.0 (latest, checked 2026-10-03) declares ^4.1.3."
     },
     "fast-uri": {
-      "pin": "^3.1.8",
-      "reason": "Floor for fast-uri path traversal and host confusion advisories.",
-      "advisories": ["GHSA-q3j6-qgpj-74h6", "GHSA-4c8g-83qw-93j6"],
-      "introducedBy": ["SMI-4818", "SMI-5788", "SMI-5912", "SMI-6883"],
+      "pin": "^3.1.9",
+      "reason": "Floor for fast-uri path traversal and host confusion advisories. GHSA-w74x-v6f9-j3xg and siblings (<3.1.9) set the 3.1.9 floor (SMI-7315).",
+      "advisories": ["GHSA-q3j6-qgpj-74h6", "GHSA-4c8g-83qw-93j6", "GHSA-w74x-v6f9-j3xg"],
+      "introducedBy": ["SMI-4818", "SMI-5788", "SMI-5912", "SMI-6883", "SMI-7315"],
       "crossesMajor": "forces @fastify/ajv-compiler and fast-json-stringify (declare 2.x) up to 3.x (SMI-6891)",
-      "removeWhen": "Installed @fastify/ajv-compiler and fast-json-stringify declare fast-uri ^3.1.8 or higher."
+      "removeWhen": "Installed @fastify/ajv-compiler and fast-json-stringify declare fast-uri ^3.1.9 or higher (GHSA-w74x-v6f9-j3xg is fixed in 3.1.9)."
     },
     "ip-address": {
-      "pin": "^10.7.2",
-      "reason": "Floor for ip-address SSRF and trust-boundary advisories.",
-      "advisories": ["GHSA-j6r3-76f7-8jcv", "GHSA-h3mg-xc3c-68pw"],
-      "introducedBy": ["SMI-5912", "SMI-6883"],
+      "pin": "^10.7.7",
+      "reason": "Floor for ip-address SSRF and trust-boundary advisories. GHSA-rxp7-6hxx-x8q5 (<=10.7.3) sets the 10.7.4 floor; pinned at Dependabot's 10.7.7 (SMI-7315).",
+      "advisories": ["GHSA-j6r3-76f7-8jcv", "GHSA-h3mg-xc3c-68pw", "GHSA-rxp7-6hxx-x8q5"],
+      "introducedBy": ["SMI-5912", "SMI-6883", "SMI-7315"],
       "crossesMajor": null,
-      "removeWhen": "It is a floor: remove when a scratch delete and fresh resolve still yields 10.7.2 or higher and the repo adopts npm update as its lock refresh convention."
+      "removeWhen": "It is a floor: remove when a scratch delete and fresh resolve still yields 10.7.4 or higher (GHSA-rxp7-6hxx-x8q5 is fixed in 10.7.4) and the repo adopts npm update as its lock refresh convention."
     },
     "tar": {
       "pin": "^7.5.24",
@@ -213,14 +213,15 @@
       "removeWhen": "Every consumer declared range excludes the advisory ranges, so a scratch delete followed by npm audit --json reports nothing for tmp."
     },
     "hono": {
-      "pin": "^4.13.11",
-      "reason": "Floor for a long series of hono advisories (JSX, serve-static, cookie, IP); the most bumped override.",
+      "pin": "^4.13.23",
+      "reason": "Floor for a long series of hono advisories (JSX, serve-static, cookie, IP); the most bumped override. GHSA-4m76-xfj5-7975 (<4.13.16) and four sibling advisories; pinned at Dependabot's 4.13.23 (SMI-7315).",
       "advisories": [
         "GHSA-gq3j-xvxp-8hrf",
         "GHSA-v8w9-8mx6-g223",
         "GHSA-gqvv-2mrq-wpjv",
         "GHSA-hxh3-vqpv-xpqv",
-        "GHSA-5r4p-p66f-jhc7"
+        "GHSA-5r4p-p66f-jhc7",
+        "GHSA-4m76-xfj5-7975"
       ],
       "introducedBy": [
         "f1a17fd2e",
@@ -229,18 +230,25 @@
         "SMI-5249",
         "SMI-5788",
         "SMI-6478",
-        "SMI-7152"
+        "SMI-7152",
+        "SMI-7315"
       ],
       "crossesMajor": null,
       "removeWhen": "Every consumer declared range excludes the advisory ranges, so a scratch delete followed by npm audit --json reports nothing for hono."
     },
     "@hono/node-server": {
-      "pin": "2.0.11",
-      "reason": "Fixes the serve-static path traversal and an unauthenticated advisory; exact pin on the 2.x line.",
-      "advisories": ["GHSA-frvp-7c67-39w9", "GHSA-9mqv-5hh9-4cgg"],
-      "introducedBy": ["SMI-3984", "SMI-5799"],
+      "pin": "2.1.11",
+      "reason": "Fixes the serve-static path traversal and an unauthenticated advisory; exact pin on the 2.x line. Raised to 2.1.11 (fixes from 2.1.3 and 2.1.6) with Dependabot #3288 (SMI-7315).",
+      "advisories": [
+        "GHSA-frvp-7c67-39w9",
+        "GHSA-9mqv-5hh9-4cgg",
+        "GHSA-rmxm-3fg6-px4f",
+        "GHSA-jpvv-r467-5p4w",
+        "GHSA-qv5m-9pm6-hqp3"
+      ],
+      "introducedBy": ["SMI-3984", "SMI-5799", "SMI-7315"],
       "crossesMajor": "forces @modelcontextprotocol/sdk@1.29.0 (declares ^1.19.9) up from 1.x to 2.x",
-      "removeWhen": "Installed @modelcontextprotocol/sdk declares a @hono/node-server range whose lowest version is outside both advisories (verify 2.0.5 is unaffected)."
+      "removeWhen": "Installed @modelcontextprotocol/sdk declares a @hono/node-server range whose lowest version is outside every advisory listed here: at least 2.1.6 on the 2.x line (GHSA-jpvv-r467-5p4w and GHSA-qv5m-9pm6-hqp3) and 1.19.18 on 1.x."
     },
     "protobufjs": {
       "pin": "^7.6.5",
@@ -472,6 +480,14 @@
       "introducedBy": ["SMI-6943"],
       "crossesMajor": null,
       "removeWhen": "It is a floor: remove when @vscode/vsce declares markdown-it 14.3.1 or higher."
+    },
+    "@tailwindcss/typography > postcss-selector-parser": {
+      "pin": "^6.1.5",
+      "reason": "@tailwindcss/typography 0.5.19 (latest 0.5.20 too) exact-pins postcss-selector-parser 6.0.10, which GHSA-rj75-hqrm-r3gf affects (<6.1.5). Scoped to typography so the 7.x copy under eslint-plugin-astro is untouched. Replaces the R1 acceptance that expired 2026-12-09 (SMI-7216, SMI-7315).",
+      "advisories": ["GHSA-rj75-hqrm-r3gf"],
+      "introducedBy": ["SMI-7315"],
+      "crossesMajor": null,
+      "removeWhen": "@tailwindcss/typography declares postcss-selector-parser 6.1.5 or higher."
     }
   },
   "acceptances": [
@@ -680,18 +696,6 @@
       "accepted": "2026-10-03",
       "expires": "2027-01-01",
       "tracking": null
-    },
-    {
-      "advisory": "GHSA-rj75-hqrm-r3gf",
-      "package": "postcss-selector-parser",
-      "severity": "moderate",
-      "scope": "dev",
-      "tier": "R1",
-      "basis": "Only the 6.0.10 copy remains affected (the 7.x copy under eslint-plugin-astro is fixed at 7.1.6). It is exact-pinned by @tailwindcss/typography (we use 0.5.19; the latest, 0.5.20, still pins 6.0.10). The advisory now lists a fixed 6.x, 6.1.5 (advisory updated 2026-10-26), so a scoped npm override under typography is the planned fix; whether it resolves and builds is verified in SMI-7216, a separate dependency change. Exposure, as assessed in the previous acceptance (SMI-7026): dev-only CSS-selector parsing at website build time (including credentialed deploy jobs) of our own stylesheets. Re-triaged 2026-11-09 (SMI-7215): renewed for 30 days by owner decision while SMI-7216 lands.",
-      "owner": "wrsmith108",
-      "accepted": "2026-11-09",
-      "expires": "2026-12-09",
-      "tracking": "SMI-7216"
     }
   ],
   "seeds": {

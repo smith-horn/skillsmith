@@ -24,13 +24,13 @@
     "@ruvector/core": "0.1.32",
     "@skillsmith/core": "^0.15.0",
     "better-sqlite3": "11.10.0",
-    "glob": "11.1.0",
-    "minimatch": "10.2.6",
+    "glob": "14.0.6",
+    "minimatch": "11.0.8",
     "zod": "4.6.7"
   },
   "devDependencies": {
     "@types/better-sqlite3": "7.6.13",
-    "tsx": "4.21.0",
+    "tsx": "4.23.15",
     "vitest": "4.1.11"
   },
   "license": "Elastic-2.0",
