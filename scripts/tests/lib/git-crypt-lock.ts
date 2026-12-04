@@ -10,7 +10,7 @@
  *
  * A file that is missing, unreadable, or not a regular file is none of those: it throws. "Could not
  * read" is never an answer about encryption (same rule as `scripts/ci/git-crypt-tree-state.mjs`,
- * whose open/read discipline this mirrors: one open, no symlink following, read to end of file).
+ * whose open/read discipline this mirrors: one open, the final path component never followed, read to end of file).
  *
  * Do not re-implement any of this in a test. Read through `readDecrypted`, wrap suites in
  * `describeDecrypted`, and import encrypted modules through `importDecrypted` (a static import of
@@ -27,14 +27,15 @@ import { describe, it } from 'vitest'
 // also checks the trailing NUL, which only differs for a synthetic fixture.
 const HEADER = Buffer.from([0x00, 0x47, 0x49, 0x54, 0x43, 0x52, 0x59, 0x50, 0x54])
 const EXPECT_LOCKED_ENV_VAR = 'SKILLSMITH_GIT_CRYPT_EXPECTED_LOCKED'
-// No symlink following (ELOOP), never blocking on a FIFO.
+// The final path component is never followed (ELOOP); a symlink in a parent directory is. Never
+// blocking on a FIFO.
 const FLAGS = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK
 
 export type EncryptedState = 'cipher' | 'plain' | 'empty'
 
 // SMI-7298 Wave 3: under vitest the runtime tripwire (vitest.encrypted-read-tripwire.ts) makes every
 // raw read of the encrypted trees throw, so this module cannot read them itself. It asks the
-// tripwire for ONE closed operation instead: `readProtected(path): Buffer` (no-follow open, regular
+// tripwire for ONE closed operation instead: `readProtected(path): Buffer` (O_NOFOLLOW open, final component only, regular
 // file check, read to the end, close; no callback, no descriptor, no stream). That channel does not
 // check the lock: THIS module does, on the bytes it gets back (readDecrypted and everything built
 // on it). Nothing here is exported, and there is no allowance to open: a test that calls the

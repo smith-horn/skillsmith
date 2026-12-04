@@ -9,17 +9,25 @@
 // not encrypted).
 //
 // The one exception is `readProtected(path): Buffer`, published on the process global below. It
-// opens the path with the no-follow flags, checks the descriptor is a regular file, reads to the end,
+// opens the path with O_NOFOLLOW, checks the descriptor is a regular file, reads to the end,
 // closes, and returns the bytes: it takes no callback and returns no descriptor, handle or stream.
-// It is the guard's private channel (scripts/tests/lib/git-crypt-lock.ts `readWhole`), not exported
-// and not documented anywhere else. IT DOES NOT CHECK THE LOCK: the guard checks lock state on the
+// The FINAL PATH COMPONENT is never followed; a symlink in a parent directory is followed (a check
+// across every component would false-fail on /tmp -> /private/tmp). It is the guard's private
+// channel (scripts/tests/lib/git-crypt-lock.ts `readWhole`) and not exported.
+// IT DOES NOT CHECK THE LOCK: the guard checks lock state on the
 // bytes it gets back. A test that deliberately calls `readProtected` from the global gets raw bytes
 // with no lock check. That is a deliberate bypass of the kind ADR-186 section 4 places out of scope
 // (like a hard link), not something this file defends against.
 //
-// Known misses (plan D-2 list; each has a fixture asserting it is NOT seen): a child process, a
-// worker_threads worker, a hard link to a protected file (the link has its own path, so it is not
-// under the protected trees), and a function captured before install (process.binding('fs')).
+// Known misses (plan D-2 list; each has a fixture asserting it is NOT seen):
+//   - a child process;
+//   - a worker_threads worker;
+//   - a hard link to a protected file (the link has its own path, so it is not under the trees);
+//   - process.binding('fs'): the internal binding is not a patched function (the
+//     miss-captured-before-install fixture covers exactly this);
+//   - a function captured before install: a --require preload in the spawned run keeps the pristine
+//     readFileSync (the miss-preload-captured-function fixture);
+//   - a symlink in a PARENT directory of a path handed to the guard (miss-guard-follows-parent-symlink).
 // Also not covered: native modules, the module loader (Check 80 covers static imports), another
 // checkout.
 import fs from 'node:fs'

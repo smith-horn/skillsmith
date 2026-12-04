@@ -60,9 +60,21 @@ export function installsTripwire(text: string): boolean {
   const sf = ts.createSourceFile('config.ts', text, ts.ScriptTarget.Latest, true)
   const shared = new Set<string>()
   const tripwireConst = new Set<string>()
+  const defineConfigLocals = new Set<string>()
   const locals = new Map<string, ts.Expression>()
   let exported: ts.Expression | undefined
   for (const st of sf.statements) {
+    if (
+      ts.isImportDeclaration(st) &&
+      ts.isStringLiteral(st.moduleSpecifier) &&
+      st.moduleSpecifier.text === 'vitest/config' &&
+      st.importClause?.namedBindings &&
+      ts.isNamedImports(st.importClause.namedBindings)
+    ) {
+      for (const e of st.importClause.namedBindings.elements) {
+        if ((e.propertyName ?? e.name).text === 'defineConfig') defineConfigLocals.add(e.name.text)
+      }
+    }
     if (
       ts.isImportDeclaration(st) &&
       ts.isStringLiteral(st.moduleSpecifier) &&
@@ -141,7 +153,19 @@ export function installsTripwire(text: string): boolean {
 
   if (!exported) return false
   let cfg = resolve(exported)
-  if (cfg && ts.isCallExpression(cfg) && cfg.arguments.length > 0) cfg = resolve(cfg.arguments[0])
+  // Only a call of the binding imported as `defineConfig` from 'vitest/config' (aliases included)
+  // is unwrapped; any other call (`discard({ ... })`) may return anything, so it is rejected.
+  if (cfg && ts.isCallExpression(cfg)) {
+    const callee = unwrap(cfg.expression)
+    if (
+      !ts.isIdentifier(callee) ||
+      !defineConfigLocals.has(callee.text) ||
+      cfg.arguments.length === 0
+    ) {
+      return false
+    }
+    cfg = resolve(cfg.arguments[0])
+  }
   if (!cfg || !ts.isObjectLiteralExpression(cfg)) return false
   let test: ts.Expression | undefined
   for (const m of cfg.properties) {
@@ -175,6 +199,16 @@ describe('every vitest config installs the encrypted-read tripwire', () => {
   const HEAD = "import { defineConfig } from 'vitest/config'\n"
   const IMPORT =
     "import { sharedTestConfig, ENCRYPTED_READ_TRIPWIRE_FILE } from './vitest.preset'\n"
+  it('CONTROL: an aliased defineConfig import from vitest/config is unwrapped', () => {
+    expect(
+      installsTripwire(
+        "import { defineConfig as dc } from 'vitest/config'\n" +
+          IMPORT +
+          'export default dc({ test: { ...sharedTestConfig } })'
+      )
+    ).toBe(true)
+  })
+
   it('CONTROL: the positives are accepted, including resolved local identifiers', () => {
     expect(
       installsTripwire(
@@ -245,6 +279,16 @@ describe('every vitest config installs the encrypted-read tripwire', () => {
       HEAD +
         IMPORT +
         'export default defineConfig({ test: { setupFiles: ["./a.ts", ENCRYPTED_READ_TRIPWIRE_FILE] } })',
+    ],
+    [
+      'an object passed through a call that is not defineConfig',
+      HEAD + IMPORT + 'export default discard({ test: { ...sharedTestConfig } })',
+    ],
+    [
+      'defineConfig from somewhere other than vitest/config',
+      "import { defineConfig } from './mine'\n" +
+        IMPORT +
+        'export default defineConfig({ test: { ...sharedTestConfig } })',
     ],
     [
       'an unused spread of sharedTestConfig in another object',

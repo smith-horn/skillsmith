@@ -71,7 +71,7 @@ export const DECLARED: Record<string, Declared> = {
   'pass-guarded-describe': P,
   'pass-guarded-importDecrypted': P,
   'pass-guard-lock-check': P,
-  'pass-guard-refuses-symlink': P,
+  'pass-guard-refuses-final-component-symlink': P,
   'pass-plaintext-file': P,
   'pass-json-file': P,
   'pass-listing-only': P,
@@ -81,6 +81,8 @@ export const DECLARED: Record<string, Declared> = {
   'miss-worker-thread': P,
   'miss-hard-link': P,
   'miss-captured-before-install': P,
+  'miss-preload-captured-function': P,
+  'miss-guard-follows-parent-symlink': P,
 }
 
 interface FileResult {
@@ -115,6 +117,13 @@ function runFixtures(args: string[]): Map<string, FileResult> {
     TRIPWIRE_TARGET_B: join(MIGRATIONS, names[1]),
     TRIPWIRE_TARGET_DIR: MIGRATIONS,
     TRIPWIRE_TARGET_NAME: names[0],
+    NODE_OPTIONS: [
+      process.env.NODE_OPTIONS,
+      '--require',
+      join(ROOT, FIXTURE_DIR, 'capture-preload.cjs'),
+    ]
+      .filter(Boolean)
+      .join(' '),
   })
   const run = spawnSync(
     process.execPath,
