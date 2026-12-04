@@ -1,10 +1,7 @@
 /**
- * SMI-7325 plan section 6, Step B: classification, snapshot parsing, token-budget
- * reservation and tree lookup for the read-only re-check of stale quarantines.
- *
- * No database access: this module reads a snapshot file (TSV) and talks to GitHub
- * only through an injected `gh api -i` exec function, so `gh` holds the credential
- * and nothing here ever sees a token. All I/O is injected (`AuditDeps`).
+ * SMI-7325 plan section 6, Step B: read-only re-check of stale quarantines (classification, snapshot
+ * parsing, token-budget reservation, tree lookup). No database access; GitHub only through an
+ * injected `gh api -i` exec, so `gh` holds the credential. All I/O is injected (`AuditDeps`).
  */
 
 import { parseSkillMdUrl } from './_shared/skill-md-fetch.ts'
@@ -58,7 +55,7 @@ const MAX_HINTS = 20
 /** Why a run stopped early; the checkpoint is written and the run can be resumed. */
 export class StopRun extends Error {
   constructor(
-    readonly reason: 'budget' | 'rate-limited' | 'no-header',
+    readonly reason: 'budget' | 'rate-limited' | 'no-header' | 'no-response',
     message: string
   ) {
     super(message)
@@ -175,6 +172,7 @@ export class Gate {
 
   /** GET one API path through `gh api -i`. Returns the final response; throws StopRun to stop. */
   async get(path: string): Promise<{ status: number; body: string } | null> {
+    let noResponse = false
     for (let attempt = 0; attempt < 2; attempt++) {
       await this.acquire()
       let res: GhResponse | null = null
@@ -196,9 +194,16 @@ export class Gate {
       if (res && (res.status === 403 || res.status === 429)) {
         throw this.halt(new StopRun('rate-limited', `HTTP ${res.status} on ${path}`))
       }
+      noResponse = res === null
       const retryable = res === null || res.status >= 500
       if (!retryable) return { status: res!.status, body: res!.body }
       if (attempt === 0) await this.sleep(RETRY_DELAY_MS)
+    }
+    // After the retry: a 5xx is an answer (row fetch-failed); NO answer (gh missing/offline) stops the run.
+    if (noResponse) {
+      throw this.halt(
+        new StopRun('no-response', `no HTTP response from gh api for ${path} after a retry`)
+      )
     }
     return null
   }
@@ -307,8 +312,7 @@ export async function classifyRow(row: SnapshotRow, gh: GitHubLookup): Promise<A
     repo_url: row.repo_url,
     skill_path: row.skill_path === '' ? null : row.skill_path,
   } as Parameters<typeof storedLocation>[0])
-  // A `tree/<a>/<b>/...` URL MAY name a slashed ref `a/b`. That only matters if the first segment
-  // does not resolve as a ref: a single-segment ref that resolves is checked normally.
+  // A `tree/<a>/<b>/...` URL may name a slashed ref `a/b`; that matters only if `a` does not resolve.
   const possibleSlashedRef = loc.ref_source === 'tree-url' && parsed !== null && parsed.dir !== ''
   const rec: AuditRecord = {
     id: row.id,
@@ -351,7 +355,6 @@ export async function classifyRow(row: SnapshotRow, gh: GitHubLookup): Promise<A
   }
 
   const missing = cls === 'path-missing-at-stored-ref' || cls === 'stored-ref-missing'
-  // Ambiguous only when the first segment's tree call 404s AND a slashed ref is possible.
   const ambiguous = possibleSlashedRef && stored.kind === 'missing'
   if (ambiguous) cls = 'ref_ambiguous'
   const out: AuditRecord = { ...rec, class: cls, ref_ambiguous: ambiguous }

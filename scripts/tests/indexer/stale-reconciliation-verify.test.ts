@@ -567,6 +567,43 @@ describe('reconcileStaleSkills — verification sweep routing (SMI-5551 item 2)'
     expect(typeof meta.op).toBe('string')
   })
 
+  // SMI-7325 plan section 5: the finding's `op` is the run's request id, so the finding on each
+  // skill, the audit row and the rollback are keyed by the same id.
+  it('uses the supplied request id as the finding op and on the audit row', async () => {
+    vi.spyOn(console, 'log').mockImplementation(() => undefined)
+    const rows = [makeRow('a', 'https://github.com/acme/gone')]
+    const { db, rpcCalls, audits } = makeDb({ selectRows: rows })
+
+    await reconcileStaleSkills(db, 7, 'req-xyz')
+
+    expect((rpcCalls[0][1] as { p_finding: { op: string } }).p_finding.op).toBe('req-xyz')
+    expect((audits[0].metadata as { op: string }).op).toBe('req-xyz')
+  })
+
+  it('a caller with no request id gets a generated op, which is logged', async () => {
+    const log = vi.spyOn(console, 'log').mockImplementation(() => undefined)
+    const rows = [makeRow('a', 'https://github.com/acme/gone')]
+    const { db, rpcCalls } = makeDb({ selectRows: rows })
+
+    await reconcileStaleSkills(db, 7)
+
+    const op = (rpcCalls[0][1] as { p_finding: { op: string } }).p_finding.op
+    expect(op.length).toBeGreaterThan(0)
+    const lines = log.mock.calls.map((c) => String(c[0]))
+    expect(lines).toContain(`[StaleDetection] no request id supplied; op=${op}`)
+  })
+
+  it('the summary line reports capped alongside returned_ids and excluded', async () => {
+    const log = vi.spyOn(console, 'log').mockImplementation(() => undefined)
+    const rows = [makeRow('a', 'https://github.com/acme/gone')]
+    const { db } = makeDb({ selectRows: rows })
+
+    await reconcileStaleSkills(db, 7, 'req-xyz')
+
+    const summary = log.mock.calls.map((c) => String(c[0])).find((l) => l.includes('returned_ids='))
+    expect(summary).toContain('returned_ids=1 excluded=0 capped=0')
+  })
+
   // T18 (SMI-7325 R3-11): an RPC error quarantines and notifies nothing, with NO fallback to
   // direct row updates (the old helper fell back, which also named the wrong ids).
   it('an RPC error: one errors entry, no skills update, no ids to notify, no audit row', async () => {
@@ -632,6 +669,8 @@ describe('SMI-5551 twin alignment — Deno sources carry the same three items', 
         'quarantineSkillsReturning( supabase, confirmedDead,'
       )
       expect(src).toContain('Stale candidate query failed')
+      expect(src).toContain('capped=${capped}')
+      expect(src).toContain('const op = requestId ?? crypto.randomUUID()')
       expect(src).toContain("fetched.kind === 'unreadable'")
       expect(src).toContain("fetched.kind === 'unavailable'")
       expect(src).not.toContain('quarantineSkillsBatch')

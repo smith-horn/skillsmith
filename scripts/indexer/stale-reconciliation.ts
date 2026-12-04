@@ -284,7 +284,8 @@ const VERIFY_BATCH = 5
  */
 export async function reconcileStaleSkills(
   supabase: SupabaseClient,
-  staleThresholdDays: number
+  staleThresholdDays: number,
+  requestId?: string
 ): Promise<StaleReconciliationResult> {
   const result: StaleReconciliationResult = {
     staleQuarantined: 0,
@@ -407,8 +408,12 @@ export async function reconcileStaleSkills(
   // guessed prefix of the input. SMI-4431: 'stale' is recorded as quarantine_reason.
   let excluded = 0
   let returnedCount = 0
+  let capped = 0
   if (confirmedDead.length > 0) {
-    const op = crypto.randomUUID()
+    // The finding's `op` is the run's request id (plan section 5), so one id ties the audit row, the
+    // finding on each skill and the rollback together. A caller without one gets a generated id, logged.
+    const op = requestId ?? crypto.randomUUID()
+    if (requestId === undefined) console.log(`[StaleDetection] no request id supplied; op=${op}`)
     const q = await quarantineSkillsReturning(
       supabase,
       confirmedDead,
@@ -419,6 +424,7 @@ export async function reconcileStaleSkills(
     // it, and there is no fallback to direct updates (SMI-7325 R3-11).
     result.errors.push(...q.errors)
     returnedCount = q.returned.length
+    capped = q.capped
     result.staleQuarantined = returnedCount
     // SMI-3347: IDs for bulk-quarantine notification.
     result.quarantinedIds = q.returned.map((r) => r.skill_id)
@@ -459,7 +465,7 @@ export async function reconcileStaleSkills(
       `${result.verifiedLive} live-refreshed, ` +
       `${result.transientSkipped} transient-skipped ` +
       `(${unreadable} unreadable, ${unavailable} unavailable), ` +
-      `returned_ids=${returnedCount} excluded=${excluded} (${result.errors.length} errors)`
+      `returned_ids=${returnedCount} excluded=${excluded} capped=${capped} (${result.errors.length} errors)`
   )
 
   return result

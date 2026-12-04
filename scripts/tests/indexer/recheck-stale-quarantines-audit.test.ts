@@ -240,6 +240,37 @@ describe('T19 recheck-stale-quarantines-audit', () => {
     expect(fs.files.get(CP)?.trim()).toBe('4')
   })
 
+  it('stops with no-response, writing no row and exiting incomplete, when gh gives no HTTP response even after the retry', async () => {
+    const calls: string[] = []
+    const dead = async (args: string[]) => {
+      calls.push(args[2])
+      return { stdout: '', code: 1 }
+    }
+    const fs = makeFs({ [IN]: tsv(manyRows(3)) })
+    const res = await runAudit(fs.deps(dead), opts())
+    expect(res.stopped?.reason).toBe('no-response')
+    expect(res.completed).toBe(false)
+    // presence: the first repo was tried and retried exactly once before the run stopped
+    expect(calls.filter((p) => p === '/repos/acme/r0')).toHaveLength(2)
+    expect(calls.length).toBeLessThanOrEqual(8) // and the run did not go on to hammer every row
+    expect(records(fs.files.get(OUT))).toEqual([]) // no row marked fetch-failed
+    expect(fs.files.get(CP)?.trim() ?? '0').toBe('0')
+  })
+
+  it('control: a 5xx IS an answer, so the row is fetch-failed and the run continues', async () => {
+    const world = makeWorld(manyRepos(3), {
+      override: (p) => (p === '/repos/acme/r1' ? 502 : undefined),
+    })
+    const fs = makeFs({ [IN]: tsv(manyRows(3)) })
+    const res = await runAudit(fs.deps(world.exec), opts())
+    expect(res.completed).toBe(true)
+    expect(records(fs.files.get(OUT)).map((r) => r.class)).toEqual([
+      'present-at-stored-ref',
+      'fetch-failed',
+      'present-at-stored-ref',
+    ])
+  })
+
   it('stops when a response lacks the rate-limit header', async () => {
     const fs = makeFs({ [IN]: tsv(manyRows(3)) })
     const bare = makeWorld(manyRepos(3), { omitHeader: true })

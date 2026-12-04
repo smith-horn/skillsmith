@@ -230,6 +230,7 @@ describe('recheck_row log lines (T10)', () => {
 
   it('a touched (clean) row writes no recheck_row line', async () => {
     const byId = await runAndParse([liveRow('ok')], { ok: 'clean' } as never)
+    expect(counters().live_touched).toBe(1) // presence: the row WAS processed (and touched)
     expect(byId.size).toBe(0)
   })
 })

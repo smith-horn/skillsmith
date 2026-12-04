@@ -241,6 +241,8 @@ export async function runRecheck(opts: {
 }): Promise<RecheckResult> {
   const { supabase, requestId, apply } = opts
   const mode: RecheckStuckRowMode = opts.stuckRowMode ?? 'off'
+  // Deferrals are written only in `apply` AND when the run itself is live (RECHECK_DRY_RUN=false).
+  const writeDeferrals = mode === 'apply' && apply
   if (opts.stuckRowModeInvalid != null) {
     console.warn(
       `[recheck] unrecognised RECHECK_STUCK_ROW_MODE ${JSON.stringify(opts.stuckRowModeInvalid)} — treating as off`
@@ -359,7 +361,7 @@ export async function runRecheck(opts: {
         processed++
         tallyRecheckOutcome(tally, r)
         if (mode === 'off') continue
-        const line = recheckRowLog(r, mode)
+        const line = recheckRowLog(r, writeDeferrals)
         if (line) console.log(JSON.stringify(line))
         const deferral = deferralFor(r)
         if (deferral) buffer.add(deferral)
@@ -367,7 +369,7 @@ export async function runRecheck(opts: {
       }
     }
   } finally {
-    if (mode === 'apply') {
+    if (writeDeferrals) {
       const rate = processed > 0 ? tally.fetchErrors / processed : 0
       flushStats = await buffer.flush(supabase, { throttled: rate > MAX_FETCH_ERROR_RATE })
     }
@@ -431,7 +433,9 @@ export async function runRecheck(opts: {
 
   // (h) Classify the audit result; a throttled recheck is a prevention OUTAGE.
   const throttled = fetchErrorRate > MAX_FETCH_ERROR_RATE
-  const eventResult: 'success' | 'partial' = tally.errors > 0 || throttled ? 'partial' : 'success'
+  // A failed deferral write is a partial run: the rows will be re-fetched next run, and nothing else says so.
+  const eventResult: 'success' | 'partial' =
+    tally.errors > 0 || flushStats.errors > 0 || throttled ? 'partial' : 'success'
   if (throttled) {
     console.warn(
       `[recheck] ${tally.fetchErrors}/${total} rows hit transient fetch errors ` +

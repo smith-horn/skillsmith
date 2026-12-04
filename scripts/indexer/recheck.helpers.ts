@@ -323,14 +323,18 @@ export async function loadPass1Keyset(
       )
     }
     const batch = (data ?? []) as unknown as StaleQuarantinedRow[]
+    let added = 0
     for (const r of batch) {
       if (seen.has(r.id)) dupRows++
       else {
         seen.add(r.id)
         rows.push(r)
+        added++
       }
     }
     if (batch.length < want) break
+    // A full page of rows already seen means the cursor did not advance; stop rather than loop forever.
+    if (added === 0) break
     const last = batch[batch.length - 1]
     afterSeen = last.last_seen_at ?? null
     afterId = last.id

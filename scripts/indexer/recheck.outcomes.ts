@@ -235,7 +235,7 @@ const SILENT_OUTCOMES: ReadonlySet<string> = new Set([
  */
 export function recheckRowLog(
   r: RowResult,
-  mode: 'shadow' | 'apply'
+  writeDeferrals: boolean
 ): Record<string, unknown> | null {
   if (SILENT_OUTCOMES.has(r.outcome)) return null
   const deferral = deferralFor(r)
@@ -248,7 +248,7 @@ export function recheckRowLog(
     http_status: r.httpStatus ?? null,
     pass,
     last_seen_at: r.row.last_seen_at ?? null,
-    action: deferral ? (mode === 'apply' ? 'defer' : 'would-defer') : 'none',
+    action: deferral ? (writeDeferrals ? 'defer' : 'would-defer') : 'none',
     ...(r.outcome === 'repo-gone' || r.outcome === 'parse-failed' ? storedLocation(r.row) : {}),
     detail: r.outcome === 'unreadable' ? unreadableDetail(r) : null,
   }

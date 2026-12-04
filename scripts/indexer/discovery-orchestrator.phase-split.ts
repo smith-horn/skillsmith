@@ -281,7 +281,8 @@ export async function runStaleReconciliationPhase(
   supabase: SupabaseClient,
   staleThresholdDays: number | undefined,
   dryRun: boolean,
-  backfillMode: boolean
+  backfillMode: boolean,
+  requestId?: string
 ): Promise<{ stale: number; staleVerification: StaleVerificationCounters; errors: string[] }> {
   if (backfillMode) {
     console.log('[Backfill] SMI-5286: skipping Phase 6 stale reconciliation (backfill mode)')
@@ -291,7 +292,7 @@ export async function runStaleReconciliationPhase(
   // maintenance passes MAINTENANCE_STALE_DEFAULT_DAYS (7), discovery passes
   // DISCOVERY_STALE_DEFAULT_DAYS (30) — instead of two inline clamps.
   const threshold = resolveStaleThresholdDays(staleThresholdDays, DISCOVERY_STALE_DEFAULT_DAYS)
-  const staleResult = await reconcileStaleSkills(supabase, threshold)
+  const staleResult = await reconcileStaleSkills(supabase, threshold, requestId)
   // SMI-3347: Notify if any author had >= 3 skills quarantined in this run.
   if (staleResult.quarantinedIds.length > 0 && !dryRun) {
     await notifyBulkQuarantine(supabase, staleResult.quarantinedIds)

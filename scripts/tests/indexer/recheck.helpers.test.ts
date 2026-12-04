@@ -247,7 +247,7 @@ function makeKeysetDb(
         .filter((r) => {
           if (seen === null) return true
           if (r.last_seen_at !== seen) return r.last_seen_at > seen
-          return afterId === null ? false : r.id > afterId
+          return r.id > (afterId ?? '') // COALESCE(p_after_id, '') in the SQL
         })
         .sort((a, b) => {
           if (a.last_seen_at !== b.last_seen_at) return a.last_seen_at < b.last_seen_at ? -1 : 1

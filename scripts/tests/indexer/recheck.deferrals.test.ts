@@ -211,6 +211,49 @@ describe('recheck_persistent_transient: a row at the 30-day cap is reported', ()
   })
 })
 
+describe('a dry-run recheck never writes deferrals, whatever the stuck-row mode', () => {
+  it('apply: false with stuckRowMode apply: no deferral RPC, row still classified and logged as would-defer', async () => {
+    stubFetchByRepo({ link: 'symlink' })
+    const log = vi.spyOn(console, 'log').mockImplementation(() => undefined)
+    const h = makeStuckDb({ rows: [liveRow('link')] })
+    await runRecheck({ ...BASE_OPTS, apply: false, supabase: h.db, stuckRowMode: 'apply' })
+
+    const names = h.rpcCalls.map(([n]) => n)
+    expect(names).not.toContain('recheck_record_deferrals') // absence
+    expect(names).not.toContain('recheck_clear_deferrals')
+    // Presence (same run): the stuck row was processed, counted and logged.
+    const c = (writeIndexerAuditLog.mock.calls[0][2] as { recheck: Record<string, unknown> })
+      .recheck
+    expect(c.unreadable).toBe(1)
+    expect(c.deferred_written).toBe(0)
+    const lines = log.mock.calls
+      .map((x) => String(x[0]))
+      .filter((l) => l.includes('"event":"recheck_row"'))
+      .map((l) => JSON.parse(l) as Record<string, unknown>)
+    expect(lines).toHaveLength(1)
+    expect(lines[0].action).toBe('would-defer') // not 'defer': nothing is written
+  })
+})
+
+describe('a failed deferral write makes the run partial', () => {
+  it('flush errors: the audit row is partial, not success', async () => {
+    stubFetchByRepo({ link1: 'symlink' })
+    const h = makeStuckDb({ rows: [liveRow('link1')], recordError: true })
+    await runRecheck({ ...BASE_OPTS, supabase: h.db, stuckRowMode: 'apply' })
+    const c = (writeIndexerAuditLog.mock.calls[0][2] as { recheck: Record<string, unknown> })
+      .recheck
+    expect(c.deferral_flush_errors).toBe(1) // presence: the failure happened
+    expect(writeIndexerAuditLog.mock.calls[0][1]).toBe('partial')
+  })
+
+  it('control: a clean apply run is success', async () => {
+    stubFetchByRepo({ link1: 'symlink' })
+    const h = makeStuckDb({ rows: [liveRow('link1')] })
+    await runRecheck({ ...BASE_OPTS, supabase: h.db, stuckRowMode: 'apply' })
+    expect(writeIndexerAuditLog.mock.calls[0][1]).toBe('success')
+  })
+})
+
 describe('T6: only the live-touch writes skills.last_seen_at', () => {
   it('a clean row is touched; the deferred row and the deferral flush write nothing to skills', async () => {
     stubFetchByRepo({ ok0: 'clean', link: 'symlink' })
@@ -281,5 +324,64 @@ describe('T7b: the buffer is flushed on every exit path', () => {
       .recheck
     expect(c.deferral_flush_errors).toBe(1)
     expect(c.deferred_written).toBe(0)
+  })
+})
+
+// ---------------------------------------------------------------------------
+// The keyset cursor and the staging plan gate (text pins: no database here)
+// ---------------------------------------------------------------------------
+
+describe('recheck_pass1_page cursor and the rehearsal plan gate', () => {
+  const norm = (t: string) => t.replace(/\s+/g, ' ').trim()
+  const migration = norm(readFileSync(MIGRATION, 'utf-8'))
+  const rehearsal = norm(
+    readFileSync(
+      resolve(REPO_ROOT, 'scripts/staging/smi-7325-recheck-deferrals-rehearsal.sql'),
+      'utf-8'
+    )
+  )
+
+  it('the cursor is one AND-ed row comparison with COALESCEd bounds, not an OR (a NULL id must not drop rows)', () => {
+    expect(migration).toContain(
+      "AND (s.last_seen_at, s.id) > (COALESCE(p_after_seen, '-infinity'::timestamptz), COALESCE(p_after_id, ''))"
+    )
+    expect(migration).not.toContain('p_after_seen IS NULL OR')
+  })
+
+  it('the rehearsal PREPAREs the page and count bodies and plans them with a generic plan', () => {
+    expect(rehearsal).toContain('PREPARE rh_page (timestamptz, timestamptz, text, integer) AS')
+    expect(rehearsal).toContain('PREPARE rh_count (timestamptz) AS')
+    expect(rehearsal).toContain('SET LOCAL plan_cache_mode = force_generic_plan')
+    expect(rehearsal).toContain('EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) EXECUTE rh_page(')
+    expect(rehearsal).toContain('EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) EXECUTE rh_count(')
+  })
+
+  it('the gate RAISES unless both plans name the index and the deferrals primary key', () => {
+    for (const where of ['first-page', 'deep-page']) {
+      expect(rehearsal).toContain(
+        `RAISE EXCEPTION 'S5 FAIL: the ${where} plan does not use idx_skills_live_last_seen_id'`
+      )
+      expect(rehearsal).toContain(
+        `RAISE EXCEPTION 'S5 FAIL: the ${where} plan does not anti-join through recheck_deferrals_pkey'`
+      )
+    }
+    expect(rehearsal).toContain(
+      "RAISE EXCEPTION 'S5 FAIL: the excluded-count plan does not use idx_skills_live_last_seen_id'"
+    )
+  })
+
+  it('the PREPAREd page body is the migration function body (the gate plans what the function runs)', () => {
+    const fnBody =
+      /recheck_pass1_page\([^)]*\)\s*RETURNS TABLE \([^)]*\) LANGUAGE sql STABLE SECURITY INVOKER SET search_path = public, pg_temp AS \$\$ (SELECT s\.id.*?) \$\$;/.exec(
+        migration
+      )
+    expect(fnBody).not.toBeNull()
+    const asPrepared = (fnBody?.[1] ?? '')
+      .replace(/p_cutoff/g, '$1')
+      .replace(/p_after_seen/g, '$2')
+      .replace(/p_after_id/g, '$3')
+      .replace(/p_limit/g, '$4')
+    const prepared = /PREPARE rh_page \([^)]*\) AS (SELECT s\.id.*?);/.exec(rehearsal)
+    expect(prepared?.[1]).toBe(asPrepared)
   })
 })

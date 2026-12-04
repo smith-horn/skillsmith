@@ -293,7 +293,14 @@ END
 $s4$;
 
 -- ---------------------------------------------------------------------------
--- 5. The R3 plan gate: 5,000 active deferrals seeded, then time and EXPLAIN the page and the count
+-- 5. The R3 plan gate: 5,000 active deferrals seeded, then PLAN the real query shapes.
+--
+-- WHY PREPARE, NOT EXPLAIN SELECT * FROM recheck_pass1_page(...): both functions carry SET search_path, so
+-- Postgres does not inline them and EXPLAIN of a call shows only "Function Scan", never the plan of the body.
+-- Each body is therefore PREPAREd below as a statement with the same parameters and planned with
+-- force_generic_plan (the plan the function itself runs, with its parameters unknown), and the gate RAISES
+-- unless the plan JSON names the index and the deferrals primary key. If a body here drifts from the migration,
+-- the gate proves nothing: re-copy it from the migration (quarantine/recheck functions section 4 and 5).
 -- ---------------------------------------------------------------------------
 INSERT INTO public.recheck_deferrals AS d (skill_id, seen_at, outcome, strikes, deferred_until)
   SELECT s.id, s.last_seen_at, 'unreadable', 1, now() + interval '1 day'
@@ -303,27 +310,78 @@ INSERT INTO public.recheck_deferrals AS d (skill_id, seen_at, outcome, strikes, 
 ON CONFLICT (skill_id) DO NOTHING;
 ANALYZE public.recheck_deferrals;
 
-\echo '--- EXPLAIN: first page (anti-join hides the 5,000 oldest rows) ---'
-EXPLAIN (ANALYZE, BUFFERS)
-  SELECT * FROM public.recheck_pass1_page(now() + interval '1 day', NULL, NULL, 1000);
+SET LOCAL plan_cache_mode = force_generic_plan;
 
-\echo '--- EXPLAIN: a page about 5,000 rows deep (keyset cursor) ---'
-EXPLAIN (ANALYZE, BUFFERS)
-  SELECT * FROM public.recheck_pass1_page(now() + interval '1 day',
-    (SELECT d.seen_at FROM public.recheck_deferrals d ORDER BY d.seen_at DESC, d.skill_id DESC LIMIT 1),
-    (SELECT d.skill_id FROM public.recheck_deferrals d ORDER BY d.seen_at DESC, d.skill_id DESC LIMIT 1), 1000);
+PREPARE rh_page (timestamptz, timestamptz, text, integer) AS
+  SELECT s.id, s.author, s.name, s.repo_url, s.skill_path, s.quarantine_reason, s.security_findings,
+         s.quarantined, s.last_seen_at
+  FROM public.skills s
+  WHERE NOT s.quarantined
+    AND s.last_seen_at < $1
+    AND s.repo_url ILIKE 'https://github.com/%'
+    AND (s.last_seen_at, s.id) > (COALESCE($2, '-infinity'::timestamptz), COALESCE($3, ''))
+    AND NOT EXISTS (
+      SELECT 1 FROM public.recheck_deferrals d
+      WHERE d.skill_id = s.id AND d.seen_at = s.last_seen_at AND d.deferred_until > now()
+    )
+  ORDER BY s.last_seen_at, s.id
+  LIMIT least($4, 1000);
 
-\echo '--- EXPLAIN: recheck_excluded_count ---'
-EXPLAIN (ANALYZE, BUFFERS) SELECT public.recheck_excluded_count(now() + interval '1 day');
+PREPARE rh_count (timestamptz) AS
+  SELECT count(*)::integer
+  FROM public.recheck_deferrals d
+  JOIN public.skills s ON s.id = d.skill_id
+  WHERE NOT s.quarantined
+    AND s.last_seen_at < $1
+    AND s.repo_url ILIKE 'https://github.com/%'
+    AND d.seen_at = s.last_seen_at
+    AND d.deferred_until > now();
 
 DO $s5$
-DECLARE t0 timestamptz; t1 timestamptz; v_n integer;
+DECLARE
+  v_plan   text;
+  v_seen   timestamptz;
+  v_id     text;
+  v_cut    text := quote_literal((now() + interval '1 day')::text) || '::timestamptz';
+  t0       timestamptz;
+  t1       timestamptz;
 BEGIN
+  -- First page: the anti-join hides the 5,000 oldest rows.
+  EXECUTE 'EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) EXECUTE rh_page(' || v_cut || ', NULL, NULL, 1000)' INTO v_plan;
+  RAISE NOTICE 'S5 first-page plan: %', v_plan;
+  IF position('idx_skills_live_last_seen_id' IN v_plan) = 0 THEN
+    RAISE EXCEPTION 'S5 FAIL: the first-page plan does not use idx_skills_live_last_seen_id';
+  END IF;
+  IF position('recheck_deferrals_pkey' IN v_plan) = 0 THEN
+    RAISE EXCEPTION 'S5 FAIL: the first-page plan does not anti-join through recheck_deferrals_pkey';
+  END IF;
+
+  -- A page about 5,000 rows deep: the keyset cursor sits on the last seeded deferral. EXECUTE parameters
+  -- cannot be subqueries, so the cursor values are read into variables and formatted into the statement.
+  SELECT d.seen_at, d.skill_id INTO v_seen, v_id FROM public.recheck_deferrals d ORDER BY d.seen_at DESC, d.skill_id DESC LIMIT 1;
+  EXECUTE format('EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) EXECUTE rh_page(%s, %L::timestamptz, %L, 1000)', v_cut, v_seen, v_id) INTO v_plan;
+  RAISE NOTICE 'S5 deep-page plan: %', v_plan;
+  IF position('idx_skills_live_last_seen_id' IN v_plan) = 0 THEN
+    RAISE EXCEPTION 'S5 FAIL: the deep-page plan does not use idx_skills_live_last_seen_id';
+  END IF;
+  IF position('recheck_deferrals_pkey' IN v_plan) = 0 THEN
+    RAISE EXCEPTION 'S5 FAIL: the deep-page plan does not anti-join through recheck_deferrals_pkey';
+  END IF;
+
+  -- The excluded count: at least the new index (and a human reads the printed plan for the join).
+  EXECUTE 'EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) EXECUTE rh_count(' || v_cut || ')' INTO v_plan;
+  RAISE NOTICE 'S5 count plan: %', v_plan;
+  IF position('idx_skills_live_last_seen_id' IN v_plan) = 0 THEN
+    RAISE EXCEPTION 'S5 FAIL: the excluded-count plan does not use idx_skills_live_last_seen_id';
+  END IF;
+
+  -- And the functions themselves finish inside PostgREST's 8 s.
   t0 := clock_timestamp();
-  SELECT count(*) INTO v_n FROM public.recheck_pass1_page(now() + interval '1 day', NULL, NULL, 1000);
+  PERFORM count(*) FROM public.recheck_pass1_page(now() + interval '1 day', NULL, NULL, 1000);
+  PERFORM public.recheck_excluded_count(now() + interval '1 day');
   t1 := clock_timestamp();
-  IF t1 - t0 > interval '8 seconds' THEN RAISE EXCEPTION 'S5 FAIL: first page took %', t1 - t0; END IF;
-  RAISE NOTICE 'S5 PASS: first page (% rows) in % with 5,000 deferrals seeded', v_n, t1 - t0;
+  IF t1 - t0 > interval '8 seconds' THEN RAISE EXCEPTION 'S5 FAIL: page + count took %', t1 - t0; END IF;
+  RAISE NOTICE 'S5 PASS: both plans use the index and the deferrals primary key; page + count in % with 5,000 deferrals seeded', t1 - t0;
 END
 $s5$;
 
