@@ -306,6 +306,12 @@ export interface RowResult {
   row: StaleQuarantinedRow
   outcome: StaleOutcome
   score?: number
+  /** SMI-7325: the HTTP status behind a fetch-derived outcome (404, 451, 403, 200, 0 = network). */
+  httpStatus?: number
+  /** SMI-7325: for 'unreadable', which kind of non-file answer (symlink, submodule, dir, ...). */
+  reason?: string
+  /** SMI-7325: for 'unreadable', the symlink target or submodule url GitHub reported. */
+  detail?: string
 }
 
 export interface SweepCounts {
@@ -320,6 +326,10 @@ export interface SweepCounts {
   errors: number
   /** SMI-6020: rows whose root or sibling scan hit the multiline iteration ceiling. */
   scanIncomplete: number
+  /** SMI-7325: rows whose path is a symlink/submodule/dir/too-large file. Left untouched. */
+  unreadable: number
+  /** SMI-7325: rows GitHub answered 451 for. Left untouched. */
+  unavailable: number
 }
 
 /** Above this fraction of transient fetch errors the run is throttled; repo-gone counts unreliable. */
@@ -360,6 +370,8 @@ export function reportSweepSummary(
       `  fetch-error:     ${counts.fetchErrors}\n` +
       `  cas-skipped:     ${counts.casSkipped}\n` +
       `  scan-incomplete: ${counts.scanIncomplete}\n` +
+      `  unreadable:      ${counts.unreadable}\n` +
+      `  unavailable:     ${counts.unavailable}\n` +
       `  errors:          ${counts.errors}\n`
   )
 
@@ -373,4 +385,76 @@ export function reportSweepSummary(
     )
   }
   if (!apply) console.log('Dry-run only — re-run with --apply to perform writes.\n')
+}
+
+/**
+ * Fold one processRow result into the sweep counts and listings. Returns false
+ * when the outcome has no case (the caller warns): extracted from `runSweep`'s
+ * switch so a test can walk every outcome (SMI-7325 T8). Console text is
+ * byte-identical to the pre-extraction inline version.
+ */
+export function tallySweepOutcome(
+  counts: SweepCounts,
+  keptRows: RowResult[],
+  goneRows: RowResult[],
+  r: RowResult
+): boolean {
+  const tag = `${r.row.author}/${r.row.name}`
+  switch (r.outcome) {
+    case 'cleared':
+      counts.cleared++
+      console.log(`  CLEAR  ${tag} (score ${r.score})`)
+      return true
+    case 'sibling-recovered': // SMI-5437 W2: sibling rescan clean
+      counts.cleared++
+      console.log(`  CLEAR  ${tag} [sibling-clean] (score ${r.score})`)
+      return true
+    case 'sibling-requarantined': // SMI-5437 W2: sibling still/newly malicious
+      keptRows.push(r)
+      console.warn(`  KEEP   ${tag} — sibling malicious`)
+      return true
+    case 'live-touched':
+      counts.liveTouched++
+      return true
+    case 'kept-security':
+      counts.keptSecurity++
+      keptRows.push(r)
+      return true
+    case 'repo-gone':
+      counts.repoGone++
+      goneRows.push(r)
+      return true
+    case 'parse-failed':
+      counts.parseFailed++
+      goneRows.push(r)
+      return true
+    case 'fetch-error':
+      counts.fetchErrors++
+      return true
+    case 'unreadable': // SMI-7325: left untouched; not a fetch error and not "gone"
+      counts.unreadable++
+      return true
+    case 'unavailable': // SMI-7325: 451, left untouched
+      counts.unavailable++
+      return true
+    case 'cas-skipped':
+      counts.casSkipped++
+      return true
+    case 'scan-incomplete':
+      // SMI-6020: root or sibling scan hit the multiline iteration ceiling —
+      // counted separately, never folded into fetchErrors (see MAX_FETCH_ERROR_RATE).
+      counts.scanIncomplete++
+      console.warn(`  WARN   ${tag} — scan incomplete (multiline iteration ceiling)`)
+      return true
+    case 'error':
+      counts.errors++
+      console.error(`  ERROR  ${tag} — left quarantined (DB update failed)`)
+      return true
+    default:
+      // 'requarantined' and 'deferred-cap' can't arise in runSweep (loadCandidates filters
+      // quarantined=true and no clear budget is passed); guard so a future filter change can
+      // never silently drop an outcome.
+      console.warn(`  WARN   ${tag} — unhandled outcome ${r.outcome}`)
+      return false
+  }
 }

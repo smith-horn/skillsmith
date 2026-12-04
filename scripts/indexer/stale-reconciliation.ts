@@ -28,7 +28,11 @@
  */
 
 import type { SupabaseClient } from '@supabase/supabase-js'
-import { quarantineSkillsBatch, FINDING_STALE } from './_shared/quarantine.ts'
+import { FINDING_STALE } from './_shared/quarantine.ts'
+import {
+  quarantineSkillsReturning,
+  type QuarantineReturningRow,
+} from './_shared/quarantine-returning.ts'
 import { buildGitHubHeaders } from './_shared/github-auth.ts'
 import { parseSkillMdUrl, fetchSkillMd } from './_shared/skill-md-fetch.ts'
 import {
@@ -154,6 +158,8 @@ export interface StaleCandidateRow {
 export type StaleVerifyOutcome =
   | 'confirmed-dead' // unparseable repo_url or SKILL.md 404 → quarantine 'stale'
   | 'transient' // rate limit / 5xx / network — row untouched, retried next cycle
+  | 'unreadable' // SMI-7325: symlink/submodule/dir/too-large — row untouched (counted as transient-skipped)
+  | 'unavailable' // SMI-7325: HTTP 451 — row untouched (counted as transient-skipped)
   | 'live-refreshed' // live + clean scan → last_seen_at refreshed
   | 'malicious-quarantined' // live but scanner fails → quarantined with real finding
   | 'cas-skipped' // live-touch CAS lost (row quarantined/removed concurrently)
@@ -177,8 +183,8 @@ export type StaleVerifyOutcome =
  *    `content_hash`/`security_score`/`last_scanned_at` like the
  *    revalidate-stale-quarantines live-touch branch (SMI-5849/SMI-5866).
  *
- * 'confirmed-dead' performs NO write — the caller batches those through
- * `quarantineSkillsBatch(..., FINDING_STALE, 'stale')` exactly as before.
+ * 'confirmed-dead' performs NO write — the caller sends those through
+ * `quarantineSkillsReturning(..., FINDING_STALE, 'stale')` (SMI-7325 F6).
  * A transient fetch error NEVER results in a write (see skill-md-fetch.ts:
  * a rate-limit blip must not feed a live skill into destructive quarantine).
  */
@@ -194,6 +200,11 @@ export async function verifyAndReconcileStaleSkill(
   // Step 2: fetch SKILL.md directly from GitHub.
   const fetched = await fetchSkillMd(parsed, headers)
   if (fetched.kind === 'transient') return 'transient'
+  // SMI-7325: deterministic non-content answers are NOT proof the skill is gone.
+  // The sweep keeps its existing rule (only a 404 / unparseable URL quarantines), so
+  // these take the same no-write skip a transient does; they are only counted apart.
+  if (fetched.kind === 'unreadable') return 'unreadable'
+  if (fetched.kind === 'unavailable') return 'unavailable'
   if (fetched.kind === 'not-found') return 'confirmed-dead'
 
   // Step 3: scan the live content.
@@ -310,6 +321,9 @@ export async function reconcileStaleSkills(
 
   if (staleError) {
     console.error('[StaleDetection] Failed to query stale skills:', staleError.message)
+    // SMI-7325 F1: surface the failure. A silent return reported `success` for every
+    // sweep that timed out, so maintenance never reached 'partial'.
+    result.errors.push(`Stale candidate query failed: ${staleError.message}`)
     return result
   }
 
@@ -333,9 +347,11 @@ export async function reconcileStaleSkills(
   }
 
   const rows = staleSkills as StaleCandidateRow[]
-  const confirmedDeadIds: string[] = []
+  const confirmedDead: QuarantineReturningRow[] = []
   const maliciousIds: string[] = []
   let errorRows = 0
+  let unreadable = 0
+  let unavailable = 0
 
   for (let i = 0; i < rows.length; i += VERIFY_BATCH) {
     const batch = rows.slice(i, i + VERIFY_BATCH)
@@ -348,10 +364,21 @@ export async function reconcileStaleSkills(
     for (const { row, outcome } of outcomes) {
       switch (outcome) {
         case 'confirmed-dead':
-          confirmedDeadIds.push(row.id)
+          // last_seen_at is always set here (the candidate query filters `.lt()`); a null
+          // would make the RPC's seen_at check raise for the whole chunk, so it is an error row.
+          if (row.last_seen_at === null) errorRows++
+          else confirmedDead.push({ id: row.id, seen_at: row.last_seen_at })
           break
         case 'transient':
           result.transientSkipped++
+          break
+        case 'unreadable':
+          result.transientSkipped++
+          unreadable++
+          break
+        case 'unavailable':
+          result.transientSkipped++
+          unavailable++
           break
         case 'live-refreshed':
           result.verifiedLive++
@@ -374,23 +401,51 @@ export async function reconcileStaleSkills(
     result.errors.push(`Stale verification had ${errorRows} row write failures`)
   }
 
-  // Quarantine ONLY the directly-verified dead rows, with the same shared
-  // batch helper + 'stale' reason as before (RPC + fallback).
-  // SMI-4431: pass 'stale' so quarantine_reason is recorded on every
-  // stale-quarantined skill.
-  if (confirmedDeadIds.length > 0) {
-    const { quarantined, errors: batchErrors } = await quarantineSkillsBatch(
+  // Quarantine ONLY the directly-verified dead rows through the id-returning RPC
+  // (SMI-7325 F6): the RPC skips a row that is already quarantined or was re-sighted
+  // since load, so the notified/audited ids are exactly the ids it returned, never a
+  // guessed prefix of the input. SMI-4431: 'stale' is recorded as quarantine_reason.
+  let excluded = 0
+  let returnedCount = 0
+  if (confirmedDead.length > 0) {
+    const op = crypto.randomUUID()
+    const q = await quarantineSkillsReturning(
       supabase,
-      confirmedDeadIds,
-      FINDING_STALE,
+      confirmedDead,
+      { ...FINDING_STALE, op },
       'stale'
     )
-    if (batchErrors > 0) {
-      result.errors.push(`Stale skill quarantine had ${batchErrors} batch failures`)
+    // On an RPC error nothing was quarantined by the failed call, nothing is notified for
+    // it, and there is no fallback to direct updates (SMI-7325 R3-11).
+    result.errors.push(...q.errors)
+    returnedCount = q.returned.length
+    result.staleQuarantined = returnedCount
+    // SMI-3347: IDs for bulk-quarantine notification.
+    result.quarantinedIds = q.returned.map((r) => r.skill_id)
+    excluded = q.errors.length > 0 ? 0 : confirmedDead.length - returnedCount - q.capped
+    if (q.returned.length > 0) {
+      // Rollback record: the reason each row held BEFORE the update, keyed by `op`.
+      const { error: auditErr } = await supabase.from('audit_logs').insert({
+        event_type: 'quarantine:stale_sweep',
+        actor: 'system',
+        resource: 'skills',
+        action: 'stale_sweep_quarantine',
+        result: 'success',
+        metadata: {
+          smi: 'SMI-7325',
+          op,
+          reason: 'stale',
+          input: confirmedDead.length,
+          capped: q.capped,
+          excluded,
+          returned: q.returned,
+        },
+      })
+      if (auditErr) {
+        console.error(`[StaleDetection] Failed to write the sweep audit row: ${auditErr.message}`)
+        result.errors.push(`Stale sweep audit write failed: ${auditErr.message}`)
+      }
     }
-    result.staleQuarantined = quarantined
-    // SMI-3347: Store quarantined IDs for bulk-quarantine notification
-    result.quarantinedIds = confirmedDeadIds.slice(0, quarantined)
   }
 
   // Malicious quarantines already wrote row-by-row; include them in the
@@ -402,7 +457,9 @@ export async function reconcileStaleSkills(
       `${result.staleQuarantined} confirmed-dead quarantined, ` +
       `${result.maliciousQuarantined} malicious-quarantined, ` +
       `${result.verifiedLive} live-refreshed, ` +
-      `${result.transientSkipped} transient-skipped (${result.errors.length} errors)`
+      `${result.transientSkipped} transient-skipped ` +
+      `(${unreadable} unreadable, ${unavailable} unavailable), ` +
+      `returned_ids=${returnedCount} excluded=${excluded} (${result.errors.length} errors)`
   )
 
   return result

@@ -1,0 +1,285 @@
+/**
+ * SMI-7325 T4-T7b: the deferral state recheck writes for live rows it cannot refresh.
+ *
+ *  T4   backoff and reset: a reference model of recheck_record_deferrals' strike transition, plus text
+ *       pins on the migration (no database here; scripts/staging/smi-7325-recheck-deferrals-rehearsal.sql
+ *       executes the real function on staging).
+ *  T5   a throttled run records no transient deferral; deterministic ones are still recorded.
+ *  T6   the deferral flush never writes skills.last_seen_at: only the live-touch does.
+ *  T7   a refreshed row's deferral is cleared.
+ *  T7b  the buffer is flushed on every exit path, including a throw mid-run.
+ */
+
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
+import { readFileSync } from 'node:fs'
+import { dirname, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { runRecheck } from '../../indexer/recheck.ts'
+import { BASE_OPTS } from './recheck.test-helpers.ts'
+import { liveRow, makeStuckDb, stubFetchByRepo } from './recheck.stuck-rows.test-helpers.ts'
+
+const writeIndexerAuditLog = vi.fn<(...a: unknown[]) => Promise<undefined>>(async () => undefined)
+vi.mock('../../indexer/indexer-audit-log.ts', () => ({
+  writeIndexerAuditLog: (...args: unknown[]) => writeIndexerAuditLog(...args),
+}))
+vi.mock('../../indexer/_shared/github-auth.ts', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../indexer/_shared/github-auth.ts')>()
+  return { ...actual, buildGitHubHeaders: vi.fn(async () => ({})) }
+})
+
+const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../../..')
+const MIGRATION = resolve(
+  REPO_ROOT,
+  'supabase/migrations/20261204000000_smi7325_recheck_deferrals.sql'
+)
+
+beforeEach(() => {
+  writeIndexerAuditLog.mockClear()
+  vi.spyOn(console, 'error').mockImplementation(() => undefined)
+  vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+  vi.spyOn(console, 'log').mockImplementation(() => undefined)
+})
+afterEach(() => vi.restoreAllMocks())
+
+// ---------------------------------------------------------------------------
+// T4: backoff and reset
+// ---------------------------------------------------------------------------
+
+interface Deferral {
+  seen_at: string
+  outcome: string
+  strikes: number
+}
+
+/** The reference model of the strike transition in recheck_record_deferrals (plan section 3). */
+function record(prev: Deferral | undefined, incoming: { seen_at: string; outcome: string }) {
+  const strikes =
+    !prev || prev.seen_at !== incoming.seen_at || prev.outcome !== incoming.outcome
+      ? 1
+      : prev.strikes + 1
+  const days = Math.min(2 ** Math.min(strikes - 1, 10), 30)
+  return { next: { ...incoming, strikes } as Deferral, days }
+}
+
+describe('T4: strikes, reset and backoff', () => {
+  it('same seen_at and outcome back off 1, 2, 4, 8, 16, 30, 30 days', () => {
+    let d: Deferral | undefined
+    const days: number[] = []
+    for (let i = 0; i < 7; i++) {
+      const r = record(d, { seen_at: 't0', outcome: 'unreadable' })
+      d = r.next
+      days.push(r.days)
+    }
+    expect(days).toEqual([1, 2, 4, 8, 16, 30, 30])
+  })
+
+  it('a re-sighted row (changed seen_at) at strike 4 restarts at strike 1, one day', () => {
+    let d: Deferral | undefined
+    for (let i = 0; i < 4; i++) d = record(d, { seen_at: 't0', outcome: 'unreadable' }).next
+    expect(d?.strikes).toBe(4)
+    const r = record(d, { seen_at: 't1', outcome: 'unreadable' })
+    expect(r.next.strikes).toBe(1)
+    expect(r.days).toBe(1)
+  })
+
+  it('a changed outcome restarts at strike 1', () => {
+    let d: Deferral | undefined
+    for (let i = 0; i < 4; i++) d = record(d, { seen_at: 't0', outcome: 'unreadable' }).next
+    expect(record(d, { seen_at: 't0', outcome: 'unavailable' }).next.strikes).toBe(1)
+  })
+
+  describe('the migration implements that transition', () => {
+    const sql = readFileSync(MIGRATION, 'utf-8').replace(/\s+/g, ' ')
+
+    it('both uses of the strike CASE reset on a changed seen_at OR a changed outcome', () => {
+      const cases = sql.match(/CASE WHEN [^]*?THEN 1 ELSE d\.strikes \+ 1 END/g) ?? []
+      // strikes = CASE ..., and the CASE inside deferred_until's exponent.
+      expect(cases).toHaveLength(2)
+      for (const c of cases) {
+        expect(c).toContain('d.seen_at IS DISTINCT FROM EXCLUDED.seen_at')
+        expect(c).toContain('d.outcome IS DISTINCT FROM EXCLUDED.outcome')
+      }
+    })
+
+    it('backoff is least(2^(strikes-1), 30) days with an overflow-safe exponent', () => {
+      expect(sql).toContain('least(power(2, least(')
+      expect(sql).toContain('- 1, 10))::int, 30))')
+    })
+
+    it('returns (skill_id, strikes) for every row written, so the caller can see the strike count', () => {
+      expect(sql).toContain('RETURNS TABLE (skill_id text, strikes integer)')
+      expect(sql).toContain('RETURNING d.skill_id AS sid, d.strikes AS stk')
+      expect(sql).toContain('SELECT ins.sid, ins.stk FROM ins')
+    })
+
+    it('a new row starts at strike 1 with a one-day deferral', () => {
+      expect(sql).toContain('now() + make_interval(days => 1)')
+    })
+  })
+})
+
+// ---------------------------------------------------------------------------
+// T5-T7b: the run's use of the buffer
+// ---------------------------------------------------------------------------
+
+function recordedRows(
+  h: ReturnType<typeof makeStuckDb>
+): Array<{ skill_id: string; outcome: string }> {
+  return h.rpcCalls
+    .filter(([n]) => n === 'recheck_record_deferrals')
+    .flatMap(([, p]) => p.p_rows as Array<{ skill_id: string; outcome: string }>)
+}
+
+const cleanRows = (n: number) => Array.from({ length: n }, (_, i) => liveRow(`ok${i}`))
+const cleanSpecs = (n: number) =>
+  Object.fromEntries(Array.from({ length: n }, (_, i) => [`ok${i}`, 'clean' as const]))
+
+describe('T5: a throttled run records no transient deferral', () => {
+  it('1 transient in 5 rows (20% > 10%): only the deterministic row is recorded', async () => {
+    stubFetchByRepo({ link: 'symlink', flaky: '503', ...cleanSpecs(3) })
+    const h = makeStuckDb({ rows: [liveRow('link'), liveRow('flaky'), ...cleanRows(3)] })
+    await runRecheck({ ...BASE_OPTS, supabase: h.db, stuckRowMode: 'apply' })
+
+    expect(recordedRows(h).map((r) => `${r.skill_id}:${r.outcome}`)).toEqual(['id-link:unreadable'])
+    const c = (writeIndexerAuditLog.mock.calls[0][2] as { recheck: Record<string, unknown> })
+      .recheck
+    expect(c.deferral_writes_skipped_throttled).toBe(1)
+    expect(c.fetch_error_rate).toBeGreaterThan(0.1)
+  })
+
+  it('control: 1 transient in 20 rows (5%) IS recorded alongside the deterministic row', async () => {
+    stubFetchByRepo({ link: 'symlink', flaky: '503', ...cleanSpecs(18) })
+    const h = makeStuckDb({ rows: [liveRow('link'), liveRow('flaky'), ...cleanRows(18)] })
+    await runRecheck({ ...BASE_OPTS, supabase: h.db, stuckRowMode: 'apply' })
+
+    expect(
+      recordedRows(h)
+        .map((r) => `${r.skill_id}:${r.outcome}`)
+        .sort()
+    ).toEqual(['id-flaky:transient', 'id-link:unreadable'])
+    const c = (writeIndexerAuditLog.mock.calls[0][2] as { recheck: Record<string, unknown> })
+      .recheck
+    expect(c.deferral_writes_skipped_throttled).toBe(0)
+  })
+})
+
+describe('recheck_persistent_transient: a row at the 30-day cap is reported', () => {
+  const persistentLines = (warn: { mock: { calls: unknown[][] } }) =>
+    warn.mock.calls
+      .map((c) => String(c[0]))
+      .filter((l) => l.includes('"event":"recheck_persistent_transient"'))
+      .map((l) => JSON.parse(l) as { id: string; strikes: number; outcome: string })
+
+  it('warns for strikes >= 6 only, naming the row, its outcome and its strikes', async () => {
+    stubFetchByRepo({ link5: 'symlink', link6: 'symlink', link9: 'legal451' })
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    const h = makeStuckDb({
+      rows: [liveRow('link5'), liveRow('link6'), liveRow('link9')],
+      strikesFor: { 'id-link5': 5, 'id-link6': 6, 'id-link9': 9 },
+    })
+    await runRecheck({ ...BASE_OPTS, supabase: h.db, stuckRowMode: 'apply' })
+
+    expect(recordedRows(h)).toHaveLength(3) // presence: all three were written
+    expect(persistentLines(warn)).toEqual([
+      {
+        event: 'recheck_persistent_transient',
+        id: 'id-link6',
+        outcome: 'unreadable',
+        reason: 'symlink',
+        strikes: 6,
+      },
+      {
+        event: 'recheck_persistent_transient',
+        id: 'id-link9',
+        outcome: 'unavailable',
+        reason: null,
+        strikes: 9,
+      },
+    ])
+    const c = (writeIndexerAuditLog.mock.calls[0][2] as { recheck: Record<string, unknown> })
+      .recheck
+    expect(c.deferred_written).toBe(3)
+  })
+
+  it('shadow writes nothing, so it warns about nothing', async () => {
+    stubFetchByRepo({ link6: 'symlink' })
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    const h = makeStuckDb({ rows: [liveRow('link6')], strikesFor: { 'id-link6': 6 } })
+    await runRecheck({ ...BASE_OPTS, supabase: h.db, stuckRowMode: 'shadow' })
+    expect(h.applied).toEqual([]) // the run did process the row
+    expect(persistentLines(warn)).toEqual([])
+  })
+})
+
+describe('T6: only the live-touch writes skills.last_seen_at', () => {
+  it('a clean row is touched; the deferred row and the deferral flush write nothing to skills', async () => {
+    stubFetchByRepo({ ok0: 'clean', link: 'symlink' })
+    const h = makeStuckDb({ rows: [liveRow('ok0'), liveRow('link')] })
+    const before = h.state.get('id-link')?.last_seen_at
+    await runRecheck({ ...BASE_OPTS, supabase: h.db, stuckRowMode: 'apply' })
+
+    // Presence: the live-touch ran and wrote last_seen_at for the clean row.
+    expect(h.applied.map((w) => w.id)).toEqual(['id-ok0'])
+    expect(h.applied[0].payload).toHaveProperty('last_seen_at')
+    // Absence: nothing else wrote skills, and the deferred row's last_seen_at is unchanged.
+    expect(h.updateAttempts).toBe(1)
+    expect(h.state.get('id-link')?.last_seen_at).toBe(before)
+    // Presence (same run): the deferral for the symlink row WAS recorded.
+    expect(recordedRows(h).map((r) => r.skill_id)).toEqual(['id-link'])
+  })
+})
+
+describe('T7: a refreshed row has its deferral cleared', () => {
+  it('apply: recheck_clear_deferrals receives the touched id and only it', async () => {
+    stubFetchByRepo({ ok0: 'clean', link: 'symlink' })
+    const h = makeStuckDb({ rows: [liveRow('ok0'), liveRow('link')] })
+    await runRecheck({ ...BASE_OPTS, supabase: h.db, stuckRowMode: 'apply' })
+    const clears = h.rpcCalls.filter(([n]) => n === 'recheck_clear_deferrals')
+    expect(clears).toHaveLength(1)
+    expect(clears[0][1]).toEqual({ p_ids: ['id-ok0'] })
+  })
+
+  it('shadow: nothing is cleared (and nothing recorded)', async () => {
+    stubFetchByRepo({ ok0: 'clean', link: 'symlink' })
+    const h = makeStuckDb({ rows: [liveRow('ok0'), liveRow('link')] })
+    await runRecheck({ ...BASE_OPTS, supabase: h.db, stuckRowMode: 'shadow' })
+    expect(h.applied.map((w) => w.id)).toEqual(['id-ok0']) // presence: the run processed rows
+    const names = h.rpcCalls.map(([n]) => n)
+    expect(names).not.toContain('recheck_clear_deferrals')
+    expect(names).not.toContain('recheck_record_deferrals')
+  })
+})
+
+describe('T7b: the buffer is flushed on every exit path', () => {
+  it('a throw mid-run still records the deferrals learned before it', async () => {
+    stubFetchByRepo({ link1: 'symlink', link2: 'symlink', zboom: 'clean' })
+    // batch 1: link1 and link2 are processed and buffered before the third row's write throws.
+    const h = makeStuckDb({
+      rows: [liveRow('link1'), liveRow('link2'), liveRow('zboom')],
+      throwOnUpdateFor: 'id-zboom',
+    })
+
+    await expect(
+      runRecheck({ ...BASE_OPTS, batch: 1, supabase: h.db, stuckRowMode: 'apply' })
+    ).rejects.toThrow('forced update failure')
+
+    expect(recordedRows(h).map((r) => r.skill_id)).toEqual(['id-link1', 'id-link2'])
+  })
+
+  it('a normal run records them too', async () => {
+    stubFetchByRepo({ link1: 'symlink' })
+    const h = makeStuckDb({ rows: [liveRow('link1')] })
+    await runRecheck({ ...BASE_OPTS, supabase: h.db, stuckRowMode: 'apply' })
+    expect(recordedRows(h).map((r) => r.skill_id)).toEqual(['id-link1'])
+  })
+
+  it('a failed flush is counted, never thrown', async () => {
+    stubFetchByRepo({ link1: 'symlink' })
+    const h = makeStuckDb({ rows: [liveRow('link1')], recordError: true })
+    await runRecheck({ ...BASE_OPTS, supabase: h.db, stuckRowMode: 'apply' })
+    const c = (writeIndexerAuditLog.mock.calls[0][2] as { recheck: Record<string, unknown> })
+      .recheck
+    expect(c.deferral_flush_errors).toBe(1)
+    expect(c.deferred_written).toBe(0)
+  })
+})

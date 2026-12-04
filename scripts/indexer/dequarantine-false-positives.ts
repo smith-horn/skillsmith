@@ -116,6 +116,11 @@ export async function processRow(
     // Rate-limited / network / 5xx — never re-tag; a later re-run retries.
     return { row, outcome: 'fetch-failed' }
   }
+  // SMI-7325: symlink/submodule/dir/too-large/451 are not content and not a deletion either —
+  // same no-write skip a transient takes (they were `transient` before the split).
+  if (fetched.kind === 'unreadable' || fetched.kind === 'unavailable') {
+    return { row, outcome: 'fetch-failed' }
+  }
   if (fetched.kind === 'not-found') {
     // SKILL.md returned 404: repo deleted, renamed, or path drifted. Re-tag with
     // a `Repository`-prefixed reason so `purge-dead-quarantines` picks it up via

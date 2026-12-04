@@ -8,7 +8,7 @@
  */
 
 import { describe, it, expect, beforeEach, afterEach } from 'vitest'
-import { parseEnv } from '../../indexer/parse-env.ts'
+import { parseEnv, parseStuckRowMode } from '../../indexer/parse-env.ts'
 
 const baseEnv = (): NodeJS.ProcessEnv => ({
   SUPABASE_URL: 'https://example.supabase.co',
@@ -37,6 +37,7 @@ describe('parseEnv', () => {
       'DEQUARANTINE_DRY_RUN',
       'PURGE_DRY_RUN',
       'PURGE_LIMIT',
+      'RECHECK_STUCK_ROW_MODE',
     ]) {
       delete process.env[k]
     }
@@ -245,5 +246,48 @@ describe('parseEnv', () => {
       process.env.PURGE_LIMIT = bad
       expect(() => parseEnv(), `${JSON.stringify(bad)} should throw`).toThrow(/PURGE_LIMIT/)
     }
+  })
+
+  // SMI-7325 T14: RECHECK_STUCK_ROW_MODE. Unset = shadow, exact values, anything else = off + invalid.
+  describe('RECHECK_STUCK_ROW_MODE', () => {
+    it('unset or empty means shadow, with nothing invalid', () => {
+      expect(parseEnv()).toMatchObject({
+        RECHECK_STUCK_ROW_MODE: 'shadow',
+        RECHECK_STUCK_ROW_MODE_INVALID: null,
+      })
+      process.env.RECHECK_STUCK_ROW_MODE = ''
+      expect(parseEnv().RECHECK_STUCK_ROW_MODE).toBe('shadow')
+    })
+
+    it.each(['off', 'shadow', 'apply'])('the exact value %s is honoured', (mode) => {
+      process.env.RECHECK_STUCK_ROW_MODE = mode
+      expect(parseEnv()).toMatchObject({
+        RECHECK_STUCK_ROW_MODE: mode,
+        RECHECK_STUCK_ROW_MODE_INVALID: null,
+      })
+    })
+
+    it('surrounding whitespace is trimmed', () => {
+      process.env.RECHECK_STUCK_ROW_MODE = '  apply \n'
+      expect(parseEnv().RECHECK_STUCK_ROW_MODE).toBe('apply')
+    })
+
+    // Case variants are NOT accepted: this variable gates a new kind of write, and a value that is
+    // not exactly a mode name must land on the mode that writes nothing new.
+    it.each(['Apply', 'APPLY', 'Shadow', 'OFF', 'true', '1', 'enabled', 'aply', 'apply,shadow'])(
+      'the unknown value %j means off and is reported in INVALID',
+      (raw) => {
+        process.env.RECHECK_STUCK_ROW_MODE = raw
+        const env = parseEnv()
+        expect(env.RECHECK_STUCK_ROW_MODE).toBe('off')
+        expect(env.RECHECK_STUCK_ROW_MODE_INVALID).toBe(raw)
+      }
+    )
+
+    it('parseStuckRowMode is pure and total', () => {
+      expect(parseStuckRowMode(undefined)).toEqual({ mode: 'shadow', invalid: null })
+      expect(parseStuckRowMode('apply')).toEqual({ mode: 'apply', invalid: null })
+      expect(parseStuckRowMode('nope')).toEqual({ mode: 'off', invalid: 'nope' })
+    })
   })
 })

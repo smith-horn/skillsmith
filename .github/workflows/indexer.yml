@@ -419,6 +419,10 @@ jobs:
           RECHECK_MAX_CANDIDATES: ${{ vars.RECHECK_MAX_CANDIDATES || '2000' }}
           RECHECK_BATCH: ${{ vars.RECHECK_BATCH || '5' }}
           RECHECK_DRY_RUN: ${{ vars.RECHECK_DRY_RUN || 'true' }}
+          # SMI-7325: stuck-row handling for live rows recheck cannot refresh (off | shadow | apply).
+          # Unset or empty resolves to shadow in parse-env (classify and log, write no deferrals);
+          # an unrecognised value resolves to off. Registered in docs/internal/process/guards-and-opt-outs.md.
+          RECHECK_STUCK_ROW_MODE: ${{ vars.RECHECK_STUCK_ROW_MODE || '' }}
           # SMI-5879: plumbs recheck.ts's own execution gate (recheck.ts:188,
           # 212-234) into the workflow -- previously dead code from the repo-variable
           # surface (no workflow ever set it). Defaults enabled; an explicit

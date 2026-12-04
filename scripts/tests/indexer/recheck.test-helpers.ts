@@ -302,7 +302,11 @@ export function stubFetchCleanSkillMdTruncatingSibling(): MockInstance {
           body: makeBodyStream(TRUNCATING_SIBLING_CONTENT),
         } as unknown as Response)
       }
-      return Promise.resolve({ ok: false, status: 404, headers: { get: () => null } } as Response)
+      return Promise.resolve({
+        ok: false,
+        status: 404,
+        headers: { get: () => null },
+      } as unknown as Response)
     }
     return Promise.resolve({
       ok: true,

@@ -13,6 +13,30 @@
 // the interface and the runDiscovery call site share one source of truth.
 import type { DiscoveryPhase } from './discovery-orchestrator.phase-split.ts'
 
+/**
+ * SMI-7325: what recheck does about live rows it cannot refresh (symlink, 451, 404, ...).
+ *  - `off`:    old OFFSET loader, no deferral reads or writes.
+ *  - `shadow`: keyset loader, classify and log every stuck row, write NO deferrals.
+ *  - `apply`:  as shadow, plus record and clear deferrals.
+ */
+export type RecheckStuckRowMode = 'off' | 'shadow' | 'apply'
+
+/**
+ * Parse `RECHECK_STUCK_ROW_MODE`. Unset or empty means `shadow`. A value that is not exactly
+ * `off`, `shadow` or `apply` (after trimming whitespace; case-sensitive) means `off`, and is
+ * returned in `invalid` so the caller can warn: a typo must never reach `apply`, and `off` is
+ * the mode that writes nothing new. Pure (no logging) so `parseEnv` stays side-effect free.
+ */
+export function parseStuckRowMode(raw: string | undefined): {
+  mode: RecheckStuckRowMode
+  invalid: string | null
+} {
+  const v = (raw ?? '').trim()
+  if (v === '') return { mode: 'shadow', invalid: null }
+  if (v === 'off' || v === 'shadow' || v === 'apply') return { mode: v, invalid: null }
+  return { mode: 'off', invalid: raw ?? '' }
+}
+
 export interface IndexerEnv {
   SUPABASE_URL: string
   SUPABASE_SERVICE_ROLE_KEY: string
@@ -27,6 +51,10 @@ export interface IndexerEnv {
   RECHECK_MAX_CANDIDATES: number
   RECHECK_BATCH: number
   RECHECK_DRY_RUN: boolean
+  /** SMI-7325: see {@link RecheckStuckRowMode}. */
+  RECHECK_STUCK_ROW_MODE: RecheckStuckRowMode
+  /** SMI-7325: the unrecognised raw value that was coerced to `off`, else null. */
+  RECHECK_STUCK_ROW_MODE_INVALID: string | null
   /**
    * SMI-5356: independent dry-run-first failsafe for the `dequarantine` run-type
    * (the SMI-5161 false-positive sweep). Defaults `true` — apply requires
@@ -207,6 +235,8 @@ export function parseEnv(env: NodeJS.ProcessEnv = process.env): IndexerEnv {
     const RECHECK_MAX_CANDIDATES = getInt('RECHECK_MAX_CANDIDATES', 2000)
     const RECHECK_BATCH = getInt('RECHECK_BATCH', 5)
     const RECHECK_DRY_RUN = getBool('RECHECK_DRY_RUN', true)
+    // SMI-7325: stuck-row handling gate (unset = shadow, unknown = off).
+    const stuck = parseStuckRowMode(process.env.RECHECK_STUCK_ROW_MODE)
 
     // SMI-5356: dequarantine-sweep dry-run gate (run-step gate is
     // `apply = !DEQUARANTINE_DRY_RUN`, independent of DRY_RUN). Defaults true.
@@ -313,6 +343,8 @@ export function parseEnv(env: NodeJS.ProcessEnv = process.env): IndexerEnv {
       RECHECK_MAX_CANDIDATES,
       RECHECK_BATCH,
       RECHECK_DRY_RUN,
+      RECHECK_STUCK_ROW_MODE: stuck.mode,
+      RECHECK_STUCK_ROW_MODE_INVALID: stuck.invalid,
       DEQUARANTINE_DRY_RUN,
       PURGE_DRY_RUN,
       PURGE_LIMIT,
