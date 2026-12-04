@@ -22,17 +22,18 @@ import type { DiscoveryPhase } from './discovery-orchestrator.phase-split.ts'
 export type RecheckStuckRowMode = 'off' | 'shadow' | 'apply'
 
 /**
- * Parse `RECHECK_STUCK_ROW_MODE`. Unset or empty means `shadow`. A value that is not exactly
- * `off`, `shadow` or `apply` (after trimming whitespace; case-sensitive) means `off`, and is
- * returned in `invalid` so the caller can warn: a typo must never reach `apply`, and `off` is
- * the mode that writes nothing new. Pure (no logging) so `parseEnv` stays side-effect free.
+ * Parse `RECHECK_STUCK_ROW_MODE`. Unset or empty means `off`: `shadow` and `apply` must be chosen
+ * explicitly, so deploying the code never switches on the new loader by itself. A value that is not
+ * exactly `off`, `shadow` or `apply` (after trimming whitespace; case-sensitive) also means `off`,
+ * and is returned in `invalid` so the caller can warn: a typo must never reach `apply`, and `off`
+ * is the mode that reads and writes nothing new. Pure (no logging) so `parseEnv` stays side-effect free.
  */
 export function parseStuckRowMode(raw: string | undefined): {
   mode: RecheckStuckRowMode
   invalid: string | null
 } {
   const v = (raw ?? '').trim()
-  if (v === '') return { mode: 'shadow', invalid: null }
+  if (v === '') return { mode: 'off', invalid: null }
   if (v === 'off' || v === 'shadow' || v === 'apply') return { mode: v, invalid: null }
   return { mode: 'off', invalid: raw ?? '' }
 }
@@ -235,7 +236,7 @@ export function parseEnv(env: NodeJS.ProcessEnv = process.env): IndexerEnv {
     const RECHECK_MAX_CANDIDATES = getInt('RECHECK_MAX_CANDIDATES', 2000)
     const RECHECK_BATCH = getInt('RECHECK_BATCH', 5)
     const RECHECK_DRY_RUN = getBool('RECHECK_DRY_RUN', true)
-    // SMI-7325: stuck-row handling gate (unset = shadow, unknown = off).
+    // SMI-7325: stuck-row handling gate (unset = off, unknown = off).
     const stuck = parseStuckRowMode(process.env.RECHECK_STUCK_ROW_MODE)
 
     // SMI-5356: dequarantine-sweep dry-run gate (run-step gate is

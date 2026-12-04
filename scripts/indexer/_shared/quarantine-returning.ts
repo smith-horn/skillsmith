@@ -14,6 +14,10 @@ import type { SupabaseClient } from '@supabase/supabase-js'
 
 export const QUARANTINE_RETURNING_CHUNK = 100
 
+/** The error when the RPC is not deployed: the sweep fails closed (no fallback) and the run is partial. */
+export const QUARANTINE_RETURNING_MISSING =
+  'quarantine_skills_returning missing: apply migration 20261204000000 first'
+
 /** At most this many rows are quarantined per sweep through the returning RPC. */
 export const QUARANTINE_RETURNING_CAP = 500
 
@@ -66,7 +70,11 @@ export async function quarantineSkillsReturning(
       p_finding: finding,
     })
     if (error) {
-      const msg = `quarantine_skills_returning failed for ${chunk.length} rows: ${error.message}`
+      // PostgREST reports a missing function as PGRST202; a direct Postgres client as 42883.
+      const missing = error.code === 'PGRST202' || error.code === '42883'
+      const msg = missing
+        ? QUARANTINE_RETURNING_MISSING
+        : `quarantine_skills_returning failed for ${chunk.length} rows: ${error.message}`
       result.errors.push(msg)
       return result
     }

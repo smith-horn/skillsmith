@@ -19,7 +19,7 @@
 -- Section 0 checks both and raises if not.
 --
 -- READING THE OUTPUT: each check emits `NOTICE: ... PASS ...` or raises. A clean run exits 0. Section 5 asserts
--- plan properties itself (bounded reads from skills, no Sort, an Anti join, no Seq Scan of skills in the count)
+-- plan properties itself (bounded reads from skills, no Sort, no Seq Scan of skills in the count)
 -- and prints each plan as a NOTICE for a human to read as well. Run it through the SESSION pooler (the wrapper
 -- does): section 5 uses PREPARE and SET LOCAL plan_cache_mode.
 \set ON_ERROR_STOP on
@@ -311,8 +311,8 @@ $s4$;
 --                         loops) stay near the page size, whatever index is used and whatever it is called.
 --                         This is what catches "cursor as Filter" (it reads everything up to the cursor).
 --   * no Sort          -- the ORDER BY is served by index order; a Sort means the whole candidate set is read.
---   * anti-join        -- some node has Join Type = Anti (any algorithm): the deferral exclusion is a join,
---                         not a per-row subplan.
+--   (No Anti-join requirement: how the planner runs the deferral exclusion is not what protects the 8 s limit;
+--   how much of `skills` is read is.)
 --   * count: no Seq Scan on skills -- the count must reach `skills` from the small table, not scan 460k rows.
 -- A probe that reads 0 rows from skills proves nothing, so each probe also RAISEs unless it read some.
 -- ---------------------------------------------------------------------------
@@ -372,7 +372,10 @@ DECLARE
   t0       timestamptz;
   t1       timestamptz;
 BEGIN
-  SELECT count(*) INTO v_seeded FROM public.recheck_deferrals d WHERE d.skill_id IS NOT NULL;
+  -- First-page allowance: the rows the anti-join hides under the page predicate (what recheck_excluded_count
+  -- counts), not every deferral row, since a deferral that hides nothing is never read.
+  v_seeded := public.recheck_excluded_count(now() + interval '1 day');
+  RAISE NOTICE 'S5 rows the anti-join hides (recheck_excluded_count): %', v_seeded;
   -- The deep-page cursor sits on the LAST seeded deferral: every earlier row must be skipped by the
   -- cursor itself, so the deep page may read about one page, not the 5,000 seeded rows.
   SELECT d.seen_at, d.skill_id INTO v_seen, v_id
@@ -409,9 +412,6 @@ BEGIN
     IF jsonb_path_exists(v_plan, 'strict $.** ? (@."Node Type" like_regex "Sort$")') THEN
       RAISE EXCEPTION 'S5 FAIL: the % plan contains a Sort: ORDER BY is not served by index order', v_label;
     END IF;
-    IF NOT jsonb_path_exists(v_plan, 'strict $.** ? (@."Join Type" == "Anti")') THEN
-      RAISE EXCEPTION 'S5 FAIL: the % plan has no Anti join: the deferral exclusion is not a join', v_label;
-    END IF;
   END LOOP;
 
   -- The excluded count must not sequentially scan skills (it should drive from the deferrals table).
@@ -434,7 +434,7 @@ BEGIN
   PERFORM public.recheck_excluded_count(now() + interval '1 day');
   t1 := clock_timestamp();
   IF t1 - t0 > interval '8 seconds' THEN RAISE EXCEPTION 'S5 FAIL: recheck_excluded_count took %', t1 - t0; END IF;
-  RAISE NOTICE 'S5 PASS: bounded reads, no Sort, Anti join, no Seq Scan in the count; count in %', t1 - t0;
+  RAISE NOTICE 'S5 PASS: bounded reads, no Sort, no Seq Scan in the count; count in %', t1 - t0;
 END
 $s5$;
 

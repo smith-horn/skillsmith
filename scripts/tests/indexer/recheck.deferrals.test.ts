@@ -11,7 +11,7 @@
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
-import { readFileSync } from 'node:fs'
+import { describeDecrypted, readDecrypted } from '../lib/git-crypt-lock.ts'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { runRecheck } from '../../indexer/recheck.ts'
@@ -32,6 +32,9 @@ const MIGRATION = resolve(
   REPO_ROOT,
   'supabase/migrations/20261204000000_smi7325_recheck_deferrals.sql'
 )
+
+/** Whole-file text through the git-crypt guard (never a raw read of a possibly-encrypted path). */
+const readText = (path: string): string => readDecrypted(path) as string
 
 beforeEach(() => {
   writeIndexerAuditLog.mockClear()
@@ -88,8 +91,8 @@ describe('T4: strikes, reset and backoff', () => {
     expect(record(d, { seen_at: 't0', outcome: 'unavailable' }).next.strikes).toBe(1)
   })
 
-  describe('the migration implements that transition', () => {
-    const sql = readFileSync(MIGRATION, 'utf-8').replace(/\s+/g, ' ')
+  describeDecrypted(MIGRATION, 'the migration implements that transition', () => {
+    const sql = readText(MIGRATION).replace(/\s+/g, ' ')
 
     it('both uses of the strike CASE reset on a changed seen_at OR a changed outcome', () => {
       const cases = sql.match(/CASE WHEN [^]*?THEN 1 ELSE d\.strikes \+ 1 END/g) ?? []
@@ -331,15 +334,46 @@ describe('T7b: the buffer is flushed on every exit path', () => {
 // The keyset cursor and the staging plan gate (text pins: no database here)
 // ---------------------------------------------------------------------------
 
-describe('recheck_pass1_page cursor and the rehearsal plan gate', () => {
+describeDecrypted(MIGRATION, 'recheck_pass1_page cursor and the rehearsal plan gate', () => {
   const norm = (t: string) => t.replace(/\s+/g, ' ').trim()
-  const migration = norm(readFileSync(MIGRATION, 'utf-8'))
+  const migration = norm(readText(MIGRATION))
   const rehearsal = norm(
-    readFileSync(
-      resolve(REPO_ROOT, 'scripts/staging/smi-7325-recheck-deferrals-rehearsal.sql'),
-      'utf-8'
-    )
+    readText(resolve(REPO_ROOT, 'scripts/staging/smi-7325-recheck-deferrals-rehearsal.sql'))
   )
+
+  it('the migration never creates the skills index in-band: a missing index RAISES, naming the out-of-band step', () => {
+    // Comments stripped, so a header that says "CREATE INDEX" cannot satisfy or trip the check.
+    const code = readText(MIGRATION)
+      .split('\n')
+      .map((l) => l.replace(/--.*$/, ''))
+      .join('\n')
+      .replace(/\s+/g, ' ')
+    // Presence: the verify block is there and raises when the index is absent...
+    expect(code).toContain('IF v_def IS NULL THEN RAISE EXCEPTION')
+    expect(code).toContain('Build it OUT OF BAND first')
+    expect(code).toContain('CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_skills_live_last_seen_id')
+    // ...and the definition and validity raises are kept.
+    expect(code).toContain('exists with an unexpected definition')
+    expect(code).toContain('is not usable (indisvalid=%, indisready=%)')
+    // Absence: no STATEMENT creates an index on skills. String literals are blanked first (the
+    // expected-definition literal and the error message legitimately contain the words), and the
+    // index on the NEW deferrals table is the only CREATE INDEX that may remain.
+    const statements = code.replace(/'(?:[^']|'')*'/g, "''")
+    expect(statements).toContain('CREATE INDEX IF NOT EXISTS recheck_deferrals_active') // presence: the scan sees DDL
+    expect(statements).not.toMatch(/CREATE INDEX idx_skills/)
+    expect(statements).not.toMatch(
+      /CREATE INDEX (?!IF NOT EXISTS recheck_deferrals_active)[^;]*ON public\.skills/
+    )
+  })
+
+  it('the migration header says nothing in the transaction locks skills, and the in-band path never creates the index', () => {
+    const header = readText(MIGRATION)
+      .split('\n')
+      .filter((l) => l.startsWith('--'))
+      .join(' ')
+    expect(header).toContain('this migration NEVER creates it')
+    expect(header).not.toContain('creates it only where the out-of-band step was skipped')
+  })
 
   it('the cursor is one AND-ed row comparison with COALESCEd bounds, not an OR (a NULL id must not drop rows)', () => {
     expect(migration).toContain(
@@ -360,9 +394,8 @@ describe('recheck_pass1_page cursor and the rehearsal plan gate', () => {
     // The whole DO block is one statement: under the file-wide 8 s timeout it would be cancelled
     // before any per-call timing check could name the slow call (governance Low-G1).
     // Raw text, not norm(): the checks below are line-anchored, and norm() joins lines.
-    const raw = readFileSync(
-      resolve(REPO_ROOT, 'scripts/staging/smi-7325-recheck-deferrals-rehearsal.sql'),
-      'utf-8'
+    const raw = readText(
+      resolve(REPO_ROOT, 'scripts/staging/smi-7325-recheck-deferrals-rehearsal.sql')
     )
     const s5 = raw.indexOf('\nDO $s5$')
     expect(s5).toBeGreaterThan(-1)
@@ -403,20 +436,27 @@ describe('recheck_pass1_page cursor and the rehearsal plan gate', () => {
     expect(rehearsal).toContain('(v_limit + v_slack)::numeric')
   })
 
-  it('the gate RAISES on a Sort, a missing Anti join, and a Seq Scan of skills in the count', () => {
+  it('the gate RAISES on a Sort and a Seq Scan of skills in the count, and has NO Anti-join requirement', () => {
     expect(rehearsal).toContain(
       `IF jsonb_path_exists(v_plan, 'strict $.** ? (@."Node Type" like_regex "Sort$")') THEN`
     )
     expect(rehearsal).toContain('S5 FAIL: the % plan contains a Sort')
-    expect(rehearsal).toContain(
-      `IF NOT jsonb_path_exists(v_plan, 'strict $.** ? (@."Join Type" == "Anti")') THEN`
-    )
-    expect(rehearsal).toContain('S5 FAIL: the % plan has no Anti join')
+    // How the planner runs the deferral exclusion is not the property that protects the 8 s limit.
+    expect(rehearsal).not.toContain('"Anti"')
+    expect(rehearsal).not.toContain('has no Anti join')
     expect(rehearsal).toContain(
       `IF jsonb_path_exists(v_plan, 'strict $.** ? (@."Node Type" == "Seq Scan" && @."Relation Name" == "skills")') THEN`
     )
     expect(rehearsal).toContain('S5 FAIL: the excluded-count plan sequentially scans skills')
     expect(rehearsal).toContain('S5 FAIL: the count plan never touches skills')
+  })
+
+  it('the first-page allowance is the rows the anti-join hides (recheck_excluded_count), not every deferral', () => {
+    expect(rehearsal).toContain(
+      "v_seeded := public.recheck_excluded_count(now() + interval '1 day');"
+    )
+    expect(rehearsal).toContain('(v_limit + v_seeded + v_slack)::numeric')
+    expect(rehearsal).not.toContain('SELECT count(*) INTO v_seeded')
   })
 
   it('both probes run for BOTH pages (the loop covers first-page and deep-page)', () => {
@@ -434,9 +474,8 @@ describe('recheck_pass1_page cursor and the rehearsal plan gate', () => {
   })
 
   it('the wrapper runs through the SESSION pooler (PREPARE needs one session)', () => {
-    const wrapper = readFileSync(
-      resolve(REPO_ROOT, 'scripts/staging/smi-7325-recheck-deferrals-rehearsal.sh'),
-      'utf-8'
+    const wrapper = readText(
+      resolve(REPO_ROOT, 'scripts/staging/smi-7325-recheck-deferrals-rehearsal.sh')
     )
     expect(wrapper).toContain('/scripts/pooler-psql-session.sh')
     expect(wrapper).not.toContain('/scripts/pooler-psql.sh')

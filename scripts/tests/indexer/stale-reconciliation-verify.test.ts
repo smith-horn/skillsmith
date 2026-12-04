@@ -153,7 +153,7 @@ function makeDb(opts: {
   /** SMI-7325: what quarantine_skills_returning returns. Default: every sent row, before_reason null. */
   rpcResult?: (params: { p_rows: Array<{ id: string; seen_at: string }> }) => {
     data: unknown
-    error: { message: string } | null
+    error: { message: string; code?: string } | null
   }
 }): {
   db: SupabaseClient
@@ -624,6 +624,30 @@ describe('reconcileStaleSkills — verification sweep routing (SMI-5551 item 2)'
     expect(result.staleQuarantined).toBe(0)
     expect(updates).toHaveLength(0) // no direct-update fallback
     expect(audits).toHaveLength(0)
+  })
+
+  // SMI-7325: the migration is not applied. The sweep fails closed and loud: one specific error, no
+  // direct-update fallback, no ids to notify, and maintenance classifies the run 'partial'.
+  it('a missing quarantine_skills_returning: specific error, no fallback, run is partial', async () => {
+    vi.spyOn(console, 'log').mockImplementation(() => undefined)
+    vi.spyOn(console, 'error').mockImplementation(() => undefined)
+    const { db, updates, rpcCalls } = makeDb({
+      selectRows: [makeRow('dead-404', 'https://github.com/acme/gone')],
+      rpcResult: () => ({
+        data: null,
+        error: { code: 'PGRST202', message: 'Could not find the function' },
+      }),
+    })
+
+    const result = await reconcileStaleSkills(db, 7, 'req-1')
+
+    expect(rpcCalls).toHaveLength(1) // presence: the RPC was attempted
+    expect(result.errors).toEqual([
+      'quarantine_skills_returning missing: apply migration 20261204000000 first',
+    ])
+    expect(updates).toHaveLength(0)
+    expect(result.quarantinedIds).toEqual([])
+    expect(classifyMaintenanceResult(result, 1000).auditResult).toBe('partial')
   })
 
   it('counts unreadable and unavailable rows as transient-skipped, with no write', async () => {

@@ -62,7 +62,7 @@
  * ---------------------
  * A live row whose SKILL.md cannot be refreshed (symlink, 451, 404, ...) used to be
  * re-selected at the head of the oldest-first queue every run. `RECHECK_STUCK_ROW_MODE`
- * (off | shadow | apply, unset = shadow) gates the fix: pass 1 pages by a (last_seen_at, id)
+ * (off | shadow | apply, unset = off) gates the fix: pass 1 pages by a (last_seen_at, id)
  * keyset that skips rows with an active deferral, every stuck row is logged as a
  * `recheck_row` line, and in `apply` the deferrals are written once, from a `finally`.
  * Nothing here quarantines a row: a deferral only stops re-fetching it.
@@ -242,7 +242,7 @@ export async function runRecheck(opts: {
   cap: number
   batch: number
   telemetry?: RateLimitTelemetry
-  /** SMI-7325: unset means `off` here (the env parser's unset-means-shadow applies upstream). */
+  /** SMI-7325: unset means `off` here, as in the env parser (shadow and apply are explicit). */
   stuckRowMode?: RecheckStuckRowMode
   /** SMI-7325: an unrecognised RECHECK_STUCK_ROW_MODE that was coerced to `off`. */
   stuckRowModeInvalid?: string | null

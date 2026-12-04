@@ -10,7 +10,7 @@
  */
 
 import { describe, it, expect, vi } from 'vitest'
-import { readFileSync } from 'node:fs'
+import { describeDecrypted, readDecrypted } from '../lib/git-crypt-lock.ts'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { SupabaseClient } from '@supabase/supabase-js'
@@ -18,7 +18,11 @@ import {
   quarantineSkillsReturning,
   QUARANTINE_RETURNING_CAP,
   QUARANTINE_RETURNING_CHUNK,
+  QUARANTINE_RETURNING_MISSING,
 } from '../../indexer/_shared/quarantine-returning.ts'
+
+/** Whole-file text through the git-crypt guard. */
+const readText = (path: string): string => readDecrypted(path) as string
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../../..')
 const FINDING = { type: 'stale', severity: 'info', op: 'req-1' }
@@ -93,6 +97,32 @@ describe('quarantineSkillsReturning', () => {
     expect(r.returned).toEqual([])
   })
 
+  // SMI-7325: a missing RPC (migration not applied) fails closed with a message that names the fix.
+  it.each(['PGRST202', '42883'])(
+    'a missing function (%s): the specific error, no fallback, nothing returned',
+    async (code) => {
+      const { db, rpc } = rpcDb(() => ({
+        data: null,
+        error: { code, message: 'Could not find the function public.quarantine_skills_returning' },
+      }))
+      const r = await quarantineSkillsReturning(db, rows(250), FINDING, 'stale')
+      expect(rpc).toHaveBeenCalledTimes(1) // presence: attempted once, then stopped
+      expect(r.errors).toEqual([QUARANTINE_RETURNING_MISSING])
+      expect(r.returned).toEqual([])
+    }
+  )
+
+  it('any other error code keeps the generic message (it is not a missing function)', async () => {
+    const { db } = rpcDb(() => ({
+      data: null,
+      error: { code: '57014', message: 'canceling statement' },
+    }))
+    const r = await quarantineSkillsReturning(db, rows(1), FINDING, 'stale')
+    expect(r.errors).toHaveLength(1)
+    expect(r.errors[0]).toContain('canceling statement')
+    expect(r.errors[0]).not.toBe(QUARANTINE_RETURNING_MISSING)
+  })
+
   it('keeps what earlier chunks quarantined when a later chunk fails', async () => {
     let call = 0
     const { db } = rpcDb((p) =>
@@ -115,40 +145,48 @@ describe('quarantineSkillsReturning', () => {
   })
 })
 
-describe('quarantine_skills_returning migration text (executed by the staging rehearsal, not here)', () => {
-  const sql = readFileSync(
-    resolve(REPO_ROOT, 'supabase/migrations/20261204000000_smi7325_recheck_deferrals.sql'),
-    'utf-8'
-  ).replace(/\s+/g, ' ')
-  const fn = sql.slice(sql.indexOf('CREATE OR REPLACE FUNCTION public.quarantine_skills_returning'))
+const MIGRATION = resolve(
+  REPO_ROOT,
+  'supabase/migrations/20261204000000_smi7325_recheck_deferrals.sql'
+)
 
-  it('raises on every invalid input class', () => {
-    expect(fn).toContain("jsonb_typeof(p_rows) <> 'array'")
-    expect(fn).toContain("e->>'id' IS NULL OR e->>'seen_at' IS NULL")
-    expect(fn).toContain('p_rows contains duplicate ids')
-    expect(fn).toContain("p_reason IS DISTINCT FROM 'stale'")
-    expect(fn).toContain("jsonb_typeof(p_finding) <> 'object'")
-    expect(fn).toContain("p_finding->>'op' IS NULL")
-    expect(fn).toContain("p_finding->>'type' IS DISTINCT FROM p_reason")
-  })
-
-  it('skips a re-sighted row: the CAS compares last_seen_at to the caller-supplied seen_at, under a row lock', () => {
-    expect(fn).toContain('WHERE NOT s.quarantined AND s.last_seen_at = r.seen_at FOR UPDATE OF s')
-  })
-
-  it('returns the reason read from the locked PRE-image, not the post-update row', () => {
-    expect(fn).toContain('s.quarantine_reason AS prev')
-    expect(fn).toContain('RETURNING s.id AS uid, pre.prev AS uprev')
-    expect(fn).not.toMatch(/RETURNING s\.id,? s\.quarantine_reason/)
-  })
-
-  it('is SECURITY INVOKER with a pinned search_path, executable only by service_role', () => {
-    expect(fn).toContain('SECURITY INVOKER SET search_path = public, pg_temp')
-    expect(sql).toContain(
-      'REVOKE ALL ON FUNCTION public.quarantine_skills_returning(jsonb, text, jsonb) FROM PUBLIC, anon, authenticated'
+describeDecrypted(
+  MIGRATION,
+  'quarantine_skills_returning migration text (executed by the staging rehearsal, not here)',
+  () => {
+    const sql = readText(MIGRATION).replace(/\s+/g, ' ')
+    const fn = sql.slice(
+      sql.indexOf('CREATE OR REPLACE FUNCTION public.quarantine_skills_returning')
     )
-    expect(sql).toContain(
-      'GRANT EXECUTE ON FUNCTION public.quarantine_skills_returning(jsonb, text, jsonb) TO service_role'
-    )
-  })
-})
+
+    it('raises on every invalid input class', () => {
+      expect(fn).toContain("jsonb_typeof(p_rows) <> 'array'")
+      expect(fn).toContain("e->>'id' IS NULL OR e->>'seen_at' IS NULL")
+      expect(fn).toContain('p_rows contains duplicate ids')
+      expect(fn).toContain("p_reason IS DISTINCT FROM 'stale'")
+      expect(fn).toContain("jsonb_typeof(p_finding) <> 'object'")
+      expect(fn).toContain("p_finding->>'op' IS NULL")
+      expect(fn).toContain("p_finding->>'type' IS DISTINCT FROM p_reason")
+    })
+
+    it('skips a re-sighted row: the CAS compares last_seen_at to the caller-supplied seen_at, under a row lock', () => {
+      expect(fn).toContain('WHERE NOT s.quarantined AND s.last_seen_at = r.seen_at FOR UPDATE OF s')
+    })
+
+    it('returns the reason read from the locked PRE-image, not the post-update row', () => {
+      expect(fn).toContain('s.quarantine_reason AS prev')
+      expect(fn).toContain('RETURNING s.id AS uid, pre.prev AS uprev')
+      expect(fn).not.toMatch(/RETURNING s\.id,? s\.quarantine_reason/)
+    })
+
+    it('is SECURITY INVOKER with a pinned search_path, executable only by service_role', () => {
+      expect(fn).toContain('SECURITY INVOKER SET search_path = public, pg_temp')
+      expect(sql).toContain(
+        'REVOKE ALL ON FUNCTION public.quarantine_skills_returning(jsonb, text, jsonb) FROM PUBLIC, anon, authenticated'
+      )
+      expect(sql).toContain(
+        'GRANT EXECUTE ON FUNCTION public.quarantine_skills_returning(jsonb, text, jsonb) TO service_role'
+      )
+    })
+  }
+)

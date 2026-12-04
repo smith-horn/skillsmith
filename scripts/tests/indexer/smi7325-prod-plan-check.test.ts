@@ -6,172 +6,183 @@
  */
 
 import { describe, it, expect } from 'vitest'
-import { readFileSync } from 'node:fs'
+import { describeDecrypted, readDecrypted } from '../lib/git-crypt-lock.ts'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
+/** Whole-file text through the git-crypt guard (never a raw read of a possibly-encrypted path). */
+const readText = (path: string): string => readDecrypted(path) as string
+
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../../..')
-const read = (rel: string) => readFileSync(resolve(REPO_ROOT, rel), 'utf-8')
+const read = (rel: string) => readText(resolve(REPO_ROOT, rel))
 const norm = (t: string) => t.replace(/\s+/g, ' ').trim()
 
-const sqlRaw = read('scripts/staging/smi-7325-prod-plan-check.sql')
-/** The script with `--` line comments removed (comments may say "update" or "write"). */
-const sqlCode = sqlRaw
-  .split('\n')
-  .map((l) => l.replace(/--.*$/, ''))
-  .join('\n')
-const sql = norm(sqlCode)
-const migration = norm(read('supabase/migrations/20261204000000_smi7325_recheck_deferrals.sql'))
-const wrapper = read('scripts/staging/smi-7325-prod-plan-check.sh')
+describeDecrypted(
+  resolve(REPO_ROOT, 'supabase/migrations/20261204000000_smi7325_recheck_deferrals.sql'),
+  'SMI-7325 prod plan check pins',
+  () => {
+    const sqlRaw = read('scripts/staging/smi-7325-prod-plan-check.sql')
+    /** The script with `--` line comments removed (comments may say "update" or "write"). */
+    const sqlCode = sqlRaw
+      .split('\n')
+      .map((l) => l.replace(/--.*$/, ''))
+      .join('\n')
+    const sql = norm(sqlCode)
+    const migration = norm(read('supabase/migrations/20261204000000_smi7325_recheck_deferrals.sql'))
+    const wrapper = read('scripts/staging/smi-7325-prod-plan-check.sh')
 
-describe('prod plan check: read-only', () => {
-  it('starts its transaction with BEGIN READ ONLY and ends DEALLOCATE ...; ROLLBACK;', () => {
-    expect(sql).toContain('BEGIN READ ONLY;')
-    expect(sql).not.toMatch(/\bBEGIN;/) // no plain BEGIN anywhere
-    expect(sql.endsWith('DEALLOCATE ph_page; DEALLOCATE ph_count; ROLLBACK;')).toBe(true)
-    expect(sql).not.toMatch(/\bCOMMIT\b/)
-  })
+    describe('prod plan check: read-only', () => {
+      it('starts its transaction with BEGIN READ ONLY and ends DEALLOCATE ...; ROLLBACK;', () => {
+        expect(sql).toContain('BEGIN READ ONLY;')
+        expect(sql).not.toMatch(/\bBEGIN;/) // no plain BEGIN anywhere
+        expect(sql.endsWith('DEALLOCATE ph_page; DEALLOCATE ph_count; ROLLBACK;')).toBe(true)
+        expect(sql).not.toMatch(/\bCOMMIT\b/)
+      })
 
-  it('refuses to run unless the transaction really is read-only', () => {
-    expect(sql).toContain("current_setting('transaction_read_only') <> 'on'")
-    expect(sql).toContain('P0 FAIL: this check must run in BEGIN READ ONLY')
-  })
+      it('refuses to run unless the transaction really is read-only', () => {
+        expect(sql).toContain("current_setting('transaction_read_only') <> 'on'")
+        expect(sql).toContain('P0 FAIL: this check must run in BEGIN READ ONLY')
+      })
 
-  it('the read-only guard runs BEFORE the first PREPARE', () => {
-    const guard = sql.indexOf('P0 FAIL: this check must run in BEGIN READ ONLY')
-    const prepare = sql.indexOf('PREPARE ph_page')
-    expect(guard).toBeGreaterThan(0)
-    expect(prepare).toBeGreaterThan(guard)
-  })
+      it('the read-only guard runs BEFORE the first PREPARE', () => {
+        const guard = sql.indexOf('P0 FAIL: this check must run in BEGIN READ ONLY')
+        const prepare = sql.indexOf('PREPARE ph_page')
+        expect(guard).toBeGreaterThan(0)
+        expect(prepare).toBeGreaterThan(guard)
+      })
 
-  it('has no `--` inside a string literal, so comment stripping cannot hide code', () => {
-    expect(sqlRaw).not.toMatch(/'[^'\n]*--/)
-  })
+      it('has no `--` inside a string literal, so comment stripping cannot hide code', () => {
+        expect(sqlRaw).not.toMatch(/'[^'\n]*--/)
+      })
 
-  it('contains no write or DDL statement outside comments', () => {
-    // Presence control: the scanner sees the statements it is meant to allow, so the absence is real.
-    expect(sql).toContain('PREPARE ph_page')
-    expect(sql).toContain('EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) EXECUTE ph_page(')
-    expect(sql).not.toMatch(
-      /\b(INSERT|UPDATE|DELETE|TRUNCATE|ALTER|CREATE|DROP|GRANT|REVOKE|VACUUM|REINDEX|LOCK|COPY|CALL|FOR UPDATE|FOR SHARE|pg_advisory\w*|nextval|setval|SET ROLE|SET SESSION)\b/i
-    )
-    // The only function calls are the two STABLE readers.
-    expect(sql).toContain('recheck_pass1_page(v_cutts, NULL, NULL, 1000)')
-    expect(sql).toContain('recheck_excluded_count(v_cutts)')
-    expect(sql).not.toMatch(/recheck_(record|clear)_deferrals|quarantine_skills_returning/)
-  })
+      it('contains no write or DDL statement outside comments', () => {
+        // Presence control: the scanner sees the statements it is meant to allow, so the absence is real.
+        expect(sql).toContain('PREPARE ph_page')
+        expect(sql).toContain('EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) EXECUTE ph_page(')
+        expect(sql).not.toMatch(
+          /\b(INSERT|UPDATE|DELETE|TRUNCATE|ALTER|CREATE|DROP|GRANT|REVOKE|VACUUM|REINDEX|LOCK|COPY|CALL|FOR UPDATE|FOR SHARE|pg_advisory\w*|nextval|setval|SET ROLE|SET SESSION)\b/i
+        )
+        // The only function calls are the two STABLE readers.
+        expect(sql).toContain('recheck_pass1_page(v_cutts, NULL, NULL, 1000)')
+        expect(sql).toContain('recheck_excluded_count(v_cutts)')
+        expect(sql).not.toMatch(/recheck_(record|clear)_deferrals|quarantine_skills_returning/)
+      })
 
-  it('has the block timeout and the per-call 8 s checks', () => {
-    expect(sql).toContain("SET LOCAL statement_timeout = '60s'")
-    expect(sql).toContain('SET LOCAL plan_cache_mode = force_generic_plan')
-    expect(sql).toContain(
-      "IF t1 - t0 > interval '8 seconds' THEN RAISE EXCEPTION 'P1 FAIL: recheck_pass1_page took %'"
-    )
-    expect(sql).toContain(
-      "IF t1 - t0 > interval '8 seconds' THEN RAISE EXCEPTION 'P1 FAIL: recheck_excluded_count took %'"
-    )
-  })
-})
+      it('has the block timeout and the per-call 8 s checks', () => {
+        expect(sql).toContain("SET LOCAL statement_timeout = '60s'")
+        expect(sql).toContain('SET LOCAL plan_cache_mode = force_generic_plan')
+        expect(sql).toContain(
+          "IF t1 - t0 > interval '8 seconds' THEN RAISE EXCEPTION 'P1 FAIL: recheck_pass1_page took %'"
+        )
+        expect(sql).toContain(
+          "IF t1 - t0 > interval '8 seconds' THEN RAISE EXCEPTION 'P1 FAIL: recheck_excluded_count took %'"
+        )
+      })
+    })
 
-describe('prod plan check: planned bodies equal the migration function bodies', () => {
-  it('ph_page is the recheck_pass1_page body', () => {
-    const fn =
-      /recheck_pass1_page\([^)]*\)\s*RETURNS TABLE \([^)]*\) LANGUAGE sql STABLE SECURITY INVOKER SET search_path = public, pg_temp AS \$\$ (SELECT s\.id.*?) \$\$;/.exec(
-        migration
-      )
-    expect(fn).not.toBeNull()
-    const asPrepared = (fn?.[1] ?? '')
-      .replace(/p_cutoff/g, '$1')
-      .replace(/p_after_seen/g, '$2')
-      .replace(/p_after_id/g, '$3')
-      .replace(/p_limit/g, '$4')
-    const prepared = /PREPARE ph_page \([^)]*\) AS (SELECT s\.id.*?);/.exec(sql)
-    expect(prepared?.[1]).toBe(asPrepared)
-  })
+    describe('prod plan check: planned bodies equal the migration function bodies', () => {
+      it('ph_page is the recheck_pass1_page body', () => {
+        const fn =
+          /recheck_pass1_page\([^)]*\)\s*RETURNS TABLE \([^)]*\) LANGUAGE sql STABLE SECURITY INVOKER SET search_path = public, pg_temp AS \$\$ (SELECT s\.id.*?) \$\$;/.exec(
+            migration
+          )
+        expect(fn).not.toBeNull()
+        const asPrepared = (fn?.[1] ?? '')
+          .replace(/p_cutoff/g, '$1')
+          .replace(/p_after_seen/g, '$2')
+          .replace(/p_after_id/g, '$3')
+          .replace(/p_limit/g, '$4')
+        const prepared = /PREPARE ph_page \([^)]*\) AS (SELECT s\.id.*?);/.exec(sql)
+        expect(prepared?.[1]).toBe(asPrepared)
+      })
 
-  it('ph_count is the recheck_excluded_count body', () => {
-    const fn =
-      /recheck_excluded_count\(p_cutoff timestamptz\) RETURNS integer LANGUAGE sql STABLE SECURITY INVOKER SET search_path = public, pg_temp AS \$\$ (SELECT count\(\*\)::integer.*?) \$\$;/.exec(
-        migration
-      )
-    expect(fn).not.toBeNull()
-    const asPrepared = (fn?.[1] ?? '').replace(/p_cutoff/g, '$1')
-    const prepared = /PREPARE ph_count \([^)]*\) AS (SELECT count\(\*\)::integer.*?);/.exec(sql)
-    expect(prepared?.[1]).toBe(asPrepared)
-  })
-})
+      it('ph_count is the recheck_excluded_count body', () => {
+        const fn =
+          /recheck_excluded_count\(p_cutoff timestamptz\) RETURNS integer LANGUAGE sql STABLE SECURITY INVOKER SET search_path = public, pg_temp AS \$\$ (SELECT count\(\*\)::integer.*?) \$\$;/.exec(
+            migration
+          )
+        expect(fn).not.toBeNull()
+        const asPrepared = (fn?.[1] ?? '').replace(/p_cutoff/g, '$1')
+        const prepared = /PREPARE ph_count \([^)]*\) AS (SELECT count\(\*\)::integer.*?);/.exec(sql)
+        expect(prepared?.[1]).toBe(asPrepared)
+      })
+    })
 
-describe('prod plan check: the property assertions are present', () => {
-  it('bounded reads (rows read from skills, including rows removed by a Filter), for both pages', () => {
-    expect(sql).toContain(
-      `jsonb_path_query(v_plan, 'strict $.** ? (exists(@."Node Type") && @."Relation Name" == "skills")')`
-    )
-    expect(sql).toContain(`(n->>'Rows Removed by Filter')::numeric`)
-    expect(sql).toContain('IF v_reads = 0 THEN') // a probe that read nothing proves nothing
-    expect(sql).toContain("('first-page',")
-    expect(sql).toContain("('deep-page',")
-  })
+    describe('prod plan check: the property assertions are present', () => {
+      it('bounded reads (rows read from skills, including rows removed by a Filter), for both pages', () => {
+        expect(sql).toContain(
+          `jsonb_path_query(v_plan, 'strict $.** ? (exists(@."Node Type") && @."Relation Name" == "skills")')`
+        )
+        expect(sql).toContain(`(n->>'Rows Removed by Filter')::numeric`)
+        expect(sql).toContain('IF v_reads = 0 THEN') // a probe that read nothing proves nothing
+        expect(sql).toContain("('first-page',")
+        expect(sql).toContain("('deep-page',")
+      })
 
-  it('the first-page bound is limit + the ACTIVE deferrals + slack; the deep-page bound is limit + slack', () => {
-    expect(sql).toContain(
-      'SELECT count(*) INTO v_defer FROM public.recheck_deferrals d WHERE d.deferred_until > now();'
-    )
-    expect(sql).toContain('v_first := v_limit + v_defer + v_slack;')
-    expect(sql).toContain('first-page bound: %')
-    expect(sql).toContain("v_first), ('deep-page'")
-    expect(sql).toContain('(v_limit + v_slack)::numeric) ) AS probes(label, sql, bound)')
-    expect(sql).toContain('IF v_reads > v_bound THEN')
-    expect(sql).not.toContain('v_reads > v_limit + v_slack')
-  })
+      it('the first-page bound is limit + the rows the anti-join hides (recheck_excluded_count) + slack; the deep page is limit + slack', () => {
+        // Both numbers are printed: the count of all active deferrals and the exact hidden rows.
+        expect(sql).toContain(
+          'SELECT count(*) INTO v_defer FROM public.recheck_deferrals d WHERE d.deferred_until > now();'
+        )
+        expect(sql).toContain('v_excl := public.recheck_excluded_count(v_cutts);')
+        expect(sql).toContain('v_first := v_limit + v_excl + v_slack;')
+        expect(sql).not.toContain('v_limit + v_defer + v_slack')
+        expect(sql).toContain('rows the anti-join hides (recheck_excluded_count): %')
+        expect(sql).toContain('first-page bound: %')
+        expect(sql).toContain("v_first), ('deep-page'")
+        expect(sql).toContain('(v_limit + v_slack)::numeric) ) AS probes(label, sql, bound)')
+        expect(sql).toContain('IF v_reads > v_bound THEN')
+        expect(sql).not.toContain('v_reads > v_limit + v_slack')
+      })
 
-  it('reports the old live non-github row count as a capped, time-boxed NOTICE (never a failure)', () => {
-    expect(sql).toContain("s.repo_url NOT ILIKE 'https://github.com/%' LIMIT 5001) capped;")
-    expect(sql).toContain("RAISE NOTICE 'P1 old live non-github rows (capped at 5001): %'")
-    expect(sql).toContain('EXCEPTION WHEN query_canceled THEN')
-    // The 10 s cap must be a TOP-LEVEL statement right before the diagnostic's own DO block, and 60 s must be
-    // restored before the gate block: Postgres arms statement_timeout once per top-level statement, so a
-    // SET LOCAL inside a DO body does not re-arm it (measured on staging 2026-12-04).
-    expect(sql).toContain("SET LOCAL statement_timeout = '10s'; DO $pn$")
-    expect(sql).toContain("END $pn$; SET LOCAL statement_timeout = '60s'; DO $p1$")
-    // No DO body may set statement_timeout (it would be inert and suggest a bound that isn't there).
-    // Any DO form (empty $$ tag, DO LANGUAGE plpgsql $x$), any letter case.
-    const bodies = [...sql.matchAll(/\bDO\b[^$;]*\$(\w*)\$(.*?)\$\1\$/gi)]
-    expect(bodies.length).toBeGreaterThanOrEqual(3) // p0, pn, p1: proves the scan saw the blocks
-    for (const b of bodies) expect(b[2]).not.toMatch(/statement_timeout/i)
-  })
+      it('reports the old live non-github row count as a capped, time-boxed NOTICE (never a failure)', () => {
+        expect(sql).toContain("s.repo_url NOT ILIKE 'https://github.com/%' LIMIT 5001) capped;")
+        expect(sql).toContain("RAISE NOTICE 'P1 old live non-github rows (capped at 5001): %'")
+        expect(sql).toContain('EXCEPTION WHEN query_canceled THEN')
+        // The 10 s cap must be a TOP-LEVEL statement right before the diagnostic's own DO block, and 60 s must be
+        // restored before the gate block: Postgres arms statement_timeout once per top-level statement, so a
+        // SET LOCAL inside a DO body does not re-arm it (measured on staging 2026-12-04).
+        expect(sql).toContain("SET LOCAL statement_timeout = '10s'; DO $pn$")
+        expect(sql).toContain("END $pn$; SET LOCAL statement_timeout = '60s'; DO $p1$")
+        // No DO body may set statement_timeout (it would be inert and suggest a bound that isn't there).
+        // Any DO form (empty $$ tag, DO LANGUAGE plpgsql $x$), any letter case.
+        const bodies = [...sql.matchAll(/\bDO\b[^$;]*\$(\w*)\$(.*?)\$\1\$/gi)]
+        expect(bodies.length).toBeGreaterThanOrEqual(3) // p0, pn, p1: proves the scan saw the blocks
+        for (const b of bodies) expect(b[2]).not.toMatch(/statement_timeout/i)
+      })
 
-  it('no Sort, an Anti join, and no Seq Scan of skills in the count', () => {
-    expect(sql).toContain(`'strict $.** ? (@."Node Type" like_regex "Sort$")'`)
-    expect(sql).toContain('P1 FAIL: the % plan contains a Sort')
-    expect(sql).toContain(
-      `NOT jsonb_path_exists(v_plan, 'strict $.** ? (@."Join Type" == "Anti")')`
-    )
-    expect(sql).toContain('P1 FAIL: the % plan has no Anti join')
-    expect(sql).toContain(
-      `IF jsonb_path_exists(v_plan, 'strict $.** ? (@."Node Type" == "Seq Scan" && @."Relation Name" == "skills")') THEN RAISE EXCEPTION 'P1 FAIL: the excluded-count plan sequentially scans skills`
-    )
-    expect(sql).toContain(
-      `IF NOT jsonb_path_exists(v_plan, 'strict $.** ? (exists(@."Node Type") && @."Relation Name" == "skills")') THEN RAISE EXCEPTION 'P1 FAIL: the count plan never touches skills`
-    )
-  })
+      it('no Sort and no Seq Scan of skills in the count, and NO Anti-join requirement', () => {
+        expect(sql).toContain(`'strict $.** ? (@."Node Type" like_regex "Sort$")'`)
+        expect(sql).toContain('P1 FAIL: the % plan contains a Sort')
+        expect(sql).not.toContain('"Anti"')
+        expect(sql).not.toContain('has no Anti join')
+        expect(sql).toContain(
+          `IF jsonb_path_exists(v_plan, 'strict $.** ? (@."Node Type" == "Seq Scan" && @."Relation Name" == "skills")') THEN RAISE EXCEPTION 'P1 FAIL: the excluded-count plan sequentially scans skills`
+        )
+        expect(sql).toContain(
+          `IF NOT jsonb_path_exists(v_plan, 'strict $.** ? (exists(@."Node Type") && @."Relation Name" == "skills")') THEN RAISE EXCEPTION 'P1 FAIL: the count plan never touches skills`
+        )
+      })
 
-  it("the deep-page cursor is the 5,000th pass-1 candidate in the loader order, on recheck's own cutoff", () => {
-    expect(sql).toContain('ORDER BY s.last_seen_at, s.id OFFSET 4999 LIMIT 1')
-    expect(sql).toContain("v_cutts timestamptz := now() - interval '5 days'")
-    expect(sql).toContain('P1 FAIL: fewer than 5,000 pass-1 candidates')
-  })
-})
+      it("the deep-page cursor is the 5,000th pass-1 candidate in the loader order, on recheck's own cutoff", () => {
+        expect(sql).toContain('ORDER BY s.last_seen_at, s.id OFFSET 4999 LIMIT 1')
+        expect(sql).toContain("v_cutts timestamptz := now() - interval '5 days'")
+        expect(sql).toContain('P1 FAIL: fewer than 5,000 pass-1 candidates')
+      })
+    })
 
-describe('prod plan check wrapper', () => {
-  const w = norm(wrapper)
-  it('refuses any project ref but prod', () => {
-    expect(w).toContain('if [ "${SUPABASE_PROJECT_REF:-}" != "vrcnzpmndtroqxxoqkzy" ]; then')
-    expect(w).toContain('REFUSING: SUPABASE_PROJECT_REF is not the prod ref.')
-  })
+    describe('prod plan check wrapper', () => {
+      const w = norm(wrapper)
+      it('refuses any project ref but prod', () => {
+        expect(w).toContain('if [ "${SUPABASE_PROJECT_REF:-}" != "vrcnzpmndtroqxxoqkzy" ]; then')
+        expect(w).toContain('REFUSING: SUPABASE_PROJECT_REF is not the prod ref.')
+      })
 
-  it('runs through the session pooler, with the SQL on stdin and no secret on the command line', () => {
-    expect(w).toContain('/scripts/pooler-psql-session.sh -v ON_ERROR_STOP=1 < "$1"')
-    expect(w).not.toContain('/scripts/pooler-psql.sh')
-    expect(w).not.toMatch(/PASSWORD=|--password|-W\b/)
-  })
-})
+      it('runs through the session pooler, with the SQL on stdin and no secret on the command line', () => {
+        expect(w).toContain('/scripts/pooler-psql-session.sh -v ON_ERROR_STOP=1 < "$1"')
+        expect(w).not.toContain('/scripts/pooler-psql.sh')
+        expect(w).not.toMatch(/PASSWORD=|--password|-W\b/)
+      })
+    })
+  }
+)

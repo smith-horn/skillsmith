@@ -248,15 +248,20 @@ describe('parseEnv', () => {
     }
   })
 
-  // SMI-7325 T14: RECHECK_STUCK_ROW_MODE. Unset = shadow, exact values, anything else = off + invalid.
+  // SMI-7325 T14: RECHECK_STUCK_ROW_MODE. Unset or empty = off, exact values, anything else = off + invalid.
   describe('RECHECK_STUCK_ROW_MODE', () => {
-    it('unset or empty means shadow, with nothing invalid', () => {
+    it('unset or empty means off (shadow and apply are explicit), with nothing invalid', () => {
       expect(parseEnv()).toMatchObject({
-        RECHECK_STUCK_ROW_MODE: 'shadow',
+        RECHECK_STUCK_ROW_MODE: 'off',
         RECHECK_STUCK_ROW_MODE_INVALID: null,
       })
       process.env.RECHECK_STUCK_ROW_MODE = ''
-      expect(parseEnv().RECHECK_STUCK_ROW_MODE).toBe('shadow')
+      expect(parseEnv()).toMatchObject({
+        RECHECK_STUCK_ROW_MODE: 'off',
+        RECHECK_STUCK_ROW_MODE_INVALID: null,
+      })
+      process.env.RECHECK_STUCK_ROW_MODE = '   '
+      expect(parseEnv().RECHECK_STUCK_ROW_MODE).toBe('off')
     })
 
     it.each(['off', 'shadow', 'apply'])('the exact value %s is honoured', (mode) => {
@@ -285,7 +290,9 @@ describe('parseEnv', () => {
     )
 
     it('parseStuckRowMode is pure and total', () => {
-      expect(parseStuckRowMode(undefined)).toEqual({ mode: 'shadow', invalid: null })
+      expect(parseStuckRowMode(undefined)).toEqual({ mode: 'off', invalid: null })
+      expect(parseStuckRowMode('')).toEqual({ mode: 'off', invalid: null })
+      expect(parseStuckRowMode('shadow')).toEqual({ mode: 'shadow', invalid: null })
       expect(parseStuckRowMode('apply')).toEqual({ mode: 'apply', invalid: null })
       expect(parseStuckRowMode('nope')).toEqual({ mode: 'off', invalid: 'nope' })
     })

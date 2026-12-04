@@ -24,13 +24,15 @@
 --   * bounded reads from skills on the first page and on a page ~5,000 rows deep (cursor applied as an index
 --     condition, not a Filter that reads everything before the cursor);
 --   * no Sort or Incremental Sort node (ORDER BY last_seen_at, id served by index order);
---   * an Anti join for the deferral exclusion;
 --   * the excluded count does not sequentially scan skills;
 --   * each function call finishes inside 8 s.
--- The plans are printed as NOTICEs for a human to read. Before the first `apply` run prod has no deferral rows,
--- so the anti-join side is empty and the bounded-read and no-Sort checks are what the run can prove; the
--- first-page bound is limit + the ACTIVE deferrals + slack (every hidden row is read once), the deep-page bound
--- stays limit + slack because its cursor skips every earlier row, deferred or not.
+-- There is deliberately NO requirement for an Anti join node: how the planner executes the deferral exclusion
+-- (Anti join of any algorithm, hashed subplan, ...) is not the property that protects the 8 s limit; how much of
+-- skills is read is. The plans are printed as NOTICEs for a human to read. Before the first `apply` run prod has
+-- no deferral rows, so the bounded-read and no-Sort checks are what the run can prove. The first-page bound is
+-- limit + the rows the anti-join hides under the page predicate (public.recheck_excluded_count: each is read
+-- once and skipped) + slack; the deep-page bound stays limit + slack because its cursor skips every earlier row,
+-- deferred or not.
 -- It also prints (NOTICE only, never a failure) how many old live rows are NOT github.com rows: recheck never
 -- refreshes them, so they sit at the oldest end of the order and inflate first-page reads.
 -- ============================================================================
@@ -116,6 +118,7 @@ DECLARE
   v_limit  integer := 1000;
   v_slack  integer := 1000;
   v_defer  bigint;
+  v_excl   integer;
   v_first  numeric;
   v_bound  numeric;
   -- recheck's own cutoff: rows not seen for 5 days (RECHECK_THRESHOLD_DAYS default)
@@ -140,12 +143,15 @@ BEGIN
     RAISE EXCEPTION 'P1 FAIL: fewer than 5,000 pass-1 candidates, so the deep-page probe cannot run';
   END IF;
 
-  -- First-page bound: the page, plus every ACTIVE deferral (the anti-join hides it, but the scan reads it once),
-  -- plus slack. Computed once, before the loop. The deferrals table is small; deferred_until is indexed.
+  -- First-page bound: the page, plus the EXACT rows the anti-join hides under the page predicate (each is read
+  -- once and skipped: that is what public.recheck_excluded_count counts), plus slack. A deferral whose row has
+  -- been re-sighted, quarantined or is not a github.com row hides nothing, so the count of all active deferrals
+  -- would overstate the allowance. Computed once, before the loop; both numbers are printed.
   SELECT count(*) INTO v_defer FROM public.recheck_deferrals d WHERE d.deferred_until > now();
-  v_first := v_limit + v_defer + v_slack;
-  RAISE NOTICE 'P1 active deferrals: %; first-page bound: % (limit % + deferrals + slack %); deep-page bound: %',
-    v_defer, v_first, v_limit, v_slack, v_limit + v_slack;
+  v_excl := public.recheck_excluded_count(v_cutts);
+  v_first := v_limit + v_excl + v_slack;
+  RAISE NOTICE 'P1 active deferrals: %; rows the anti-join hides (recheck_excluded_count): %; first-page bound: % (limit % + hidden + slack %); deep-page bound: %',
+    v_defer, v_excl, v_first, v_limit, v_slack, v_limit + v_slack;
 
   FOR v_label, v_sql, v_bound IN
     SELECT * FROM (VALUES
@@ -177,9 +183,6 @@ BEGIN
     IF jsonb_path_exists(v_plan, 'strict $.** ? (@."Node Type" like_regex "Sort$")') THEN
       RAISE EXCEPTION 'P1 FAIL: the % plan contains a Sort: ORDER BY is not served by index order', v_label;
     END IF;
-    IF NOT jsonb_path_exists(v_plan, 'strict $.** ? (@."Join Type" == "Anti")') THEN
-      RAISE EXCEPTION 'P1 FAIL: the % plan has no Anti join', v_label;
-    END IF;
     RAISE NOTICE 'P1 % PASS: % rows read from skills', v_label, v_reads;
   END LOOP;
 
@@ -201,7 +204,7 @@ BEGIN
   PERFORM public.recheck_excluded_count(v_cutts);
   t1 := clock_timestamp();
   IF t1 - t0 > interval '8 seconds' THEN RAISE EXCEPTION 'P1 FAIL: recheck_excluded_count took %', t1 - t0; END IF;
-  RAISE NOTICE 'P1 PASS: bounded reads, no Sort, Anti join, no Seq Scan in the count; count in %', t1 - t0;
+  RAISE NOTICE 'P1 PASS: bounded reads, no Sort, no Seq Scan in the count; count in %', t1 - t0;
 END
 $p1$;
 
