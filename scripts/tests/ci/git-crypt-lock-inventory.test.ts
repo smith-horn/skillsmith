@@ -87,17 +87,23 @@ const MUST_CALL: Array<[string, RegExp]> = [
 
 // Only the suites that read an encrypted path may be guarded. A plaintext pin put under describeDecrypted
 // silently stops running on a lane that is locked by design, so the number of guarded suites per file is exact.
+// Adding a LEGITIMATE guarded suite turns this red by design: raise that file's number here and add a MUST_CALL
+// row for the new suite. Comments are stripped before counting. Limit: moving a plaintext `it` INTO an existing
+// guarded suite leaves the count unchanged; the per-suite MUST_CALL titles are the backstop for that.
 const GUARDED_SUITES: Array<[string, number]> = [
   ['scripts/tests/indexer/recheck.deferrals.test.ts', 2],
   ['scripts/tests/indexer/smi7325-prod-plan-check.test.ts', 1],
 ]
 
+const stripComments = (src: string): string =>
+  src.replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|[^:'"`\\])\/\/.*$/gm, '$1')
+
 describe('converted git-crypt readers', () => {
   it.each(GUARDED_SUITES)(
     '%s guards exactly %i suite(s), the ones that read encrypted paths',
     (file, n) => {
-      const text = readFileSync(join(REPO_ROOT, file), 'utf8')
-      expect((text.match(/\bdescribeDecrypted\(/g) ?? []).length).toBe(n)
+      const code = stripComments(readFileSync(join(REPO_ROOT, file), 'utf8'))
+      expect((code.match(/\bdescribeDecrypted\(/g) ?? []).length).toBe(n)
     }
   )
 

@@ -479,9 +479,16 @@ describeDecrypted(MIGRATION, 'recheck_pass1_page cursor and the migration text p
       'CREATE INDEX IF NOT EXISTS recheck_deferrals_active ON public.recheck_deferrals'
     )
     expect(statements).not.toMatch(/\bEXECUTE\b(?!\s+ON\s+FUNCTION)/i)
+    // The property, not just index statements: NO DDL of any kind names skills. ALTER TABLE ... ADD
+    // CONSTRAINT ... UNIQUE would build an index under a heavier lock than the removed fallback.
+    expect(statements).not.toMatch(
+      /\b(?:ALTER\s+TABLE|CREATE\s+(?:UNIQUE\s+)?INDEX|DROP|LOCK\s+TABLE|CLUSTER|REINDEX|TRUNCATE|VACUUM)\b[^;]*?\bskills\b/i
+    )
+    // Presence pair: the scan does see DDL (the deferrals table's own CREATE TABLE and index).
+    expect(statements).toMatch(/\bCREATE\s+TABLE\b[^;]*\brecheck_deferrals\b/i)
   })
 
-  it('the migration header says nothing in the transaction locks skills, and the in-band path never creates the index', () => {
+  it('the migration header states its one lock on skills as measured, and the in-band path never creates the index', () => {
     const header = readText(MIGRATION)
       .split('\n')
       .filter((l) => l.startsWith('--'))
@@ -492,6 +499,10 @@ describeDecrypted(MIGRATION, 'recheck_pass1_page cursor and the migration text p
     expect(header).toContain('Measured on staging 2026-12-04')
     expect(header).not.toContain('Nothing in this transaction locks public.skills')
     expect(header).not.toContain('creates it only where the out-of-band step was skipped')
+    // The observation the claim rests on is stated, and no sentence claims the transaction stays off skills.
+    expect(header).toContain('ACCESS SHARE after CREATE FUNCTION')
+    expect(header).toContain('runs no DDL on public.skills')
+    expect(header).not.toMatch(/off public\.skills|takes no lock on (?:public\.)?skills/i)
   })
 
   it('the cursor is one AND-ed row comparison with COALESCEd bounds, not an OR (a NULL id must not drop rows)', () => {
