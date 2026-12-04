@@ -359,19 +359,30 @@ describe('recheck_pass1_page cursor and the rehearsal plan gate', () => {
   it('S5 lifts the block timeout above 8 s and times each function against 8 s on its own', () => {
     // The whole DO block is one statement: under the file-wide 8 s timeout it would be cancelled
     // before any per-call timing check could name the slow call (governance Low-G1).
-    const LIFT = "SET LOCAL statement_timeout = '60s';"
-    const s5 = rehearsal.indexOf('DO $s5$')
-    const lift = rehearsal.lastIndexOf(LIFT, s5)
+    // Raw text, not norm(): the checks below are line-anchored, and norm() joins lines.
+    const raw = readFileSync(
+      resolve(REPO_ROOT, 'scripts/staging/smi-7325-recheck-deferrals-rehearsal.sql'),
+      'utf-8'
+    )
+    const s5 = raw.indexOf('\nDO $s5$')
     expect(s5).toBeGreaterThan(-1)
-    expect(lift).toBeGreaterThan(-1)
-    // Nothing between the lift and the block may set the timeout back down.
-    expect(rehearsal.slice(lift + LIFT.length, s5)).not.toContain('statement_timeout')
-    expect(rehearsal).toContain(
-      "IF t1 - t0 > interval '8 seconds' THEN RAISE EXCEPTION 'S5 FAIL: recheck_pass1_page took %'"
-    )
-    expect(rehearsal).toContain(
-      "IF t1 - t0 > interval '8 seconds' THEN RAISE EXCEPTION 'S5 FAIL: recheck_excluded_count took %'"
-    )
+    // The lift must be a real statement at line start (a commented-out copy must not count),
+    // and the LAST timeout statement before the block.
+    const lifts = [...raw.slice(0, s5).matchAll(/^SET LOCAL statement_timeout = '60s';$/gm)]
+    expect(lifts.length).toBeGreaterThan(0)
+    const lift = lifts[lifts.length - 1]
+    const between = raw.slice((lift.index ?? 0) + lift[0].length, s5)
+    expect(between).not.toContain('statement_timeout')
+    expect(between).not.toMatch(/\bRESET\b/i)
+    // Each function is timed on its own: a fresh t0 sits between the two RAISEs.
+    const body = raw.slice(s5)
+    const r1 = body.indexOf("RAISE EXCEPTION 'S5 FAIL: recheck_pass1_page took %'")
+    const r2 = body.indexOf("RAISE EXCEPTION 'S5 FAIL: recheck_excluded_count took %'")
+    expect(r1).toBeGreaterThan(-1)
+    expect(r2).toBeGreaterThan(r1)
+    expect(body.slice(r1, r2)).toMatch(/^\s*t0 := clock_timestamp\(\);$/m)
+    expect(body.slice(r1, r2)).toContain("IF t1 - t0 > interval '8 seconds'") // r2's own guard
+    expect(body.slice(0, r1)).toContain("IF t1 - t0 > interval '8 seconds'") // r1's own guard
   })
 
   it('the gate asserts plan PROPERTIES through jsonb_path, never index names', () => {
