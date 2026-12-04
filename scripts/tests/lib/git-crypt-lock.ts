@@ -32,14 +32,16 @@ const FLAGS = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK
 
 export type EncryptedState = 'cipher' | 'plain' | 'empty'
 
-// SMI-7298 Wave 3: the runtime tripwire (vitest.encrypted-read-tripwire.ts) publishes its allowance
-// mechanism on a process global. It is PRIVATE to this module on purpose: this file exports no way
-// to open an allowance, because a caller-supplied callback inside one is a raw read that never
-// checks the lock (on a locked tree it would return ciphertext as if it were source). The only
-// reads that run under an allowance are the ones below, each of which checks the lock first or
-// classifies the bytes itself. Absent a tripwire (a script outside vitest), reads run unchanged.
+// SMI-7298 Wave 3: under vitest the runtime tripwire (vitest.encrypted-read-tripwire.ts) makes every
+// raw read of the encrypted trees throw, so this module cannot read them itself. It asks the
+// tripwire for ONE closed operation instead: `readProtected(path): Buffer` (no-follow open, regular
+// file check, read to the end, close; no callback, no descriptor, no stream). That channel does not
+// check the lock: THIS module does, on the bytes it gets back (readDecrypted and everything built
+// on it). Nothing here is exported, and there is no allowance to open: a test that calls the
+// tripwire's channel directly bypasses the lock check on purpose (ADR-186 section 4, out of scope).
+// With no tripwire (a script outside vitest) the same read runs inline.
 interface Tripwire {
-  allow<T>(paths: readonly string[], fn: () => T): T
+  readProtected(path: string): Buffer
 }
 function tripwire(): Tripwire | undefined {
   return (globalThis as unknown as Record<symbol, Tripwire | undefined>)[
@@ -47,23 +49,17 @@ function tripwire(): Tripwire | undefined {
   ]
 }
 
-/** Runs the guard's own read of `path` under an exact-path allowance that ends when it returns. */
-function allowRead<T>(path: string, fn: () => T): T {
-  const t = tripwire()
-  return t ? t.allow([path], fn) : fn()
-}
-
-/** Opens, classifies and closes inside one allowance: no descriptor or stream leaves this function. */
+/** Opens, classifies and closes in one call: no descriptor or stream leaves this function. */
 function readWhole(path: string): Buffer {
-  return allowRead(path, () => {
-    const fd = openSync(path, FLAGS)
-    try {
-      if (!fstatSync(fd).isFile()) throw new Error(`not a regular file: ${path}`)
-      return readFileSync(fd)
-    } finally {
-      closeSync(fd)
-    }
-  })
+  const t = tripwire()
+  if (t) return t.readProtected(path)
+  const fd = openSync(path, FLAGS)
+  try {
+    if (!fstatSync(fd).isFile()) throw new Error(`not a regular file: ${path}`)
+    return readFileSync(fd)
+  } finally {
+    closeSync(fd)
+  }
 }
 
 function stateOf(body: Buffer): EncryptedState {

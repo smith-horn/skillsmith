@@ -106,6 +106,18 @@ const SELF_EXEMPT_FILES = new Set([
   'docs/internal/index.md',
 ])
 
+const SUPPRESSIBLE_READ_ERRORS = new Set(['ENOENT', 'ENOTDIR', 'EISDIR', 'EACCES'])
+
+/** True for an fs error that means "this path cannot be read as a text file" and nothing else. */
+export function isSuppressibleReadError(err) {
+  return (
+    err !== null &&
+    typeof err === 'object' &&
+    typeof err.code === 'string' &&
+    SUPPRESSIBLE_READ_ERRORS.has(err.code)
+  )
+}
+
 const UNSET_RE = /--unset/
 const FILTER_GIT_CRYPT_RE = /filter\.git-crypt/
 
@@ -161,7 +173,8 @@ function walk(dir, out) {
  * @returns {Array<{file: string, line: number, text: string}>}
  */
 export function findGitCryptUnsetRemediations(repoRoot, opts = {}) {
-  const readText = opts.readText ?? ((full) => readFileSync(full, 'utf8'))
+  const injected = typeof opts.readText === 'function'
+  const readText = injected ? opts.readText : (full) => readFileSync(full, 'utf8')
   const files = []
   walk(repoRoot, files)
 
@@ -175,9 +188,10 @@ export function findGitCryptUnsetRemediations(repoRoot, opts = {}) {
     try {
       content = readText(full)
     } catch (err) {
-      // An fs error (binary/unreadable) cannot hold a matching text line. Anything without an fs
-      // `code` is not that: a guard refusal (an undeclared lock) must reach the caller.
-      if (err && typeof err === 'object' && 'code' in err) continue
+      // Only the DEFAULT reader's own "not readable as a file" errors are skipped (nothing in an
+      // unreadable file can be a remediation line). Anything an injected reader throws, a guard
+      // refusal included, always reaches the caller.
+      if (!injected && isSuppressibleReadError(err)) continue
       throw err
     }
     if (!FILTER_GIT_CRYPT_RE.test(content) || !UNSET_RE.test(content)) continue

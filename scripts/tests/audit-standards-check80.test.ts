@@ -139,6 +139,11 @@ describe('Check 80: the finder', () => {
     expect(hits).toEqual([{ file: T, line: 3, spec: TARGET }])
   })
 
+  it('KNOWN FALSE POSITIVE (kept, conservative): a locally shadowed require is still named', () => {
+    const body = `function load(require: (p: string) => unknown) {\n  return require('${TARGET}')\n}\n`
+    expect(findEncryptedImports(tree({ [T]: body })).map((h) => h.line)).toEqual([2])
+  })
+
   it('one offender among clean files is still found', () => {
     const hits = findEncryptedImports(
       tree({

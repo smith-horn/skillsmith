@@ -42,63 +42,118 @@ function configs(dir = ROOT, rel = ''): string[] {
 }
 
 const PRESET_SPEC = /(?:^|\/)vitest\.preset(?:\.ts)?$/
+const TRIPWIRE_PATH = /(?:^|\/)vitest\.encrypted-read-tripwire\.ts$/
+
+type Setup = 'none' | 'preset' | 'ok' | 'bad'
 
 /**
- * True when the config really installs the tripwire. Either it SPREADS `sharedTestConfig` (imported
- * from the preset) and never sets `setupFiles` itself, or every `setupFiles` value it sets is an
- * array whose first entry is the tripwire (`ENCRYPTED_READ_TRIPWIRE_FILE` imported from the preset,
- * or the tripwire file's own path). Read from the syntax tree, so an unused import, a comment, or a
- * `setupFiles` written after the spread (which replaces the preset's list) cannot satisfy it.
+ * True when the config really installs the tripwire. It follows the DEFAULT EXPORT: the object
+ * passed to `defineConfig` (a local identifier is resolved), then that object's `test` property,
+ * then that object's members IN ORDER. The result is decided by the last thing to touch
+ * `setupFiles`: a spread of `sharedTestConfig` (imported from the preset) installs it; a
+ * `setupFiles` array installs it only when its first entry names the tripwire (the preset's
+ * `ENCRYPTED_READ_TRIPWIRE_FILE`, or a path ending in the tripwire file). Any other spread, a
+ * computed key, or a conditional that does not name it in every branch is rejected, and a spread or
+ * `setupFiles` in any object that is not the exported one's `test` does not count.
  */
 export function installsTripwire(text: string): boolean {
   const sf = ts.createSourceFile('config.ts', text, ts.ScriptTarget.Latest, true)
   const shared = new Set<string>()
   const tripwireConst = new Set<string>()
-  let spreads = false
-  const setupFiles: ts.Expression[] = []
-  const visit = (n: ts.Node): void => {
+  const locals = new Map<string, ts.Expression>()
+  let exported: ts.Expression | undefined
+  for (const st of sf.statements) {
     if (
-      ts.isImportDeclaration(n) &&
-      ts.isStringLiteral(n.moduleSpecifier) &&
-      PRESET_SPEC.test(n.moduleSpecifier.text) &&
-      n.importClause?.namedBindings &&
-      ts.isNamedImports(n.importClause.namedBindings)
+      ts.isImportDeclaration(st) &&
+      ts.isStringLiteral(st.moduleSpecifier) &&
+      PRESET_SPEC.test(st.moduleSpecifier.text) &&
+      st.importClause?.namedBindings &&
+      ts.isNamedImports(st.importClause.namedBindings)
     ) {
-      for (const e of n.importClause.namedBindings.elements) {
+      for (const e of st.importClause.namedBindings.elements) {
         const imported = (e.propertyName ?? e.name).text
         if (imported === 'sharedTestConfig') shared.add(e.name.text)
         if (imported === 'ENCRYPTED_READ_TRIPWIRE_FILE') tripwireConst.add(e.name.text)
       }
     }
-    if (
-      ts.isSpreadAssignment(n) &&
-      ts.isIdentifier(n.expression) &&
-      shared.has(n.expression.text)
-    ) {
-      spreads = true
+    if (ts.isVariableStatement(st)) {
+      for (const d of st.declarationList.declarations) {
+        if (ts.isIdentifier(d.name) && d.initializer) locals.set(d.name.text, d.initializer)
+      }
     }
-    if (
-      ts.isPropertyAssignment(n) &&
-      (ts.isIdentifier(n.name) || ts.isStringLiteral(n.name)) &&
-      n.name.text === 'setupFiles'
-    ) {
-      setupFiles.push(n.initializer)
-    }
-    ts.forEachChild(n, visit)
+    if (ts.isExportAssignment(st) && !st.isExportEquals) exported = st.expression
   }
-  visit(sf)
-  // The first entry names the tripwire: the preset's constant, or a path string for the tripwire file
-  // anywhere inside it (a plain literal, or fileURLToPath(new URL('../vitest.encrypted-read-tripwire.ts', ...))).
+
+  const unwrap = (e: ts.Expression): ts.Expression => {
+    let x = e
+    while (ts.isParenthesizedExpression(x) || ts.isAsExpression(x) || ts.isSatisfiesExpression(x)) {
+      x = x.expression
+    }
+    return x
+  }
+  const resolve = (e: ts.Expression, depth = 0): ts.Expression | undefined => {
+    const x = unwrap(e)
+    if (ts.isIdentifier(x) && depth < 5) {
+      const v = locals.get(x.text)
+      return v ? resolve(v, depth + 1) : undefined
+    }
+    return x
+  }
   const mentionsTripwirePath = (n: ts.Node): boolean =>
-    (ts.isStringLiteralLike(n) && /(?:^|\/)vitest\.encrypted-read-tripwire\.ts$/.test(n.text)) ||
+    (ts.isStringLiteralLike(n) && TRIPWIRE_PATH.test(n.text)) ||
     ts.forEachChild(n, (c) => (mentionsTripwirePath(c) ? true : undefined)) === true
   const namesTripwireFirst = (e: ts.Expression): boolean => {
-    if (!ts.isArrayLiteralExpression(e) || e.elements.length === 0) return false
-    const first = e.elements[0]
+    const x = resolve(e)
+    if (!x) return false
+    if (ts.isConditionalExpression(x)) {
+      return namesTripwireFirst(x.whenTrue) && namesTripwireFirst(x.whenFalse)
+    }
+    if (!ts.isArrayLiteralExpression(x) || x.elements.length === 0) return false
+    const first = x.elements[0]
     return (ts.isIdentifier(first) && tripwireConst.has(first.text)) || mentionsTripwirePath(first)
   }
-  if (setupFiles.length > 0) return setupFiles.every(namesTripwireFirst)
-  return spreads
+
+  /** What the members of a `test` object leave `setupFiles` as, in order. */
+  const setupOf = (e: ts.Expression): Setup => {
+    const x = resolve(e)
+    if (!x) return 'bad'
+    if (ts.isConditionalExpression(x)) {
+      const [t, f] = [setupOf(x.whenTrue), setupOf(x.whenFalse)]
+      return (t === 'preset' || t === 'ok') && (f === 'preset' || f === 'ok') ? 'ok' : 'bad'
+    }
+    if (!ts.isObjectLiteralExpression(x)) return 'bad'
+    let state: Setup = 'none'
+    for (const m of x.properties) {
+      if (ts.isSpreadAssignment(m)) {
+        const inner = unwrap(m.expression)
+        state = ts.isIdentifier(inner) && shared.has(inner.text) ? 'preset' : 'bad'
+      } else if (ts.isPropertyAssignment(m)) {
+        if (ts.isComputedPropertyName(m.name)) state = 'bad'
+        else if (m.name.getText(sf).replace(/['"]/g, '') === 'setupFiles') {
+          state = namesTripwireFirst(m.initializer) ? 'ok' : 'bad'
+        }
+      } else if (ts.isShorthandPropertyAssignment(m) && m.name.text === 'setupFiles') {
+        state = 'bad'
+      }
+    }
+    return state
+  }
+
+  if (!exported) return false
+  let cfg = resolve(exported)
+  if (cfg && ts.isCallExpression(cfg) && cfg.arguments.length > 0) cfg = resolve(cfg.arguments[0])
+  if (!cfg || !ts.isObjectLiteralExpression(cfg)) return false
+  let test: ts.Expression | undefined
+  for (const m of cfg.properties) {
+    if (ts.isSpreadAssignment(m))
+      test = undefined // an unknown spread may replace `test`
+    else if (ts.isPropertyAssignment(m) && !ts.isComputedPropertyName(m.name)) {
+      if (m.name.getText(sf).replace(/['"]/g, '') === 'test') test = m.initializer
+    }
+  }
+  if (!test) return false
+  const state = setupOf(test)
+  return state === 'preset' || state === 'ok'
 }
 
 describe('every vitest config installs the encrypted-read tripwire', () => {
@@ -120,7 +175,28 @@ describe('every vitest config installs the encrypted-read tripwire', () => {
   const HEAD = "import { defineConfig } from 'vitest/config'\n"
   const IMPORT =
     "import { sharedTestConfig, ENCRYPTED_READ_TRIPWIRE_FILE } from './vitest.preset'\n"
-  it('CONTROL: the positives are accepted', () => {
+  it('CONTROL: the positives are accepted, including resolved local identifiers', () => {
+    expect(
+      installsTripwire(
+        HEAD +
+          IMPORT +
+          'const t = { ...sharedTestConfig }\nexport default defineConfig({ test: t })'
+      )
+    ).toBe(true)
+    expect(
+      installsTripwire(
+        HEAD +
+          IMPORT +
+          'const cfg = { test: { ...sharedTestConfig } }\nexport default defineConfig(cfg)'
+      )
+    ).toBe(true)
+    expect(
+      installsTripwire(
+        HEAD +
+          IMPORT +
+          'export default defineConfig({ test: process.env.X ? { ...sharedTestConfig } : { ...sharedTestConfig, retry: 0 } })'
+      )
+    ).toBe(true)
     expect(
       installsTripwire(
         HEAD + IMPORT + 'export default defineConfig({ test: { ...sharedTestConfig } })'
@@ -169,6 +245,48 @@ describe('every vitest config installs the encrypted-read tripwire', () => {
       HEAD +
         IMPORT +
         'export default defineConfig({ test: { setupFiles: ["./a.ts", ENCRYPTED_READ_TRIPWIRE_FILE] } })',
+    ],
+    [
+      'an unused spread of sharedTestConfig in another object',
+      HEAD +
+        IMPORT +
+        'const unrelated = { ...sharedTestConfig }\nexport default defineConfig({ test: {} })',
+    ],
+    [
+      'setupFiles naming the tripwire in an object that is not the exported test',
+      HEAD +
+        IMPORT +
+        'const other = { setupFiles: [ENCRYPTED_READ_TRIPWIRE_FILE] }\nexport default defineConfig({ test: {} })',
+    ],
+    [
+      'a spread of the preset in a sibling of test, not in test',
+      HEAD + IMPORT + 'export default defineConfig({ ...sharedTestConfig, test: {} })',
+    ],
+    [
+      'an unknown spread after the preset spread',
+      HEAD + IMPORT + 'export default defineConfig({ test: { ...sharedTestConfig, ...other } })',
+    ],
+    [
+      'a computed setupFiles key',
+      HEAD +
+        IMPORT +
+        "export default defineConfig({ test: { ...sharedTestConfig, ['setupFiles']: [] } })",
+    ],
+    [
+      'a conditional test whose one branch lacks the preset',
+      HEAD +
+        IMPORT +
+        'export default defineConfig({ test: process.env.X ? { ...sharedTestConfig } : {} })',
+    ],
+    [
+      'a conditional setupFiles that names the tripwire in one branch only',
+      HEAD +
+        IMPORT +
+        "export default defineConfig({ test: { setupFiles: process.env.X ? [ENCRYPTED_READ_TRIPWIRE_FILE] : ['./a.ts'] } })",
+    ],
+    [
+      'no default export at all',
+      HEAD + IMPORT + 'export const config = defineConfig({ test: { ...sharedTestConfig } })',
     ],
     [
       'a spread of a local object that merely shares the name',

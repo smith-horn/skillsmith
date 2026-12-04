@@ -15,6 +15,11 @@
  * import fails loudly on ciphertext, and `importDecrypted` is the sanctioned form). The file is
  * parsed with the TypeScript compiler API. No taint propagation, no baseline, no opt-out.
  *
+ * Known false positive, kept on purpose: the parser does not resolve scopes, so a locally shadowed
+ * `require` (a parameter or variable named `require`) called with a literal relative specifier into
+ * supabase/functions is still named. Being conservative here costs a rename; resolving scopes would
+ * risk a miss. Pinned by a test.
+ *
  * @module scripts/lib/audit-check80-encrypted-imports
  */
 import { readdirSync, readFileSync } from 'node:fs'
