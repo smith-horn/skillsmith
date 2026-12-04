@@ -27,7 +27,7 @@
  */
 
 import { describe, it, expect, afterAll } from 'vitest'
-import { readFileSync, writeFileSync, mkdtempSync, rmSync } from 'node:fs'
+import { writeFileSync, mkdtempSync, rmSync } from 'node:fs'
 import { resolve, dirname, join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { fileURLToPath } from 'node:url'
@@ -39,7 +39,7 @@ import {
   extractScannerBody,
   isGitCryptEncrypted,
 } from './parity-utils.ts'
-import { lockedSkipReason } from '../lib/git-crypt-lock.ts'
+import { lockedSkipReason, readUnlocked } from '../lib/git-crypt-lock.ts'
 
 const __filename = fileURLToPath(import.meta.url)
 const __dirname = dirname(__filename)
@@ -516,8 +516,8 @@ describe('Deno <-> Node security-scanner-edge parity (SMI-4960)', () => {
   it.skipIf(denoCompoundEncrypted)(
     'security-scanner-edge.compound.ts twins are byte-identical modulo the @module header line',
     () => {
-      const node = normalizeWs(readFileSync(NODE_SCANNER_COMPOUND, 'utf-8'))
-      const deno = readFileSync(DENO_SCANNER_COMPOUND, 'utf-8').replace(
+      const node = normalizeWs(readUnlocked(NODE_SCANNER_COMPOUND))
+      const deno = readUnlocked(DENO_SCANNER_COMPOUND).replace(
         '@module _shared/security-scanner-edge.compound',
         '@module scripts/indexer/_shared/security-scanner-edge.compound (Node port)'
       )
@@ -532,8 +532,8 @@ describe('Deno <-> Node security-scanner-edge parity (SMI-4960)', () => {
   it.skipIf(denoPathsEncrypted)(
     'security-scanner-edge.paths.ts twins are byte-identical modulo the @module header line',
     () => {
-      const node = normalizeWs(readFileSync(NODE_SCANNER_PATHS, 'utf-8'))
-      const deno = readFileSync(DENO_SCANNER_PATHS, 'utf-8').replace(
+      const node = normalizeWs(readUnlocked(NODE_SCANNER_PATHS))
+      const deno = readUnlocked(DENO_SCANNER_PATHS).replace(
         '@module _shared/security-scanner-edge.paths',
         '@module scripts/indexer/_shared/security-scanner-edge.paths (Node port)'
       )
@@ -1042,7 +1042,7 @@ describe('core <-> edge sensitive_path/typosquat weight, coefficient, and co-sig
   // silently widen the prod escalation gate beyond what core does, which is
   // its own bug class.
   function extractCoSignalMinSeverity(filePath: string): Record<string, string> {
-    const source = readFileSync(filePath, 'utf-8')
+    const source = readUnlocked(filePath)
     const m = source.match(
       /CO_SIGNAL_MIN_SEVERITY:\s*Partial<Record<[^>]*>>\s*=\s*\{([\s\S]*?)\n\}/
     )
@@ -1128,7 +1128,7 @@ describe('core <-> edge CATEGORY_WEIGHTS/CATEGORY_COEFFICIENTS structural covera
   ])
 
   function extractCoreFindingTypes(): string[] {
-    const source = readFileSync(CORE_TYPES, 'utf-8')
+    const source = readUnlocked(CORE_TYPES)
     const unionMatch = source.match(/export type SecurityFindingType =\s*([\s\S]*?)\n\n/)
     if (!unionMatch) {
       throw new Error(
@@ -1336,7 +1336,7 @@ describe('core <-> edge behavioral fixture parity — sensitive_path + locality 
       files.push(['edge (Deno twin)', DENO_SCANNER_EXEC])
     }
     for (const [label, filePath] of files) {
-      const src = readFileSync(filePath, 'utf-8')
+      const src = readUnlocked(filePath)
       expect(
         src,
         `${label}: locality-gate window moved — update LOCALITY_BOUNDARY and the boundary fixtures in this file`
@@ -1465,8 +1465,8 @@ describe('Deno <-> Node skill-processor.security parity (SMI-5436 Wave 0)', () =
   it.skipIf(denoSecEncrypted)(
     'security.ts twins are byte-identical modulo import-path prefix, doc comment runtime marker, and the SMI-6033 typosquat-source divergence',
     () => {
-      const node = readFileSync(NODE_SKILL_PROC_SECURITY, 'utf-8')
-      const deno = readFileSync(DENO_SKILL_PROC_SECURITY, 'utf-8')
+      const node = readUnlocked(NODE_SKILL_PROC_SECURITY)
+      const deno = readUnlocked(DENO_SKILL_PROC_SECURITY)
       const normalizedDeno = deno
         // Group 1: Normalize all _shared import paths (Wave 0+2 added 4 such imports)
         .replaceAll("from '../_shared/", "from './_shared/")
@@ -1724,7 +1724,7 @@ describe('core query-shape parity: typosquat-reference top-starred query (SMI-60
   // Deliberately does not try to match the whole function — only this chain
   // is expected to be identical between the two implementations.
   const extractTopStarredQuery = (path: string): string => {
-    const source = readFileSync(path, 'utf-8')
+    const source = readUnlocked(path)
     const match = source.match(
       /\.from\('skills'\)\s*\.select\('id, author, name, stars, repo_url'[\s\S]*?\.limit\(REFERENCE_PAGE_SIZE\)/
     )
@@ -1744,8 +1744,8 @@ describe('core query-shape parity: typosquat-reference top-starred query (SMI-60
   )
 
   it.skipIf(denoEncrypted)('TOP_STARRED_REFERENCE_LIMIT is 200 on both twins', () => {
-    const deno = readFileSync(DENO_TYPOSQUAT_REFERENCE, 'utf-8')
-    const node = readFileSync(NODE_TYPOSQUAT_REFERENCE, 'utf-8')
+    const deno = readUnlocked(DENO_TYPOSQUAT_REFERENCE)
+    const node = readUnlocked(NODE_TYPOSQUAT_REFERENCE)
     expect(deno).toMatch(/export const TOP_STARRED_REFERENCE_LIMIT = 200/)
     expect(node).toMatch(/export const TOP_STARRED_REFERENCE_LIMIT = 200/)
   })
@@ -1781,8 +1781,8 @@ describe('Deno <-> Node skill-processor.security.tree parity (SMI-6033 Wave 2)',
   it.skipIf(denoTreeEncrypted)(
     'security.tree.ts twins are byte-identical modulo import path, runtime marker, env access, and the SHARED-STATE NOTE isolate-reuse divergence',
     () => {
-      const node = readFileSync(NODE_SKILL_PROC_SECURITY_TREE, 'utf-8')
-      const deno = readFileSync(DENO_SKILL_PROC_SECURITY_TREE, 'utf-8')
+      const node = readUnlocked(NODE_SKILL_PROC_SECURITY_TREE)
+      const deno = readUnlocked(DENO_SKILL_PROC_SECURITY_TREE)
       const normalizedDeno = deno
         .replaceAll("from '../_shared/", "from './_shared/")
         .replace(
@@ -1814,7 +1814,7 @@ describe('Deno <-> Node skill-processor.security.tree parity (SMI-6033 Wave 2)',
   // comment above), so only the newly-added function is pinned. Bounded regex
   // rather than extractBody, which matches `export function` only.
   const extractFetchFullRepoTree = (path: string): string => {
-    const source = readFileSync(path, 'utf-8')
+    const source = readUnlocked(path)
     const match = source.match(/export async function fetchFullRepoTree\([\s\S]*?\n\}/)
     if (!match) throw new Error(`fetchFullRepoTree not found in ${path}`)
     return match[0]
@@ -1835,7 +1835,7 @@ describe('Deno <-> Node skill-processor.security.tree parity (SMI-6033 Wave 2)',
       for (const path of [NODE_TREES_SEARCH, DENO_TREES_SEARCH]) {
         const body = extractInterface(path, 'TreeEntry')
         expect(body, `TreeEntry not exported from ${path}`).toContain('size?: number')
-        expect(readFileSync(path, 'utf-8')).toContain('export interface TreeEntry')
+        expect(readUnlocked(path)).toContain('export interface TreeEntry')
       }
     }
   )
@@ -1868,7 +1868,7 @@ describe('Deno <-> Node skill-processor.security.tree parity (SMI-6033 Wave 2)',
   it('both surfaces cap the extended glob at the same 20 files', async () => {
     const treeMod = await import(NODE_SKILL_PROC_SECURITY_TREE)
     expect(treeMod.MAX_EXTENDED_SIBLING_FILES).toBe(20)
-    expect(readFileSync(CORE_BUNDLED_SIBLING_SCAN, 'utf-8')).toMatch(
+    expect(readUnlocked(CORE_BUNDLED_SIBLING_SCAN)).toMatch(
       /export const MAX_EXTENDED_SIBLING_FILES = 20/
     )
   })

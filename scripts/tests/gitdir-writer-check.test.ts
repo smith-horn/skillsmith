@@ -13,10 +13,11 @@
  * has nothing to enumerate otherwise.
  */
 import { execFileSync } from 'node:child_process'
-import { mkdirSync, rmSync, writeFileSync } from 'node:fs'
-import { dirname, join } from 'node:path'
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { afterEach, describe, expect, it } from 'vitest'
+import { readDecrypted } from './lib/git-crypt-lock.ts'
 // @ts-expect-error - .mjs helper has no typings
 import {
   evaluateAbsoluteSeparateGitDirWriters,
@@ -29,6 +30,27 @@ import { makeFixtureEnv, makeFixtureTempDir } from './_lib/git-fixture-env.js'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const REPO_ROOT = join(__dirname, '..', '..')
+
+// The live scan reads every tracked file, the git-crypt trees included. Files there go through the
+// guard (SMI-7298). A declared lock reads as EMPTY text: ciphertext cannot contain an absolute
+// separate-git-dir write, and the file still counts as checked exactly as a raw read of the
+// ciphertext would have counted it. An undeclared lock throws, and an injected reader's error is
+// never swallowed.
+const ENCRYPTED_TREES = ['supabase/functions/', 'supabase/migrations/'].map((t) =>
+  resolve(REPO_ROOT, t)
+)
+const UNREADABLE = new Set(['ENOENT', 'ENOTDIR', 'EISDIR', 'EACCES'])
+const readTracked = (full: string): string | null => {
+  if (ENCRYPTED_TREES.some((t) => full.startsWith(t))) return readDecrypted(full) ?? ''
+  try {
+    return readFileSync(full, 'utf8')
+  } catch (err) {
+    // A tracked path with no file on disk (a submodule entry): "unreadable, skip", as the default
+    // reader does. Only for files outside the encrypted trees; the guard's errors above propagate.
+    if (UNREADABLE.has((err as NodeJS.ErrnoException).code ?? '')) return null
+    throw err
+  }
+}
 
 // A full `git ls-files` enumeration + readFileSync of every tracked file
 // legitimately exceeds the 15s vitest.preset.ts default under normal
@@ -58,6 +80,31 @@ describe('findAbsoluteSeparateGitDirWriters (fixture cases)', () => {
     execFileSync('git', ['add', '-A'], { cwd: root, env })
     return root
   }
+
+  it('an injected reader is used and its errors are never swallowed', () => {
+    const root = makeFixtureRepo({ 'a.txt': 'x\n', 'b.txt': 'y\n' })
+    const seen: string[] = []
+    const ok = findAbsoluteSeparateGitDirWriters(root, {
+      readText: (full: string) => {
+        seen.push(full)
+        return 'nothing\n'
+      },
+    })
+    expect(ok.filesChecked).toBe(2)
+    expect(seen.map((p) => p.slice(root.length + 1)).sort()).toEqual(['a.txt', 'b.txt'])
+    for (const err of [
+      Object.assign(new Error('enoent'), { code: 'ENOENT' }),
+      new Error('refused'),
+    ]) {
+      expect(() =>
+        findAbsoluteSeparateGitDirWriters(root, {
+          readText: () => {
+            throw err
+          },
+        })
+      ).toThrow(err.message)
+    }
+  })
 
   afterEach(() => {
     for (const r of roots) rmSync(r, { recursive: true, force: true })
@@ -401,7 +448,9 @@ describe(`SMI-6515 Wave 2: live repo scan (git ls-files usable here: ${GIT_LS_FI
         )
         return
       }
-      const { filesChecked, findings } = findAbsoluteSeparateGitDirWriters(REPO_ROOT)
+      const { filesChecked, findings } = findAbsoluteSeparateGitDirWriters(REPO_ROOT, {
+        readText: readTracked,
+      })
       expect(findings).toEqual([])
       // Anti-vacuous check: a PASS with a zero denominator would mean the
       // scan silently examined nothing, which is not a real PASS.

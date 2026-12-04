@@ -30,9 +30,9 @@
  * @module scripts/tests/supabase/skills-refresh-metadata-pg-cron.test-helpers
  */
 
-import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { extractLatestFunction, type TestConn, type PsqlSession } from './pg-session.ts'
+import { readUnlocked } from '../lib/git-crypt-lock.ts'
 
 export { PsqlSession, type TestConn } from './pg-session.ts'
 
@@ -91,8 +91,7 @@ export function requireTestConn(): TestConn {
   return conn
 }
 
-const readFile = (dir: string, file: string): string =>
-  readFileSync(join(process.cwd(), dir, file), 'utf8')
+const readFile = (dir: string, file: string): string => readUnlocked(join(process.cwd(), dir, file))
 
 /** The migration without its pg_net line; asserts the line existed so the strip cannot be a no-op. */
 export function migrationForHarness(): string {

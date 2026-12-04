@@ -26,8 +26,8 @@
  * minimal fixtures carrying only the columns the helper bodies reference.
  */
 
-import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { readUnlocked } from './lib/git-crypt-lock.ts'
 
 const MIGRATIONS = join(process.cwd(), 'supabase/migrations')
 
@@ -88,7 +88,7 @@ const EXTRACTS: Extract[] = [
 
 /** The first line-anchored occurrence of `start` in `file`, through its terminating `;`. */
 export function extractStatement({ file, start, kind }: Extract): string {
-  const sql = readFileSync(join(MIGRATIONS, file), 'utf8')
+  const sql = readUnlocked(join(MIGRATIONS, file))
   const idx = sql.split('\n').findIndex((line) => line.startsWith(start))
   if (idx < 0) throw new Error(`SMI-6114 fixture: "${start}" not found at a line start in ${file}`)
   const rest = sql.split('\n').slice(idx).join('\n')

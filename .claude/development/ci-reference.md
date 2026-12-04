@@ -47,7 +47,18 @@ lane declared (`SKILLSMITH_GIT_CRYPT_EXPECTED_LOCKED=1`, written only by
 `scripts/ci/declare-git-crypt-lane.sh` and
 `scripts/ci/declare-git-crypt-locked-by-design.sh`) makes config load throw, as
 does a mixed or unreadable tree. Tests that read encrypted files go through
-`scripts/tests/lib/git-crypt-lock.ts`.
+`scripts/tests/lib/git-crypt-lock.ts`. Every vitest config loads
+`vitest.encrypted-read-tripwire.ts` first (SMI-7298 Wave 3): a raw read of
+`supabase/functions` or `supabase/migrations` throws at the call and fails its
+test file in `afterAll` even if the caller swallowed it; the guard reads through
+one closed channel the tripwire publishes (no callback, no descriptor, and the
+lock check stays in the guard; the final path component is never followed, a
+parent-directory symlink is). It has no allowance, mode, baseline or disable
+variable. It does not see child processes,
+worker threads, the module loader or functions captured before it installed, so
+`audit:standards` Check 80 also fails a test-side static import into
+`supabase/functions` (use `importDecrypted`). Proof and limits:
+`scripts/tests/ci/encrypted-read-tripwire.test.ts`.
 
 | Workflow            | Unlocks git-crypt | Vitest config                     | Encrypted tests run? |
 |---------------------|-------------------|-----------------------------------|----------------------|

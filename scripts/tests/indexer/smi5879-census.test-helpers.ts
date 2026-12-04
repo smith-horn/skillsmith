@@ -43,13 +43,13 @@
  * for this item. This is a real, load-bearing gap, not a "nice to have later."
  */
 
-import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import {
   runPsql,
   testConnParamsFromEnv,
   type PgConnParams,
 } from '../../indexer/smi5879-census.pg.ts'
+import { readUnlocked } from '../lib/git-crypt-lock.ts'
 
 const MIGRATION_PATH = join(
   process.cwd(),
@@ -240,15 +240,12 @@ export async function resetSchema(conn: PgConnParams, schemaName: string): Promi
   // parameter "search_path"` because the space breaks the `-c` value in two).
   const scoped: PgConnParams = { ...conn, searchPath: `${schemaName},public` }
   await runPsql(scoped, CREATE_SKILLS_FIXTURE_SQL)
-  const migrationSql = readFileSync(MIGRATION_PATH, 'utf8').replace(/\bpublic\b/g, schemaName)
+  const migrationSql = readUnlocked(MIGRATION_PATH).replace(/\bpublic\b/g, schemaName)
   await runPsql(scoped, migrationSql)
   // SMI-6015 Wave 0: purely additive sibling — new tables/functions plus one
   // CREATE OR REPLACE of an existing function, same schema-substitution
   // treatment as the parent migration above.
-  const shardClaimSql = readFileSync(SHARD_CLAIM_MIGRATION_PATH, 'utf8').replace(
-    /\bpublic\b/g,
-    schemaName
-  )
+  const shardClaimSql = readUnlocked(SHARD_CLAIM_MIGRATION_PATH).replace(/\bpublic\b/g, schemaName)
   await runPsql(scoped, shardClaimSql)
   return scoped
 }

@@ -149,9 +149,14 @@ function listTrackedFiles(repoRoot) {
  * has to be what it claims to have examined.
  *
  * @param {string} repoRoot
+ * @param {{readText?: (fullPath: string) => string | null}} [opts] `readText` (null = unreadable, skip) is injected by a vitest caller
+ *   so files in the git-crypt trees go through scripts/tests/lib/git-crypt-lock.ts (SMI-7298); its
+ *   errors are NEVER swallowed. Only the default reader's are treated as "unreadable, skip".
  * @returns {{filesChecked: number, findings: Array<{file: string, line: number, text: string}>}}
  */
-export function findAbsoluteSeparateGitDirWriters(repoRoot) {
+export function findAbsoluteSeparateGitDirWriters(repoRoot, opts = {}) {
+  const injected = typeof opts.readText === 'function'
+  const readText = injected ? opts.readText : (full) => readFileSync(full, 'utf8')
   const trackedPaths = listTrackedFiles(repoRoot)
 
   let filesChecked = 0
@@ -162,12 +167,14 @@ export function findAbsoluteSeparateGitDirWriters(repoRoot) {
 
     let content
     try {
-      content = readFileSync(join(repoRoot, relPath), 'utf8')
-    } catch {
+      content = readText(join(repoRoot, relPath))
+    } catch (err) {
+      if (injected) throw err
       // Binary/unreadable, or a submodule gitlink entry (a directory on
       // disk, not a file) -- can't contain a matching text line.
       continue
     }
+    if (content === null) continue // an injected reader's explicit "unreadable, skip"
     filesChecked++
     if (!ABSOLUTE_SEPARATE_GIT_DIR_RE.test(content)) continue
 

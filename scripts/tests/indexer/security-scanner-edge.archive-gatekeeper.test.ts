@@ -15,10 +15,10 @@
  *      run through both SecurityScanner.scan() and scanSkillContent()).
  */
 import { describe, it, expect } from 'vitest'
-import { readFileSync } from 'node:fs'
 import { resolve, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { normalizeWs, isGitCryptEncrypted } from './parity-utils.ts'
+import { readUnlocked } from '../lib/git-crypt-lock.ts'
 
 const __filename = fileURLToPath(import.meta.url)
 const __dirname = dirname(__filename)
@@ -63,8 +63,8 @@ describe('Deno <-> Node twin byte-identity (SMI-6033 Wave 2)', () => {
   it.skipIf(denoArchiveEncrypted)(
     'security-scanner-edge.archive.ts twins are byte-identical modulo the @module header line',
     () => {
-      const node = normalizeWs(readFileSync(NODE_SCANNER_ARCHIVE, 'utf-8'))
-      const deno = readFileSync(DENO_SCANNER_ARCHIVE, 'utf-8').replace(
+      const node = normalizeWs(readUnlocked(NODE_SCANNER_ARCHIVE))
+      const deno = readUnlocked(DENO_SCANNER_ARCHIVE).replace(
         '@module _shared/security-scanner-edge.archive',
         '@module scripts/indexer/_shared/security-scanner-edge.archive (Node port)'
       )
@@ -83,8 +83,8 @@ describe('Deno <-> Node twin byte-identity (SMI-6033 Wave 2)', () => {
   it.skipIf(denoFetchCorrelationEncrypted)(
     'security-scanner-edge.fetch-correlation.ts twins are byte-identical modulo the @module header line',
     () => {
-      const node = normalizeWs(readFileSync(NODE_FETCH_CORRELATION, 'utf-8'))
-      const deno = readFileSync(DENO_FETCH_CORRELATION, 'utf-8').replace(
+      const node = normalizeWs(readUnlocked(NODE_FETCH_CORRELATION))
+      const deno = readUnlocked(DENO_FETCH_CORRELATION).replace(
         '@module _shared/security-scanner-edge.fetch-correlation',
         '@module scripts/indexer/_shared/security-scanner-edge.fetch-correlation (Node port)'
       )

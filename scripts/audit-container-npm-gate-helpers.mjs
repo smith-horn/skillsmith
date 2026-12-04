@@ -137,6 +137,12 @@ export function evaluateContainerNpmGate(repoRoot, options = {}) {
     allowlist = CONTAINER_NPM_GATE_ALLOWLIST_JUSTIFICATIONS,
     lockOnlyExemptionVerified = LOCK_ONLY_EXEMPTION_VERIFIED,
   } = options
+  // SMI-7298: `options.readFile(fullPath): Buffer | null` (null = unreadable) is injected by a vitest caller so files in the
+  // git-crypt trees go through scripts/tests/lib/git-crypt-lock.ts (this module knows nothing of the
+  // runtime tripwire). Its errors are NEVER swallowed; only the default reader's are counted as
+  // unreadable.
+  const injected = typeof options.readFile === 'function'
+  const readFile = injected ? options.readFile : (full) => readFileSync(full)
   const inShadow = now < new Date(CHECK_72_SHADOW_END_DATE)
   let entries
   try {
@@ -186,9 +192,14 @@ export function evaluateContainerNpmGate(repoRoot, options = {}) {
     }
     let buf
     try {
-      buf = readFileSync(join(repoRoot, path))
-    } catch {
+      buf = readFile(join(repoRoot, path))
+    } catch (err) {
+      if (injected) throw err
       counts.unreadable++
+      continue
+    }
+    if (buf === null) {
+      counts.unreadable++ // an injected reader's explicit "unreadable"
       continue
     }
     if (buf.includes(0)) {

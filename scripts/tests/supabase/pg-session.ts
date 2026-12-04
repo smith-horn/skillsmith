@@ -18,8 +18,9 @@
  */
 
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
-import { readFileSync, readdirSync } from 'node:fs'
+import { readdirSync } from 'node:fs'
 import { join } from 'node:path'
+import { readUnlocked } from '../lib/git-crypt-lock.ts'
 
 export interface TestConn {
   host: string
@@ -154,7 +155,7 @@ export function extractLatestFunction(functionName: string, label = 'live-pg har
     .filter((f) => f.endsWith('.sql') && !f.endsWith('.disabled'))
     .sort()
     .filter((f) => {
-      const body = readFileSync(join(dir, f), 'utf8')
+      const body = readUnlocked(join(dir, f))
       return !body.includes('\u0000') && body.includes(`CREATE OR REPLACE FUNCTION ${functionName}`)
     })
   const latest = defining.at(-1)
@@ -173,7 +174,7 @@ function extractFunctionFromFile(
   migrationFile: string,
   label: string
 ): string {
-  const src = readFileSync(path, 'utf8')
+  const src = readUnlocked(path)
   assertPlaintext(src, migrationFile, label)
 
   const startRe = new RegExp(`CREATE OR REPLACE FUNCTION ${functionName}\\s*\\(`, 'g')
@@ -218,7 +219,7 @@ export function extractStatement(
   label = 'live-pg harness'
 ): string {
   const path = join(process.cwd(), 'supabase/migrations', migrationFile)
-  const src = readFileSync(path, 'utf8')
+  const src = readUnlocked(path)
   assertPlaintext(src, migrationFile, label)
 
   const start = startPattern.exec(src)
