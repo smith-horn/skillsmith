@@ -24,12 +24,14 @@
 //   - a worker_threads worker;
 //   - a hard link to a protected file (the link has its own path, so it is not under the trees);
 //   - process.binding('fs'): the internal binding is not a patched function (the
-//     miss-captured-before-install fixture covers exactly this);
+//     miss-process-binding fixture covers exactly this);
 //   - a function captured before install: a --require preload in the spawned run keeps the pristine
 //     readFileSync (the miss-preload-captured-function fixture);
+//   - a migration (or function) imported through the module loader with a Vite suffix such as ?raw:
+//     measured not seen (miss-migration-raw-import); Check 80 names the static form of it;
 //   - a symlink in a PARENT directory of a path handed to the guard (miss-guard-follows-parent-symlink).
-// Also not covered: native modules, the module loader (Check 80 covers static imports), another
-// checkout.
+// Also not covered: native modules, the module loader (Check 80 covers static imports into
+// supabase/functions and supabase/migrations), another checkout.
 import fs from 'node:fs'
 import { dirname, join, resolve, sep, relative, basename } from 'node:path'
 import { syncBuiltinESMExports } from 'node:module'
@@ -43,14 +45,10 @@ interface Rec {
   api: string
   path: string
   caller: string
-  frames: string[]
-  testFile: string
-  selfCheck: boolean
 }
 interface State {
   records: Rec[]
   installed: boolean
-  suppress: boolean
   depth: number
   roots: string[]
   /** The guard's closed read. No lock check here; see the header. */
@@ -62,8 +60,10 @@ const REPO_ROOT = dirname(urlToPath(import.meta.url))
 // The read flags readProtected uses: never through a symlink, never blocking on a FIFO.
 const FLAGS = fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK
 
-// Originals, captured before anything is patched. They live on the state (created once per
-// process), because under --no-isolate this module is evaluated again over patched functions.
+// `realpathNative` and `readdirRaw` are captured here at module level: neither is ever patched, so
+// a second evaluation under --no-isolate still gets the real ones. The functions that ARE patched
+// (openSync, fstatSync, readFileSync, closeSync) are captured once, in create(), onto the process
+// state, because a second evaluation would otherwise capture the patched versions.
 const realpathNative = fs.realpathSync.native
 const readdirRaw = fs.readdirSync
 
@@ -91,7 +91,6 @@ function create(): State {
   const state: State = {
     records: [],
     installed: false,
-    suppress: false,
     depth: 0,
     roots,
     readProtected(path) {
@@ -136,11 +135,6 @@ function frames(): string[] {
   return out
 }
 
-function testFile(): string {
-  const w = (globalThis as { __vitest_worker__?: { filepath?: string } }).__vitest_worker__
-  return w?.filepath ?? ''
-}
-
 function check(api: string, arg: unknown): void {
   if (state.depth > 0) return
   const p = pathOf(arg)
@@ -152,9 +146,6 @@ function check(api: string, arg: unknown): void {
     api,
     path: relative(REPO_ROOT, real),
     caller: fr[0] ?? '<unknown>',
-    frames: fr.slice(0, 4),
-    testFile: testFile(),
-    selfCheck: state.suppress,
   }
   state.records.push(rec)
   throw new Error(
@@ -180,7 +171,7 @@ function wrapSync(target: Record<string, unknown>, name: string): void {
 }
 
 // Callback and constructor-style APIs: the original re-enters patched functions later, in other
-// ticks, so no depth guard; duplicates are collapsed in the analysis.
+// ticks, so no depth guard: one call can leave a second record, and afterAll lists every record as is.
 function wrapPlain(target: Record<string, unknown>, name: string): void {
   const orig = target[name] as Fn | undefined
   if (typeof orig !== 'function') return
@@ -235,15 +226,12 @@ function selfCheck(): void {
   if (!path) return
   const before = state.records.length
   let threw = false
-  state.suppress = true
   try {
     // utf8 on purpose: a Buffer read re-enters the patched openSync internally and would trip
     // through a stale binding too (measured), so it cannot tell an installed tripwire from a broken one.
     namedRead(path, 'utf8')
   } catch {
     threw = true
-  } finally {
-    state.suppress = false
   }
   state.records.splice(before) // consume the self-check's own record
   // Tripped means it threw. It does not also require the record, so a mutation that drops

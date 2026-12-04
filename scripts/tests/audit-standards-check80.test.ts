@@ -32,9 +32,17 @@ function tree(files: Record<string, string>): string {
 
 const T = 'scripts/tests/indexer/x.test.ts'
 const TARGET = '../../../supabase/functions/_shared/thing.ts'
+const MIG = '../../../supabase/migrations/001_initial_schema.sql'
 
 // Known positives: every one of these must be named.
 const POSITIVE: Array<[string, string, string]> = [
+  ['migration ?raw import', T, `import sql from '${MIG}?raw'\n`],
+  ['migration ?url import', T, `import u from '${MIG}?url'\n`],
+  ['migration plain import', T, `import sql from '${MIG}'\n`],
+  ['migration side-effect import', T, `import '${MIG}'\n`],
+  ['migration export-from', T, `export { default } from '${MIG}?raw'\n`],
+  ['migration require()', T, `const sql = require('${MIG}')\n`],
+  ['the migrations directory itself', T, `import m from '../../../supabase/migrations'\n`],
   ['named import', T, `import { a } from '${TARGET}'\n`],
   ['default import', T, `import a from '${TARGET}'\n`],
   ['namespace import', T, `import * as a from '${TARGET}'\n`],
@@ -75,6 +83,22 @@ const POSITIVE: Array<[string, string, string]> = [
 
 // Known negatives: none of these may be named.
 const NEGATIVE: Array<[string, string, string]> = [
+  [
+    'a dynamic ?raw import of a migration (not a static load)',
+    T,
+    `const m = await import('${MIG}?raw')\n`,
+  ],
+  ['import type from a migration path', T, `import type { A } from '${MIG}'\n`],
+  [
+    'a sibling that merely starts with the tree name',
+    T,
+    `import a from '../../../supabase/migrations-archive/x.ts'\n`,
+  ],
+  [
+    'supabase/config.toml (not an encrypted tree)',
+    T,
+    `import c from '../../../supabase/config.toml?raw'\n`,
+  ],
   ['import type', T, `import type { A } from '${TARGET}'\n`],
   ['export type from', T, `export type { A } from '${TARGET}'\n`],
   [

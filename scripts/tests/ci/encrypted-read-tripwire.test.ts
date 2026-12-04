@@ -80,7 +80,8 @@ export const DECLARED: Record<string, Declared> = {
   'miss-child-process': P,
   'miss-worker-thread': P,
   'miss-hard-link': P,
-  'miss-captured-before-install': P,
+  'miss-process-binding': P,
+  'miss-migration-raw-import': P,
   'miss-preload-captured-function': P,
   'miss-guard-follows-parent-symlink': P,
 }
@@ -104,11 +105,7 @@ function runFixtures(args: string[]): Map<string, FileResult> {
   const outFile = join(outDir, 'result.json')
   const env: NodeJS.ProcessEnv = {}
   for (const [k, v] of Object.entries(process.env)) {
-    if (
-      !k.startsWith('VITEST') &&
-      !k.startsWith('SKILLSMITH_ENCRYPTED_READ_TRIPWIRE') &&
-      k !== 'GITHUB_ACTIONS'
-    ) {
+    if (!k.startsWith('VITEST') && k !== 'GITHUB_ACTIONS') {
       env[k] = v
     }
   }

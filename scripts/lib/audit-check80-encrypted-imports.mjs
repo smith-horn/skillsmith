@@ -1,13 +1,14 @@
 /**
- * Check 80 (SMI-7298, ADR-186 section 5): no test-side STATIC import of the encrypted function tree.
+ * Check 80 (SMI-7298, ADR-186 section 5): no test-side STATIC import of an encrypted tree
+ * (supabase/functions or supabase/migrations).
  *
  * Vite's module loader reads an imported file outside the patched `fs` functions, so the runtime
  * tripwire (vitest.encrypted-read-tripwire.ts) cannot see it, and a static import of ciphertext
  * fails at transform time before any skip can run. A test-side file may reach supabase/functions
- * only through `importDecrypted` (a conditional dynamic import). This rule fails a static `import`,
- * a side-effect `import '...'` or an `export ... from '...'` whose specifier resolves into
- * supabase/functions. Tests inside that tree are exempt: the root vitest configs exclude them on a
- * locked tree.
+ * or supabase/migrations only through `importDecrypted` (a conditional dynamic import) or the guard.
+ * This rule fails a static `import`, a side-effect `import '...'` or an `export ... from '...'`
+ * whose specifier resolves into either tree, with or without a Vite query suffix (`?raw`). Tests
+ * inside supabase/functions are exempt: the root vitest configs exclude them on a locked tree.
  *
  * Scope, stated plainly: relative literal specifiers only (no alias reaches that tree); an import
  * that binds only types (`import type`, `import { type A }`, `export type ... from`) has no runtime
@@ -26,7 +27,10 @@ import { readdirSync, readFileSync } from 'node:fs'
 import { join, relative, resolve, dirname, sep } from 'node:path'
 import ts from 'typescript'
 
-const TREE = 'supabase/functions'
+// Both git-crypt trees. supabase/functions tests are exempt (the root vitest configs exclude them on a
+// locked tree); nothing under supabase/migrations is a test.
+const TREES = ['supabase/functions', 'supabase/migrations']
+const EXEMPT_TREE = 'supabase/functions'
 const SKIP_DIRS = new Set(['node_modules', 'dist', '.git', '.worktrees', 'coverage', '.vercel'])
 const SOURCE_EXT = /\.(?:ts|mts|cts|tsx|js|mjs|cjs)$/
 const TEST_NAME = /\.(?:test|spec)\.(?:ts|mts|cts|tsx|js|mjs|cjs)$/
@@ -94,7 +98,7 @@ export function staticSpecifiers(src, fileName = 'x.ts') {
 /** True for a test-side file: a test, or anything under a tests/ or __tests__/ directory. */
 export function isTestSide(rel) {
   const p = rel.split(sep).join('/')
-  if (p.startsWith(TREE + '/')) return false // exempt: excluded on a locked tree
+  if (p.startsWith(EXEMPT_TREE + '/')) return false // exempt: excluded on a locked tree
   if (!SOURCE_EXT.test(p)) return false
   return (
     TEST_NAME.test(p) ||
@@ -120,17 +124,21 @@ function walk(root, dir, out) {
   }
 }
 
-/** Every test-side static import under `root` that resolves into supabase/functions. */
+/**
+ * Every test-side static import under `root` that resolves into supabase/functions or
+ * supabase/migrations. A Vite query suffix (`?raw`, `?url`) is dropped before resolving: the loader
+ * still reads the file.
+ */
 export function findEncryptedImports(root) {
   const files = []
   for (const top of ['scripts', 'packages', 'tests']) walk(root, join(root, top), files)
-  const tree = resolve(root, TREE)
+  const trees = TREES.map((t) => resolve(root, t))
   const offenders = []
   for (const full of files) {
     for (const { spec, line } of staticSpecifiers(readFileSync(full, 'utf8'), full)) {
       if (!spec.startsWith('.')) continue
-      const target = resolve(dirname(full), spec)
-      if (target === tree || target.startsWith(tree + sep)) {
+      const target = resolve(dirname(full), spec.replace(/[?#].*$/, ''))
+      if (trees.some((tree) => target === tree || target.startsWith(tree + sep))) {
         offenders.push({ file: relative(root, full).split(sep).join('/'), line, spec })
       }
     }
@@ -142,7 +150,7 @@ export function findEncryptedImports(root) {
 export function runCheck80({ root = '.', pass, fail }) {
   const offenders = findEncryptedImports(resolve(root))
   if (offenders.length === 0) {
-    pass('Check 80: no test-side static import of supabase/functions')
+    pass('Check 80: no test-side static import of supabase/functions or supabase/migrations')
     return true
   }
   for (const o of offenders) {
