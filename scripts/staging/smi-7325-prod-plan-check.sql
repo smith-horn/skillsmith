@@ -11,7 +11,10 @@
 -- Postgres, but staging had 194 skills rows, so its plan gate (S5) said nothing about the plan prod's ~467k rows
 -- get: on staging the planner picked SMI-7308's single-column index plus an Incremental Sort (owner decision
 -- 2026-12-04: gate the stuck-row mode on this prod check instead). Run it after the migration and the out-of-band
--- index are on prod, BEFORE RECHECK_STUCK_ROW_MODE leaves `off`.
+-- index are on prod, BEFORE RECHECK_STUCK_ROW_MODE leaves `off`, and run it AGAIN after the first `apply` run
+-- (about 900 deferrals by then): the first-page bound grows with the active deferrals, so the same script
+-- measures the anti-join cost with deferrals present without false-failing. On a FAIL, the response is
+-- RECHECK_STUCK_ROW_MODE=off (gh variable set RECHECK_STUCK_ROW_MODE --body off --repo smith-horn/skillsmith).
 --
 -- SAFETY: one transaction, BEGIN READ ONLY ... ROLLBACK. EXPLAIN ANALYZE executes only the two SELECT bodies; it
 -- writes nothing (the transaction is read-only, so any write would raise). statement_timeout 60 s for the block,
@@ -24,8 +27,12 @@
 --   * an Anti join for the deferral exclusion;
 --   * the excluded count does not sequentially scan skills;
 --   * each function call finishes inside 8 s.
--- The plans are printed as NOTICEs for a human to read. Prod has no deferral rows yet, so the anti-join side is
--- empty; the bounded-read and no-Sort checks are what this run can prove.
+-- The plans are printed as NOTICEs for a human to read. Before the first `apply` run prod has no deferral rows,
+-- so the anti-join side is empty and the bounded-read and no-Sort checks are what the run can prove; the
+-- first-page bound is limit + the ACTIVE deferrals + slack (every hidden row is read once), the deep-page bound
+-- stays limit + slack because its cursor skips every earlier row, deferred or not.
+-- It also prints (NOTICE only, never a failure) how many old live rows are NOT github.com rows: recheck never
+-- refreshes them, so they sit at the oldest end of the order and inflate first-page reads.
 -- ============================================================================
 
 \set ON_ERROR_STOP on
@@ -82,10 +89,35 @@ PREPARE ph_count (timestamptz) AS
     AND d.seen_at = s.last_seen_at
     AND d.deferred_until > now();
 
+-- Diagnostic only (never a failure): old live rows that are NOT github.com rows. Recheck never refreshes them,
+-- so they pile up at the oldest end of the (last_seen_at, id) order and inflate first-page reads.
+-- Its own TOP-LEVEL statement with its own timeout: Postgres arms statement_timeout once per top-level
+-- statement, so a SET LOCAL inside a DO block does not re-arm it (measured on staging, 2026-12-04: an in-block
+-- 1 s timeout did not cancel pg_sleep(3); a top-level one did). Capped at 5,001 rows.
+SET LOCAL statement_timeout = '10s';
+DO $pn$
+DECLARE
+  v_nonurl bigint;
+BEGIN
+  SELECT count(*) INTO v_nonurl FROM (
+    SELECT 1 FROM public.skills s
+     WHERE NOT s.quarantined AND s.last_seen_at < now() - interval '5 days'
+       AND s.repo_url NOT ILIKE 'https://github.com/%'
+     LIMIT 5001) capped;
+  RAISE NOTICE 'P1 old live non-github rows (capped at 5001): %', v_nonurl;
+EXCEPTION WHEN query_canceled THEN
+  RAISE NOTICE 'P1 old live non-github row count skipped: it exceeded 10 s';
+END
+$pn$;
+SET LOCAL statement_timeout = '60s';
+
 DO $p1$
 DECLARE
   v_limit  integer := 1000;
   v_slack  integer := 1000;
+  v_defer  bigint;
+  v_first  numeric;
+  v_bound  numeric;
   -- recheck's own cutoff: rows not seen for 5 days (RECHECK_THRESHOLD_DAYS default)
   v_cutts  timestamptz := now() - interval '5 days';
   v_cut    text := quote_literal((now() - interval '5 days')::text) || '::timestamptz';
@@ -108,13 +140,22 @@ BEGIN
     RAISE EXCEPTION 'P1 FAIL: fewer than 5,000 pass-1 candidates, so the deep-page probe cannot run';
   END IF;
 
-  FOR v_label, v_sql IN
+  -- First-page bound: the page, plus every ACTIVE deferral (the anti-join hides it, but the scan reads it once),
+  -- plus slack. Computed once, before the loop. The deferrals table is small; deferred_until is indexed.
+  SELECT count(*) INTO v_defer FROM public.recheck_deferrals d WHERE d.deferred_until > now();
+  v_first := v_limit + v_defer + v_slack;
+  RAISE NOTICE 'P1 active deferrals: %; first-page bound: % (limit % + deferrals + slack %); deep-page bound: %',
+    v_defer, v_first, v_limit, v_slack, v_limit + v_slack;
+
+  FOR v_label, v_sql, v_bound IN
     SELECT * FROM (VALUES
       ('first-page',
-       'EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) EXECUTE ph_page(' || v_cut || ', NULL, NULL, ' || v_limit || ')'),
+       'EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) EXECUTE ph_page(' || v_cut || ', NULL, NULL, ' || v_limit || ')',
+       v_first),
       ('deep-page',
-       format('EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) EXECUTE ph_page(%s, %L::timestamptz, %L, %s)', v_cut, v_seen, v_id, v_limit))
-    ) AS probes(label, sql)
+       format('EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) EXECUTE ph_page(%s, %L::timestamptz, %L, %s)', v_cut, v_seen, v_id, v_limit),
+       (v_limit + v_slack)::numeric)
+    ) AS probes(label, sql, bound)
   LOOP
     EXECUTE v_sql INTO v_plan;
     RAISE NOTICE 'P1 % plan: %', v_label, v_plan;
@@ -130,8 +171,8 @@ BEGIN
     IF v_reads = 0 THEN
       RAISE EXCEPTION 'P1 FAIL: the % probe read 0 rows from skills, so the gate proved nothing', v_label;
     END IF;
-    IF v_reads > v_limit + v_slack THEN
-      RAISE EXCEPTION 'P1 FAIL: the % plan read % rows from skills (bound %)', v_label, v_reads, v_limit + v_slack;
+    IF v_reads > v_bound THEN
+      RAISE EXCEPTION 'P1 FAIL: the % plan read % rows from skills (bound %)', v_label, v_reads, v_bound;
     END IF;
     IF jsonb_path_exists(v_plan, 'strict $.** ? (@."Node Type" like_regex "Sort$")') THEN
       RAISE EXCEPTION 'P1 FAIL: the % plan contains a Sort: ORDER BY is not served by index order', v_label;

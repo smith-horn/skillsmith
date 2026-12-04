@@ -37,12 +37,23 @@ describe('prod plan check: read-only', () => {
     expect(sql).toContain('P0 FAIL: this check must run in BEGIN READ ONLY')
   })
 
+  it('the read-only guard runs BEFORE the first PREPARE', () => {
+    const guard = sql.indexOf('P0 FAIL: this check must run in BEGIN READ ONLY')
+    const prepare = sql.indexOf('PREPARE ph_page')
+    expect(guard).toBeGreaterThan(0)
+    expect(prepare).toBeGreaterThan(guard)
+  })
+
+  it('has no `--` inside a string literal, so comment stripping cannot hide code', () => {
+    expect(sqlRaw).not.toMatch(/'[^'\n]*--/)
+  })
+
   it('contains no write or DDL statement outside comments', () => {
     // Presence control: the scanner sees the statements it is meant to allow, so the absence is real.
     expect(sql).toContain('PREPARE ph_page')
     expect(sql).toContain('EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) EXECUTE ph_page(')
     expect(sql).not.toMatch(
-      /\b(INSERT|UPDATE|DELETE|TRUNCATE|ALTER|CREATE|DROP|GRANT|REVOKE|VACUUM|REINDEX)\b/i
+      /\b(INSERT|UPDATE|DELETE|TRUNCATE|ALTER|CREATE|DROP|GRANT|REVOKE|VACUUM|REINDEX|LOCK|COPY|CALL|FOR UPDATE|FOR SHARE|pg_advisory\w*|nextval|setval|SET ROLE|SET SESSION)\b/i
     )
     // The only function calls are the two STABLE readers.
     expect(sql).toContain('recheck_pass1_page(v_cutts, NULL, NULL, 1000)')
@@ -96,10 +107,36 @@ describe('prod plan check: the property assertions are present', () => {
       `jsonb_path_query(v_plan, 'strict $.** ? (exists(@."Node Type") && @."Relation Name" == "skills")')`
     )
     expect(sql).toContain(`(n->>'Rows Removed by Filter')::numeric`)
-    expect(sql).toContain('IF v_reads > v_limit + v_slack THEN')
     expect(sql).toContain('IF v_reads = 0 THEN') // a probe that read nothing proves nothing
     expect(sql).toContain("('first-page',")
     expect(sql).toContain("('deep-page',")
+  })
+
+  it('the first-page bound is limit + the ACTIVE deferrals + slack; the deep-page bound is limit + slack', () => {
+    expect(sql).toContain(
+      'SELECT count(*) INTO v_defer FROM public.recheck_deferrals d WHERE d.deferred_until > now();'
+    )
+    expect(sql).toContain('v_first := v_limit + v_defer + v_slack;')
+    expect(sql).toContain('first-page bound: %')
+    expect(sql).toContain("v_first), ('deep-page'")
+    expect(sql).toContain('(v_limit + v_slack)::numeric) ) AS probes(label, sql, bound)')
+    expect(sql).toContain('IF v_reads > v_bound THEN')
+    expect(sql).not.toContain('v_reads > v_limit + v_slack')
+  })
+
+  it('reports the old live non-github row count as a capped, time-boxed NOTICE (never a failure)', () => {
+    expect(sql).toContain("s.repo_url NOT ILIKE 'https://github.com/%' LIMIT 5001) capped;")
+    expect(sql).toContain("RAISE NOTICE 'P1 old live non-github rows (capped at 5001): %'")
+    expect(sql).toContain('EXCEPTION WHEN query_canceled THEN')
+    // The 10 s cap must be a TOP-LEVEL statement right before the diagnostic's own DO block, and 60 s must be
+    // restored before the gate block: Postgres arms statement_timeout once per top-level statement, so a
+    // SET LOCAL inside a DO body does not re-arm it (measured on staging 2026-12-04).
+    expect(sql).toContain("SET LOCAL statement_timeout = '10s'; DO $pn$")
+    expect(sql).toContain("END $pn$; SET LOCAL statement_timeout = '60s'; DO $p1$")
+    // No DO body may set statement_timeout (it would be inert and suggest a bound that isn't there).
+    const bodies = [...sql.matchAll(/DO \$(\w+)\$(.*?)\$\1\$/g)]
+    expect(bodies.length).toBeGreaterThanOrEqual(3) // p0, pn, p1: proves the scan saw the blocks
+    for (const b of bodies) expect(b[2]).not.toContain('statement_timeout')
   })
 
   it('no Sort, an Anti join, and no Seq Scan of skills in the count', () => {

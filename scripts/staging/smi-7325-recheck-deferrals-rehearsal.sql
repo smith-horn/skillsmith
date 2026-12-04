@@ -211,9 +211,10 @@ BEGIN
   END LOOP;
   RAISE NOTICE 'S3b PASS: all 8 invalid inputs raise';
 
-  -- (c) A 100-row batch under an 8 s statement_timeout, skills triggers live, returns exactly the 100
-  -- (skill_id, before_reason) pairs, each before_reason equal to the row's prior value.
-  SET LOCAL statement_timeout = '8s';
+  -- (c) A 100-row batch, skills triggers live, returns exactly the 100 (skill_id, before_reason) pairs, each
+  -- before_reason equal to the row's prior value. The 8 s limit here is the file-wide top-level
+  -- statement_timeout, which covers this whole DO block: a SET LOCAL inside the block would not re-arm it
+  -- (measured on staging, 2026-12-04), so none is set here.
   CREATE TEMP TABLE rh_ret ON COMMIT DROP AS
     SELECT * FROM public.quarantine_skills_returning(v_rows, 'stale', v_finding);
   SELECT count(*) INTO v_n FROM rh_ret;
