@@ -356,18 +356,74 @@ describe('recheck_pass1_page cursor and the rehearsal plan gate', () => {
     expect(rehearsal).toContain('EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) EXECUTE rh_count(')
   })
 
-  it('the gate RAISES unless both plans name the index and the deferrals primary key', () => {
-    for (const where of ['first-page', 'deep-page']) {
-      expect(rehearsal).toContain(
-        `RAISE EXCEPTION 'S5 FAIL: the ${where} plan does not use idx_skills_live_last_seen_id'`
-      )
-      expect(rehearsal).toContain(
-        `RAISE EXCEPTION 'S5 FAIL: the ${where} plan does not anti-join through recheck_deferrals_pkey'`
-      )
-    }
+  it('the gate asserts plan PROPERTIES through jsonb_path, never index names', () => {
+    expect(rehearsal).not.toContain('position(')
+    expect(rehearsal).not.toContain('S5 FAIL: the first-page plan does not use')
+    // The plan is read as jsonb.
+    expect(rehearsal).toContain('v_plan jsonb')
+    // Bounded reads: rows read from skills, INCLUDING rows removed by a Filter (the cursor-as-Filter case).
     expect(rehearsal).toContain(
-      "RAISE EXCEPTION 'S5 FAIL: the excluded-count plan does not use idx_skills_live_last_seen_id'"
+      `jsonb_path_query(v_plan, 'strict $.** ? (exists(@."Node Type") && @."Relation Name" == "skills")')`
     )
+    expect(rehearsal).toContain(`(n->>'Rows Removed by Filter')::numeric`)
+    expect(rehearsal).toContain(`(n->>'Actual Loops')::numeric`)
+    expect(rehearsal).toContain('IF v_reads > v_bound THEN')
+    expect(rehearsal).toContain('IF v_reads = 0 THEN') // a probe that read nothing proves nothing
+    // The deep page is bounded by one page plus slack, NOT by page + seeded rows (that bound would not
+    // distinguish a cursor that skips the seeded rows from one that reads them).
+    expect(rehearsal).toContain('(v_limit + v_slack)::numeric')
+  })
+
+  it('the gate RAISES on a Sort, a missing Anti join, and a Seq Scan of skills in the count', () => {
+    expect(rehearsal).toContain(
+      `IF jsonb_path_exists(v_plan, 'strict $.** ? (@."Node Type" like_regex "Sort$")') THEN`
+    )
+    expect(rehearsal).toContain('S5 FAIL: the % plan contains a Sort')
+    expect(rehearsal).toContain(
+      `IF NOT jsonb_path_exists(v_plan, 'strict $.** ? (@."Join Type" == "Anti")') THEN`
+    )
+    expect(rehearsal).toContain('S5 FAIL: the % plan has no Anti join')
+    expect(rehearsal).toContain(
+      `IF jsonb_path_exists(v_plan, 'strict $.** ? (@."Node Type" == "Seq Scan" && @."Relation Name" == "skills")') THEN`
+    )
+    expect(rehearsal).toContain('S5 FAIL: the excluded-count plan sequentially scans skills')
+    expect(rehearsal).toContain('S5 FAIL: the count plan never touches skills')
+  })
+
+  it('both probes run for BOTH pages (the loop covers first-page and deep-page)', () => {
+    expect(rehearsal).toContain("('first-page',")
+    expect(rehearsal).toContain("('deep-page',")
+  })
+
+  it('the PREPAREd statements are deallocated before the ROLLBACK', () => {
+    const a = rehearsal.indexOf('DEALLOCATE rh_page;')
+    const b = rehearsal.indexOf('DEALLOCATE rh_count;')
+    const rb = rehearsal.lastIndexOf('ROLLBACK;')
+    expect(a).toBeGreaterThan(0)
+    expect(b).toBeGreaterThan(a)
+    expect(rb).toBeGreaterThan(b)
+  })
+
+  it('the wrapper runs through the SESSION pooler (PREPARE needs one session)', () => {
+    const wrapper = readFileSync(
+      resolve(REPO_ROOT, 'scripts/staging/smi-7325-recheck-deferrals-rehearsal.sh'),
+      'utf-8'
+    )
+    expect(wrapper).toContain('/scripts/pooler-psql-session.sh')
+    expect(wrapper).not.toContain('/scripts/pooler-psql.sh')
+  })
+
+  it('the PREPAREd count body is the migration recheck_excluded_count body', () => {
+    const fn =
+      /recheck_excluded_count\(p_cutoff timestamptz\) RETURNS integer LANGUAGE sql STABLE SECURITY INVOKER SET search_path = public, pg_temp AS \$\$ (SELECT count\(\*\)::integer.*?) \$\$;/.exec(
+        migration
+      )
+    expect(fn).not.toBeNull()
+    const asPrepared = (fn?.[1] ?? '').replace(/p_cutoff/g, '$1')
+    const prepared = /PREPARE rh_count \([^)]*\) AS (SELECT count\(\*\)::integer.*?);/.exec(
+      rehearsal
+    )
+    expect(prepared?.[1]).toBe(asPrepared)
   })
 
   it('the PREPAREd page body is the migration function body (the gate plans what the function runs)', () => {

@@ -3,7 +3,7 @@
 -- pipe this file straight into ./scripts/pooler-psql.sh: the :confirm_ref gate below refuses.
 -- ============================================================================
 
--- SMI-7325 staging rehearsal (plan test T16 and the R3 EXPLAIN gate) for
+-- SMI-7325 staging rehearsal (plan test T16 and the R3 plan gate) for
 -- supabase/migrations/20261204000000_smi7325_recheck_deferrals.sql.
 --
 -- WHY A STAGING SCRIPT: the vitest tests (scripts/tests/indexer/quarantine.returning.test.ts and
@@ -18,9 +18,10 @@
 -- PRECONDITIONS: the migration is applied AND idx_skills_live_last_seen_id was built out of band and is valid.
 -- Section 0 checks both and raises if not.
 --
--- READING THE OUTPUT: each check emits `NOTICE: ... PASS ...` or raises. A clean run exits 0. EXPLAIN output
--- (section 5) must be read by a human: expect an index scan on idx_skills_live_last_seen_id and the anti-join
--- through recheck_deferrals' primary key.
+-- READING THE OUTPUT: each check emits `NOTICE: ... PASS ...` or raises. A clean run exits 0. Section 5 asserts
+-- plan properties itself (bounded reads from skills, no Sort, an Anti join, no Seq Scan of skills in the count)
+-- and prints each plan as a NOTICE for a human to read as well. Run it through the SESSION pooler (the wrapper
+-- does): section 5 uses PREPARE and SET LOCAL plan_cache_mode.
 \set ON_ERROR_STOP on
 
 \if :{?confirm_ref}
@@ -293,14 +294,26 @@ END
 $s4$;
 
 -- ---------------------------------------------------------------------------
--- 5. The R3 plan gate: 5,000 active deferrals seeded, then PLAN the real query shapes.
+-- 5. The R3 plan gate: 5,000 active deferrals seeded, then PLAN the real query shapes and assert PROPERTIES.
 --
 -- WHY PREPARE, NOT EXPLAIN SELECT * FROM recheck_pass1_page(...): both functions carry SET search_path, so
 -- Postgres does not inline them and EXPLAIN of a call shows only "Function Scan", never the plan of the body.
 -- Each body is therefore PREPAREd below as a statement with the same parameters and planned with
--- force_generic_plan (the plan the function itself runs, with its parameters unknown), and the gate RAISES
--- unless the plan JSON names the index and the deferrals primary key. If a body here drifts from the migration,
--- the gate proves nothing: re-copy it from the migration (quarantine/recheck functions section 4 and 5).
+-- force_generic_plan (the plan the function itself runs, with its parameters unknown). If a body here drifts
+-- from the migration the gate proves nothing: a test pins each PREPAREd body to the migration's function body.
+--
+-- WHY PROPERTIES, NOT INDEX NAMES: a gate that greps the plan for an index name passes a plan that scans the
+-- right index but applies the keyset cursor as a Filter (reading every row before the cursor), and fails a
+-- good hash anti-join over a sequential scan of the small deferrals table. What protects the 8 s PostgREST
+-- limit is how much of `skills` the query READS, so each RAISE below protects one property:
+--   * bounded reads    -- the rows read from `skills` (returned + removed by Filter / Index Recheck, times
+--                         loops) stay near the page size, whatever index is used and whatever it is called.
+--                         This is what catches "cursor as Filter" (it reads everything up to the cursor).
+--   * no Sort          -- the ORDER BY is served by index order; a Sort means the whole candidate set is read.
+--   * anti-join        -- some node has Join Type = Anti (any algorithm): the deferral exclusion is a join,
+--                         not a per-row subplan.
+--   * count: no Seq Scan on skills -- the count must reach `skills` from the small table, not scan 460k rows.
+-- A probe that reads 0 rows from skills proves nothing, so each probe also RAISEs unless it read some.
 -- ---------------------------------------------------------------------------
 INSERT INTO public.recheck_deferrals AS d (skill_id, seen_at, outcome, strikes, deferred_until)
   SELECT s.id, s.last_seen_at, 'unreadable', 1, now() + interval '1 day'
@@ -339,40 +352,70 @@ PREPARE rh_count (timestamptz) AS
 
 DO $s5$
 DECLARE
-  v_plan   text;
+  v_limit  integer := 1000;
+  v_seeded integer;
+  v_slack  integer := 1000;
+  v_cut    text := quote_literal((now() + interval '1 day')::text) || '::timestamptz';
   v_seen   timestamptz;
   v_id     text;
-  v_cut    text := quote_literal((now() + interval '1 day')::text) || '::timestamptz';
+  v_plan   jsonb;
+  v_reads  numeric;
+  v_label  text;
+  v_sql    text;
+  v_bound  numeric;
   t0       timestamptz;
   t1       timestamptz;
 BEGIN
-  -- First page: the anti-join hides the 5,000 oldest rows.
-  EXECUTE 'EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) EXECUTE rh_page(' || v_cut || ', NULL, NULL, 1000)' INTO v_plan;
-  RAISE NOTICE 'S5 first-page plan: %', v_plan;
-  IF position('idx_skills_live_last_seen_id' IN v_plan) = 0 THEN
-    RAISE EXCEPTION 'S5 FAIL: the first-page plan does not use idx_skills_live_last_seen_id';
-  END IF;
-  IF position('recheck_deferrals_pkey' IN v_plan) = 0 THEN
-    RAISE EXCEPTION 'S5 FAIL: the first-page plan does not anti-join through recheck_deferrals_pkey';
-  END IF;
+  SELECT count(*) INTO v_seeded FROM public.recheck_deferrals d WHERE d.skill_id IS NOT NULL;
+  -- The deep-page cursor sits on the LAST seeded deferral: every earlier row must be skipped by the
+  -- cursor itself, so the deep page may read about one page, not the 5,000 seeded rows.
+  SELECT d.seen_at, d.skill_id INTO v_seen, v_id
+  FROM public.recheck_deferrals d ORDER BY d.seen_at DESC, d.skill_id DESC LIMIT 1;
 
-  -- A page about 5,000 rows deep: the keyset cursor sits on the last seeded deferral. EXECUTE parameters
-  -- cannot be subqueries, so the cursor values are read into variables and formatted into the statement.
-  SELECT d.seen_at, d.skill_id INTO v_seen, v_id FROM public.recheck_deferrals d ORDER BY d.seen_at DESC, d.skill_id DESC LIMIT 1;
-  EXECUTE format('EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) EXECUTE rh_page(%s, %L::timestamptz, %L, 1000)', v_cut, v_seen, v_id) INTO v_plan;
-  RAISE NOTICE 'S5 deep-page plan: %', v_plan;
-  IF position('idx_skills_live_last_seen_id' IN v_plan) = 0 THEN
-    RAISE EXCEPTION 'S5 FAIL: the deep-page plan does not use idx_skills_live_last_seen_id';
-  END IF;
-  IF position('recheck_deferrals_pkey' IN v_plan) = 0 THEN
-    RAISE EXCEPTION 'S5 FAIL: the deep-page plan does not anti-join through recheck_deferrals_pkey';
-  END IF;
+  FOR v_label, v_sql, v_bound IN
+    SELECT * FROM (VALUES
+      ('first-page',
+       'EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) EXECUTE rh_page(' || v_cut || ', NULL, NULL, ' || v_limit || ')',
+       (v_limit + v_seeded + v_slack)::numeric),
+      ('deep-page',
+       format('EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) EXECUTE rh_page(%s, %L::timestamptz, %L, %s)', v_cut, v_seen, v_id, v_limit),
+       (v_limit + v_slack)::numeric)
+    ) AS probes(label, sql, bound)
+  LOOP
+    EXECUTE v_sql INTO v_plan;
+    RAISE NOTICE 'S5 % plan: %', v_label, v_plan;
 
-  -- The excluded count: at least the new index (and a human reads the printed plan for the join).
+    -- reads from skills = (Actual Rows + Rows Removed by Filter + Rows Removed by Index Recheck) * Actual Loops
+    SELECT coalesce(sum(
+             ((n->>'Actual Rows')::numeric
+              + coalesce((n->>'Rows Removed by Filter')::numeric, 0)
+              + coalesce((n->>'Rows Removed by Index Recheck')::numeric, 0))
+             * (n->>'Actual Loops')::numeric), 0)
+      INTO v_reads
+    FROM jsonb_path_query(v_plan, 'strict $.** ? (exists(@."Node Type") && @."Relation Name" == "skills")') AS n;
+
+    IF v_reads = 0 THEN
+      RAISE EXCEPTION 'S5 FAIL: the % probe read 0 rows from skills, so the gate proved nothing', v_label;
+    END IF;
+    IF v_reads > v_bound THEN
+      RAISE EXCEPTION 'S5 FAIL: the % plan read % rows from skills (bound %): the keyset cursor or the anti-join is not bounding the read', v_label, v_reads, v_bound;
+    END IF;
+    IF jsonb_path_exists(v_plan, 'strict $.** ? (@."Node Type" like_regex "Sort$")') THEN
+      RAISE EXCEPTION 'S5 FAIL: the % plan contains a Sort: ORDER BY is not served by index order', v_label;
+    END IF;
+    IF NOT jsonb_path_exists(v_plan, 'strict $.** ? (@."Join Type" == "Anti")') THEN
+      RAISE EXCEPTION 'S5 FAIL: the % plan has no Anti join: the deferral exclusion is not a join', v_label;
+    END IF;
+  END LOOP;
+
+  -- The excluded count must not sequentially scan skills (it should drive from the deferrals table).
   EXECUTE 'EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) EXECUTE rh_count(' || v_cut || ')' INTO v_plan;
   RAISE NOTICE 'S5 count plan: %', v_plan;
-  IF position('idx_skills_live_last_seen_id' IN v_plan) = 0 THEN
-    RAISE EXCEPTION 'S5 FAIL: the excluded-count plan does not use idx_skills_live_last_seen_id';
+  IF NOT jsonb_path_exists(v_plan, 'strict $.** ? (exists(@."Node Type") && @."Relation Name" == "skills")') THEN
+    RAISE EXCEPTION 'S5 FAIL: the count plan never touches skills, so the gate proved nothing';
+  END IF;
+  IF jsonb_path_exists(v_plan, 'strict $.** ? (@."Node Type" == "Seq Scan" && @."Relation Name" == "skills")') THEN
+    RAISE EXCEPTION 'S5 FAIL: the excluded-count plan sequentially scans skills';
   END IF;
 
   -- And the functions themselves finish inside PostgREST's 8 s.
@@ -381,8 +424,11 @@ BEGIN
   PERFORM public.recheck_excluded_count(now() + interval '1 day');
   t1 := clock_timestamp();
   IF t1 - t0 > interval '8 seconds' THEN RAISE EXCEPTION 'S5 FAIL: page + count took %', t1 - t0; END IF;
-  RAISE NOTICE 'S5 PASS: both plans use the index and the deferrals primary key; page + count in % with 5,000 deferrals seeded', t1 - t0;
+  RAISE NOTICE 'S5 PASS: bounded reads, no Sort, Anti join, no Seq Scan in the count; page + count in %', t1 - t0;
 END
 $s5$;
+
+DEALLOCATE rh_page;
+DEALLOCATE rh_count;
 
 ROLLBACK;

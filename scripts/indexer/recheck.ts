@@ -149,7 +149,12 @@ const clamp = (n: number, lo: number, hi: number): number =>
  */
 export async function loadRecheckCandidates(
   db: SupabaseClient,
-  opts: { thresholdDays: number; cap: number; keyset?: boolean; stats?: { dupRows: number } }
+  opts: {
+    thresholdDays: number
+    cap: number
+    keyset?: boolean
+    stats?: { dupRows: number; stalled?: boolean }
+  }
 ): Promise<StaleQuarantinedRow[]> {
   const cutoff = new Date(Date.now() - opts.thresholdDays * 86_400_000).toISOString()
 
@@ -158,7 +163,10 @@ export async function loadRecheckCandidates(
   if (opts.keyset) {
     const loaded = await loadPass1Keyset(db, cutoff, opts.cap)
     pass1 = loaded.rows
-    if (opts.stats) opts.stats.dupRows = loaded.dupRows
+    if (opts.stats) {
+      opts.stats.dupRows = loaded.dupRows
+      opts.stats.stalled = loaded.stalled
+    }
   } else {
     pass1 = await pageCandidates(db, 'pass1-prevention', opts.cap, (q) =>
       q
@@ -286,7 +294,7 @@ export async function runRecheck(opts: {
 
   // (c) Build GitHub headers; (d) load candidates (three-pass preventive priority).
   const headers = await buildGitHubHeaders()
-  const loadStats = { dupRows: 0 }
+  const loadStats: { dupRows: number; stalled?: boolean } = { dupRows: 0 }
   const rows = await loadRecheckCandidates(supabase, {
     thresholdDays,
     cap,
@@ -326,6 +334,7 @@ export async function runRecheck(opts: {
   // Always 0 post-SMI-5437 (gate removed — sibling re-scan now runs inside processRow).
   const siblingGateSkipped = 0
   const tally = newTally()
+  if (loadStats.stalled) tally.errors++ // a stalled keyset cursor truncated the candidate list: partial run
   const buffer = new DeferralBuffer()
   let processed = 0
   let flushStats = { written: 0, persistent: 0, skippedThrottled: 0, cleared: 0, errors: 0 }

@@ -152,6 +152,31 @@ describe('recheck — live 404 and the retag UPDATE', () => {
   })
 })
 
+describe('recheck — a stalled keyset cursor', () => {
+  it('terminates after exactly 2 page calls, logs an error, and marks the run partial', async () => {
+    // 1,000 live rows that fail to parse (no fetch needed). The double ignores the cursor, so page 2
+    // returns the same rows as page 1: the loader must stop, say so, and the run must not look healthy.
+    const rows = Array.from({ length: 1000 }, (_, i) =>
+      liveRow(`stall${String(i).padStart(4, '0')}`, { repo_url: 'not-a-github-url' })
+    )
+    const h = makeStuckDb({ rows })
+    const realRpc = h.db.rpc.bind(h.db) as (n: string, p: Record<string, unknown>) => unknown
+    ;(h.db as unknown as { rpc: unknown }).rpc = (name: string, params: Record<string, unknown>) =>
+      name === 'recheck_pass1_page'
+        ? realRpc(name, { ...params, p_after_seen: null, p_after_id: null })
+        : realRpc(name, params)
+    const err = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+    vi.spyOn(console, 'log').mockImplementation(() => undefined)
+
+    await runRecheck({ ...BASE_OPTS, cap: 2000, supabase: h.db, stuckRowMode: 'shadow' })
+
+    expect(h.rpcCalls.filter(([n]) => n === 'recheck_pass1_page')).toHaveLength(2)
+    expect(err).toHaveBeenCalledWith(expect.stringContaining('cursor stalled'))
+    expect(counters().candidate_count).toBe(1000) // presence: the first page WAS processed
+    expect(writeIndexerAuditLog.mock.calls[0][1]).toBe('partial')
+  })
+})
+
 describe('recheck — an unrecognised stuck-row mode', () => {
   it('warns that it is treating the value as off, and runs in off', async () => {
     stubFetchByRepo({ link: 'symlink' })

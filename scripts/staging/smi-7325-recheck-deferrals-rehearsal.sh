@@ -1,6 +1,7 @@
 #!/bin/sh
 # SMI-7325: run the recheck-deferrals rehearsal against STAGING only (modelled on
-# scripts/staging/smi-5949-approval-gate-rls-boundary.sh). Refuses unless the staging ref and
+# scripts/staging/smi-5949-approval-gate-rls-boundary.sh). Runs through the SESSION pooler: the script uses
+# PREPARE / SET LOCAL plan_cache_mode, which need one session across statements. Refuses unless the staging ref and
 # password are set; passes the ref in as :confirm_ref so the SQL's own gate can refuse a prod run.
 set -eu
 REPO_ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
@@ -21,6 +22,6 @@ varlock run -- sh -c '
   cat "$1" \
     | SUPABASE_PROJECT_REF="$STAGING_SUPABASE_PROJECT_REF" \
       SUPABASE_DB_PASSWORD="$STAGING_SUPABASE_DB_PASSWORD" \
-      "$2"/scripts/pooler-psql.sh -v ON_ERROR_STOP=1 \
+      "$2"/scripts/pooler-psql-session.sh -v ON_ERROR_STOP=1 \
                                   -v confirm_ref="$STAGING_SUPABASE_PROJECT_REF"
 ' _ "$SQL_FILE" "$REPO_ROOT"

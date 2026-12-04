@@ -302,10 +302,11 @@ export async function loadPass1Keyset(
   db: SupabaseClient,
   cutoff: string,
   limit: number
-): Promise<{ rows: StaleQuarantinedRow[]; dupRows: number }> {
+): Promise<{ rows: StaleQuarantinedRow[]; dupRows: number; stalled: boolean }> {
   const rows: StaleQuarantinedRow[] = []
   const seen = new Set<string>()
   let dupRows = 0
+  let stalled = false
   let afterSeen: string | null = null
   let afterId: string | null = null
   for (let page = 0; ; page++) {
@@ -333,14 +334,20 @@ export async function loadPass1Keyset(
       }
     }
     if (batch.length < want) break
-    // A full page of rows already seen means the cursor did not advance; stop rather than loop forever.
-    if (added === 0) break
+    // A full page of rows already seen, or a last row with no timestamp, means the cursor cannot advance:
+    // stop rather than loop forever, and say so (the caller marks the run partial).
     const last = batch[batch.length - 1]
-    afterSeen = last.last_seen_at ?? null
+    if (added === 0 || !last.last_seen_at) {
+      stalled = true
+      console.error(
+        `[recheck] pass1-keyset cursor stalled at page ${page} (${rows.length} rows loaded): stopping`
+      )
+      break
+    }
+    afterSeen = last.last_seen_at
     afterId = last.id
-    if (afterSeen === null) break // cannot advance a cursor without a timestamp
   }
-  return { rows: rows.slice(0, limit), dupRows }
+  return { rows: rows.slice(0, limit), dupRows, stalled }
 }
 
 /**
