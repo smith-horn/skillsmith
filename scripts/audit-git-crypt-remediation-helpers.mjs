@@ -148,32 +148,20 @@ function walk(dir, out) {
   }
 }
 
-const TRIPWIRE = Symbol.for('skillsmith.encryptedReadTripwire')
-
-/**
- * SMI-7298: this scan reads every file in the repo as TEXT to look for a remediation string, so it
- * deliberately reads the git-crypt trees too (ciphertext cannot contain the pattern, plaintext is
- * scanned as is). That is the one in-process raw read of those trees that is by design; under the
- * vitest runtime tripwire it is allowed per exact path, and only for files inside the two trees.
- * Outside vitest no tripwire exists and this is a plain read.
- */
-function readScanned(full, relPath) {
-  const tripwire = globalThis[TRIPWIRE]
-  const encryptedTree =
-    relPath.startsWith('supabase/functions/') || relPath.startsWith('supabase/migrations/')
-  if (tripwire && encryptedTree) return tripwire.allow([full], () => readFileSync(full, 'utf8'))
-  return readFileSync(full, 'utf8')
-}
-
 /**
  * Walk `repoRoot` and return every {file, line, text} occurrence of
  * `--unset` within 3 lines of a `filter.git-crypt` mention, excluding the
  * paths documented in this file's header.
  *
  * @param {string} repoRoot
+ * @param {{readText?: (fullPath: string) => string}} [opts] `readText` reads one file as text
+ *   (default: a plain utf8 read). Under vitest the caller passes a reader that routes files in the
+ *   git-crypt trees through scripts/tests/lib/git-crypt-lock.ts; this module has no knowledge of
+ *   the runtime tripwire and takes no allowance of its own (SMI-7298).
  * @returns {Array<{file: string, line: number, text: string}>}
  */
-export function findGitCryptUnsetRemediations(repoRoot) {
+export function findGitCryptUnsetRemediations(repoRoot, opts = {}) {
+  const readText = opts.readText ?? ((full) => readFileSync(full, 'utf8'))
   const files = []
   walk(repoRoot, files)
 
@@ -185,9 +173,12 @@ export function findGitCryptUnsetRemediations(repoRoot) {
 
     let content
     try {
-      content = readScanned(full, relPath)
-    } catch {
-      continue // binary/unreadable -- can't contain a matching text line
+      content = readText(full)
+    } catch (err) {
+      // An fs error (binary/unreadable) cannot hold a matching text line. Anything without an fs
+      // `code` is not that: a guard refusal (an undeclared lock) must reach the caller.
+      if (err && typeof err === 'object' && 'code' in err) continue
+      throw err
     }
     if (!FILTER_GIT_CRYPT_RE.test(content) || !UNSET_RE.test(content)) continue
 

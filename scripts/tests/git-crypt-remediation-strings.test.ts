@@ -20,9 +20,21 @@ import { resolve, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 // @ts-expect-error - .mjs helper has no typings
 import { findGitCryptUnsetRemediations } from '../audit-git-crypt-remediation-helpers.mjs'
+import { readDecrypted } from './lib/git-crypt-lock.ts'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const REPO_ROOT = resolve(__dirname, '..', '..')
+
+// The scan reads every file in the repo as text, the two git-crypt trees included. Files there go
+// through the guard (a declared lock reads as empty: ciphertext holds no remediation text; an
+// undeclared lock throws); everything else is a plain read.
+const ENCRYPTED_TREES = ['supabase/functions/', 'supabase/migrations/'].map((t) =>
+  resolve(REPO_ROOT, t)
+)
+const readText = (full: string): string =>
+  ENCRYPTED_TREES.some((t) => full.startsWith(t))
+    ? (readDecrypted(full) ?? '')
+    : readFileSync(full, 'utf8')
 
 // A full recursive repo-root walk + readFileSync of every non-excluded file
 // legitimately exceeds the 15s vitest.preset.ts default under normal
@@ -36,7 +48,7 @@ describe('SMI-5702 T11: no `--unset filter.git-crypt` remediation text anywhere'
   it(
     'finds zero occurrences repo-wide outside historical plan docs and self-exempt explanatory comments',
     () => {
-      const findings = findGitCryptUnsetRemediations(REPO_ROOT)
+      const findings = findGitCryptUnsetRemediations(REPO_ROOT, { readText })
       expect(findings).toEqual([])
     },
     REPO_WALK_TIMEOUT_MS

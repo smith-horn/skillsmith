@@ -1,9 +1,8 @@
 import { createReadStream } from 'node:fs'
-import { TARGET } from './lib/target'
-import { withEncryptedReadStream } from '../../../lib/git-crypt-lock'
+import { TARGET, testAllowStream } from './lib/target'
 import { it, expect } from 'vitest'
 it('a stream allowance covers its own read', async () => {
-  const s = withEncryptedReadStream(TARGET, () => createReadStream(TARGET))
+  const s = testAllowStream(TARGET, () => createReadStream(TARGET))
   let n = 0
   await new Promise<void>((res, rej) => {
     s.on('data', (d) => {

@@ -9,43 +9,80 @@
  * supabase/functions. Tests inside that tree are exempt: the root vitest configs exclude them on a
  * locked tree.
  *
- * Scope, stated plainly: relative specifiers only (no alias reaches that tree); `import type` and
- * `export type ... from` are erased before loading and pass; a dynamic `import()` is not covered
- * (it fails loudly on ciphertext, and `importDecrypted` is the sanctioned form). No taint
- * propagation, no baseline, no opt-out.
+ * Scope, stated plainly: relative literal specifiers only (no alias reaches that tree); an import
+ * that binds only types (`import type`, `import { type A }`, `export type ... from`) has no runtime
+ * binding and passes; a dynamic `import()` and a non-literal `require(x)` are not covered (a dynamic
+ * import fails loudly on ciphertext, and `importDecrypted` is the sanctioned form). The file is
+ * parsed with the TypeScript compiler API. No taint propagation, no baseline, no opt-out.
  *
  * @module scripts/lib/audit-check80-encrypted-imports
  */
 import { readdirSync, readFileSync } from 'node:fs'
 import { join, relative, resolve, dirname, sep } from 'node:path'
+import ts from 'typescript'
 
 const TREE = 'supabase/functions'
 const SKIP_DIRS = new Set(['node_modules', 'dist', '.git', '.worktrees', 'coverage', '.vercel'])
 const SOURCE_EXT = /\.(?:ts|mts|cts|tsx|js|mjs|cjs)$/
 const TEST_NAME = /\.(?:test|spec)\.(?:ts|mts|cts|tsx|js|mjs|cjs)$/
 
-/** Blank out comments, keeping every newline so reported line numbers stay right. */
-function stripComments(src) {
-  return src
-    .replace(/\/\*[\s\S]*?\*\//g, (m) => m.replace(/[^\n]/g, ' '))
-    .replace(/(^|[^:'"`\\])\/\/[^\n]*/g, (m, p1) => p1 + ' '.repeat(m.length - p1.length))
+/** True when an import clause binds something at runtime (or is a bare side-effect import). */
+function importHasRuntimeBinding(clause) {
+  if (!clause) return true // import 'x'
+  if (clause.isTypeOnly) return false // import type ...
+  if (clause.name) return true // default binding
+  const nb = clause.namedBindings
+  if (!nb || ts.isNamespaceImport(nb)) return true
+  // import { type A, type B } from 'x' binds nothing at runtime; one value specifier does. An empty
+  // import {} from 'x' is kept (conservative: the module may still be loaded).
+  return nb.elements.length === 0 || nb.elements.some((e) => !e.isTypeOnly)
 }
 
-// import x from 'a' | import {a} from 'a' | import * as x from 'a' | export {a} from 'a' | export * from 'a'
-const FROM = /^[ \t]*(import|export)\b(?![ \t]*\()([^'";]*?)\bfrom\s*(['"])([^'"\n]+)\3/gm
-// import 'a'  (side effect)
-const SIDE = /^[ \t]*import\s*(['"])([^'"\n]+)\1/gm
+function exportHasRuntimeBinding(decl) {
+  if (decl.isTypeOnly) return false // export type { A } from 'x'
+  const c = decl.exportClause
+  if (!c || ts.isNamespaceExport(c)) return true // export * from 'x', export * as n from 'x'
+  return c.elements.length === 0 || c.elements.some((e) => !e.isTypeOnly)
+}
 
-/** Specifiers statically imported (or re-exported) by `src`, with 1-based line numbers. */
-export function staticSpecifiers(src) {
-  const text = stripComments(src)
+/**
+ * Specifiers a file loads STATICALLY at runtime, with 1-based line numbers: `import`, side-effect
+ * `import`, `export ... from`, `import x = require('...')` and a literal `require('...')` call
+ * (which covers `module.exports = require('...')`). Parsed with the TypeScript compiler, so text in
+ * a comment, string or template literal is never mistaken for code, and an import that binds only
+ * types is classified as having no runtime binding. A dynamic `import()` is not a static load.
+ */
+export function staticSpecifiers(src, fileName = 'x.ts') {
+  const sf = ts.createSourceFile(fileName, src, ts.ScriptTarget.Latest, true)
   const out = []
-  const lineOf = (idx) => text.slice(0, idx).split('\n').length
-  for (const m of text.matchAll(FROM)) {
-    if (/^\s*type\b/.test(m[2])) continue // `import type {...}` / `export type {...}`: erased
-    out.push({ spec: m[4], line: lineOf(m.index) })
+  const push = (node, lit) => {
+    if (lit && ts.isStringLiteralLike(lit)) {
+      out.push({
+        spec: lit.text,
+        line: sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1,
+      })
+    }
   }
-  for (const m of text.matchAll(SIDE)) out.push({ spec: m[2], line: lineOf(m.index) })
+  const visit = (n) => {
+    if (ts.isImportDeclaration(n)) {
+      if (importHasRuntimeBinding(n.importClause)) push(n, n.moduleSpecifier)
+    } else if (ts.isExportDeclaration(n)) {
+      if (n.moduleSpecifier && exportHasRuntimeBinding(n)) push(n, n.moduleSpecifier)
+    } else if (ts.isImportEqualsDeclaration(n)) {
+      if (!n.isTypeOnly && ts.isExternalModuleReference(n.moduleReference)) {
+        push(n, n.moduleReference.expression)
+      }
+    } else if (
+      ts.isCallExpression(n) &&
+      ts.isIdentifier(n.expression) &&
+      n.expression.text === 'require' &&
+      n.arguments.length >= 1
+    ) {
+      push(n, n.arguments[0])
+    }
+    ts.forEachChild(n, visit)
+  }
+  visit(sf)
   return out
 }
 
@@ -85,7 +122,7 @@ export function findEncryptedImports(root) {
   const tree = resolve(root, TREE)
   const offenders = []
   for (const full of files) {
-    for (const { spec, line } of staticSpecifiers(readFileSync(full, 'utf8'))) {
+    for (const { spec, line } of staticSpecifiers(readFileSync(full, 'utf8'), full)) {
       if (!spec.startsWith('.')) continue
       const target = resolve(dirname(full), spec)
       if (target === tree || target.startsWith(tree + sep)) {

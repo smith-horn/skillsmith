@@ -7,6 +7,7 @@ import { describe, it, expect, afterAll } from 'vitest'
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import * as guard from './git-crypt-lock.ts'
 import {
   describeDecrypted,
   encryptedState,
@@ -192,5 +193,24 @@ describe('readUnlocked / readUnlockedAsync: the conversion target for a raw utf8
       /skip the suite first/
     )
     await expect(readUnlockedAsync(join(dir, 'missing.ts'))).rejects.toThrow(/ENOENT/)
+  })
+})
+
+describe('the guard exports no way to open a raw-read allowance', () => {
+  it('its runtime exports are exactly the lock-checking entry points', () => {
+    // A generic `withEncryptedReads(paths, fn)` would let any test wrap a raw read that never checks
+    // the lock (ciphertext would come back as source on a locked tree). The allowance stays private.
+    expect(Object.keys(guard).sort()).toEqual([
+      'describeDecrypted',
+      'encryptedState',
+      'importDecrypted',
+      'lockDeclared',
+      'lockedSkipReason',
+      'lockedTitle',
+      'readDecrypted',
+      'readUnlocked',
+      'readUnlockedAsync',
+      'registerLockedSkip',
+    ])
   })
 })

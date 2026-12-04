@@ -33,11 +33,13 @@ const FLAGS = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK
 export type EncryptedState = 'cipher' | 'plain' | 'empty'
 
 // SMI-7298 Wave 3: the runtime tripwire (vitest.encrypted-read-tripwire.ts) publishes its allowance
-// API on this global. Absent (a script outside vitest, a config without the setup file), every read
-// below runs exactly as before.
+// mechanism on a process global. It is PRIVATE to this module on purpose: this file exports no way
+// to open an allowance, because a caller-supplied callback inside one is a raw read that never
+// checks the lock (on a locked tree it would return ciphertext as if it were source). The only
+// reads that run under an allowance are the ones below, each of which checks the lock first or
+// classifies the bytes itself. Absent a tripwire (a script outside vitest), reads run unchanged.
 interface Tripwire {
   allow<T>(paths: readonly string[], fn: () => T): T
-  allowStream<S extends NodeJS.EventEmitter>(path: string, make: () => S): S
 }
 function tripwire(): Tripwire | undefined {
   return (globalThis as unknown as Record<symbol, Tripwire | undefined>)[
@@ -45,26 +47,15 @@ function tripwire(): Tripwire | undefined {
   ]
 }
 
-/**
- * Runs `fn` with the tripwire told that exactly `paths` may be read raw. The allowance is revoked as
- * soon as `fn` (or the promise it returns) settles; work it leaves running afterwards is not covered.
- */
-export function withEncryptedReads<T>(paths: readonly string[], fn: () => T): T {
+/** Runs the guard's own read of `path` under an exact-path allowance that ends when it returns. */
+function allowRead<T>(path: string, fn: () => T): T {
   const t = tripwire()
-  return t ? t.allow(paths, fn) : fn()
+  return t ? t.allow([path], fn) : fn()
 }
 
-/** As `withEncryptedReads`, for a stream: the allowance ends when the stream closes. */
-export function withEncryptedReadStream<S extends NodeJS.EventEmitter>(
-  path: string,
-  make: () => S
-): S {
-  const t = tripwire()
-  return t ? t.allowStream(path, make) : make()
-}
-
+/** Opens, classifies and closes inside one allowance: no descriptor or stream leaves this function. */
 function readWhole(path: string): Buffer {
-  return withEncryptedReads([path], () => {
+  return allowRead(path, () => {
     const fd = openSync(path, FLAGS)
     try {
       if (!fstatSync(fd).isFile()) throw new Error(`not a regular file: ${path}`)

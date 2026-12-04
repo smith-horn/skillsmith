@@ -7,8 +7,15 @@
 // and no disable variable.
 // Directory listings pass (file names are not encrypted). A read is allowed only inside an
 // AsyncLocalStorage allowance holding that exact real path while the allowance is still active; the
-// guard (scripts/tests/lib/git-crypt-lock.ts) is the one consumer. Known misses are in the plan:
-// child processes, native modules, worker threads, functions captured before install.
+// guard (scripts/tests/lib/git-crypt-lock.ts) is the one consumer, and exports no generic way to
+// open an allowance. A descriptor or FileHandle opened under an allowance is tracked: reading it
+// after the allowance ended throws too.
+//
+// Known misses (plan D-2 list; each has a fixture asserting it is NOT seen): a child process, a
+// worker_threads worker, a hard link to a protected file (the link has its own path, so it is not
+// under the protected trees), and a function captured before install (process.binding('fs')).
+// Also not covered: native modules, the module loader (Check 80 covers static imports), another
+// checkout.
 import fs from 'node:fs'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { dirname, join, resolve, sep, relative, basename } from 'node:path'
@@ -32,8 +39,14 @@ interface Rec {
   testFile: string
   selfCheck: boolean
 }
+interface Live {
+  a: Allowance
+  real: string
+}
 interface State {
   records: Rec[]
+  fds: Map<number, Live>
+  handles: WeakMap<object, Live>
   als: AsyncLocalStorage<Allowance | undefined>
   installed: boolean
   suppress: boolean
@@ -68,6 +81,8 @@ function create(): State {
   const als = new AsyncLocalStorage<Allowance | undefined>()
   const state: State = {
     records: [],
+    fds: new Map(),
+    handles: new WeakMap(),
     als,
     installed: false,
     suppress: false,
@@ -80,24 +95,36 @@ function create(): State {
         parent: als.getStore(),
       }
       let out: ReturnType<typeof fn>
+      let then: unknown
       try {
         out = als.run(a, fn)
+        // Reading `then` can throw too (a getter), so it is inside the same guard.
+        then = (out as { then?: unknown } | null | undefined)?.then
       } catch (e) {
         a.active = false
         throw e
       }
-      const t = out as unknown as PromiseLike<unknown> | undefined
-      if (t && typeof t.then === 'function') {
-        return t.then(
-          (v) => {
+      if (typeof then === 'function') {
+        // Normalise any thenable to a promise, and clear the allowance on EVERY exit: it settles,
+        // it rejects, or its own `then` throws synchronously.
+        return new Promise((resolveP, rejectP) => {
+          try {
+            then.call(
+              out,
+              (v: unknown) => {
+                a.active = false
+                resolveP(v)
+              },
+              (e: unknown) => {
+                a.active = false
+                rejectP(e)
+              }
+            )
+          } catch (e) {
             a.active = false
-            return v
-          },
-          (e) => {
-            a.active = false
-            throw e
+            rejectP(e)
           }
-        ) as unknown as typeof out
+        }) as unknown as typeof out
       }
       a.active = false
       return out
@@ -126,11 +153,11 @@ function protectedPath(real: string): boolean {
   return state.roots.some((r) => real === r || real.startsWith(r + sep))
 }
 
-function allowed(real: string): boolean {
+function allowed(real: string): Allowance | undefined {
   for (let a = state.als.getStore(); a; a = a.parent) {
-    if (a.active && a.paths.has(real)) return true
+    if (a.active && a.paths.has(real)) return a
   }
-  return false
+  return undefined
 }
 
 function pathOf(arg: unknown): string | undefined {
@@ -156,13 +183,7 @@ function testFile(): string {
   return w?.filepath ?? ''
 }
 
-function check(api: string, arg: unknown): void {
-  if (state.depth > 0) return
-  const p = pathOf(arg)
-  if (p === undefined) return
-  const real = canon(p)
-  if (!protectedPath(real)) return
-  if (allowed(real)) return
+function violate(api: string, real: string): never {
   const fr = frames()
   const rec: Rec = {
     api,
@@ -179,19 +200,66 @@ function check(api: string, arg: unknown): void {
   )
 }
 
+/** A descriptor or handle opened under an allowance may be read only while that allowance lives. */
+function checkLive(api: string, live: Live | undefined): void {
+  if (live && !live.a.active) violate(api, live.real)
+}
+
+/**
+ * Checks one path-or-descriptor argument. Returns the allowance that covers a protected path (so
+ * an opener can track the descriptor it returns), or undefined when the path is not protected.
+ */
+function check(api: string, arg: unknown): Live | undefined {
+  if (state.depth > 0) return undefined
+  if (typeof arg === 'number') {
+    checkLive(api, state.fds.get(arg))
+    return undefined
+  }
+  if (arg !== null && typeof arg === 'object' && !Buffer.isBuffer(arg) && !(arg instanceof URL)) {
+    checkLive(api, state.handles.get(arg)) // a FileHandle passed to promises.readFile
+    return undefined
+  }
+  const p = pathOf(arg)
+  if (p === undefined) return undefined
+  const real = canon(p)
+  if (!protectedPath(real)) return undefined
+  const a = allowed(real)
+  if (a) return { a, real }
+  return violate(api, real)
+}
+
 type Fn = (...a: unknown[]) => unknown
 
 function wrapSync(target: Record<string, unknown>, name: string): void {
   const orig = target[name] as Fn | undefined
   if (typeof orig !== 'function') return
   target[name] = function (this: unknown, ...a: unknown[]) {
-    check(name, a[0])
+    const live = check(name, a[0])
     state.depth++
     try {
-      return orig.apply(this, a)
+      const out = orig.apply(this, a)
+      if (name === 'openSync' && typeof out === 'number') {
+        if (live) state.fds.set(out, live)
+        else state.fds.delete(out) // a reused descriptor number is no longer tracked
+      }
+      return out
     } finally {
       state.depth--
     }
+  }
+}
+
+/** Descriptor-first APIs (readSync, read, readv, readvSync) and close: arg 0 is the fd. */
+function wrapFd(target: Record<string, unknown>, name: string, closes = false): void {
+  const orig = target[name] as Fn | undefined
+  if (typeof orig !== 'function') return
+  target[name] = function (this: unknown, ...a: unknown[]) {
+    if (closes) {
+      if (typeof a[0] === 'number') state.fds.delete(a[0])
+    } else if (state.depth === 0) {
+      checkLive(name, typeof a[0] === 'number' ? state.fds.get(a[0]) : undefined)
+    }
+    return orig.apply(this, a)
   }
 }
 
@@ -201,35 +269,87 @@ function wrapPlain(target: Record<string, unknown>, name: string): void {
   const orig = target[name] as Fn | undefined
   if (typeof orig !== 'function') return
   target[name] = function (this: unknown, ...a: unknown[]) {
-    check(name, a[0])
+    const live = check(name, a[0])
+    if (name === 'createReadStream') {
+      const fd = (a[1] as { fd?: unknown } | undefined)?.fd
+      if (typeof fd === 'number' && state.depth === 0) checkLive(name, state.fds.get(fd))
+    }
+    if (name === 'open') {
+      const i = a.findIndex((x) => typeof x === 'function')
+      if (i >= 0) {
+        const cb = a[i] as (...r: unknown[]) => unknown
+        a[i] = (err: unknown, fd: unknown, ...rest: unknown[]) => {
+          if (!err && typeof fd === 'number') {
+            if (live) state.fds.set(fd, live)
+            else state.fds.delete(fd)
+          }
+          return cb(err, fd, ...rest)
+        }
+      }
+    }
     return orig.apply(this, a)
   }
 }
 
-function wrapPromise(target: Record<string, unknown>, name: string): void {
+const HANDLE_ASYNC = ['read', 'readFile', 'readv']
+const HANDLE_SYNC = ['createReadStream', 'readLines']
+
+function trackHandle(h: object, live: Live): void {
+  state.handles.set(h, live)
+  const t = h as Record<string, unknown>
+  for (const m of [...HANDLE_ASYNC, ...HANDLE_SYNC]) {
+    const orig = t[m] as Fn | undefined
+    if (typeof orig !== 'function') continue
+    t[m] = function (this: unknown, ...a: unknown[]) {
+      try {
+        checkLive(`FileHandle.${m}`, live)
+      } catch (e) {
+        if (HANDLE_SYNC.includes(m)) throw e
+        return Promise.reject(e)
+      }
+      return orig.apply(this, a)
+    }
+  }
+}
+
+function wrapPromise(target: Record<string, unknown>, name: string, tracks = false): void {
   const orig = target[name] as Fn | undefined
   if (typeof orig !== 'function') return
   target[name] = function (this: unknown, ...a: unknown[]) {
+    let live: Live | undefined
     try {
-      check(name, a[0])
+      live = check(name, a[0])
     } catch (e) {
       return Promise.reject(e)
     }
-    return orig.apply(this, a)
+    const out = orig.apply(this, a)
+    if (tracks && live && out && typeof (out as Promise<object>).then === 'function') {
+      return (out as Promise<object>).then((h) => {
+        trackHandle(h, live as Live)
+        return h
+      })
+    }
+    return out
   }
 }
 
 const SYNC = ['readFileSync', 'openSync', 'copyFileSync', 'cpSync']
 const PLAIN = ['readFile', 'open', 'createReadStream', 'copyFile', 'cp']
 const PROMISE = ['openAsBlob']
-const PROMISES = ['readFile', 'open', 'copyFile', 'cp']
+const PROMISES = ['readFile', 'copyFile', 'cp']
+const FD_FIRST = ['readSync', 'read', 'readv', 'readvSync']
 
 function install(): void {
   const f = fs as unknown as Record<string, unknown>
   for (const n of SYNC) wrapSync(f, n)
   for (const n of PLAIN) wrapPlain(f, n)
   for (const n of PROMISE) wrapPromise(f, n)
-  for (const n of PROMISES) wrapPromise(fs.promises as unknown as Record<string, unknown>, n)
+  const fp = fs.promises as unknown as Record<string, unknown>
+  for (const n of PROMISES) wrapPromise(fp, n)
+  wrapPromise(fp, 'open', true)
+  for (const n of FD_FIRST) wrapFd(f, n)
+  wrapFd(f, 'closeSync', true)
+  wrapFd(f, 'close', true)
   syncBuiltinESMExports()
   state.installed = true
 }
