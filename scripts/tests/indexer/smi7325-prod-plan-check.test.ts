@@ -134,9 +134,10 @@ describe('prod plan check: the property assertions are present', () => {
     expect(sql).toContain("SET LOCAL statement_timeout = '10s'; DO $pn$")
     expect(sql).toContain("END $pn$; SET LOCAL statement_timeout = '60s'; DO $p1$")
     // No DO body may set statement_timeout (it would be inert and suggest a bound that isn't there).
-    const bodies = [...sql.matchAll(/DO \$(\w+)\$(.*?)\$\1\$/g)]
+    // Any DO form (empty $$ tag, DO LANGUAGE plpgsql $x$), any letter case.
+    const bodies = [...sql.matchAll(/\bDO\b[^$;]*\$(\w*)\$(.*?)\$\1\$/gi)]
     expect(bodies.length).toBeGreaterThanOrEqual(3) // p0, pn, p1: proves the scan saw the blocks
-    for (const b of bodies) expect(b[2]).not.toContain('statement_timeout')
+    for (const b of bodies) expect(b[2]).not.toMatch(/statement_timeout/i)
   })
 
   it('no Sort, an Anti join, and no Seq Scan of skills in the count', () => {
