@@ -132,14 +132,20 @@ function walk(root, dir, out) {
 export function findEncryptedImports(root) {
   const files = []
   for (const top of ['scripts', 'packages', 'tests']) walk(root, join(root, top), files)
-  const trees = TREES.map((t) => resolve(root, t))
+  const trees = TREES.map((t) => ({ name: t, abs: resolve(root, t) }))
   const offenders = []
   for (const full of files) {
     for (const { spec, line } of staticSpecifiers(readFileSync(full, 'utf8'), full)) {
       if (!spec.startsWith('.')) continue
       const target = resolve(dirname(full), spec.replace(/[?#].*$/, ''))
-      if (trees.some((tree) => target === tree || target.startsWith(tree + sep))) {
-        offenders.push({ file: relative(root, full).split(sep).join('/'), line, spec })
+      const hit = trees.find((t) => target === t.abs || target.startsWith(t.abs + sep))
+      if (hit) {
+        offenders.push({
+          file: relative(root, full).split(sep).join('/'),
+          line,
+          spec,
+          tree: hit.name,
+        })
       }
     }
   }
@@ -155,7 +161,7 @@ export function runCheck80({ root = '.', pass, fail }) {
   }
   for (const o of offenders) {
     fail(
-      `Check 80: ${o.file}:${o.line} statically imports '${o.spec}', which resolves into supabase/functions ` +
+      `Check 80: ${o.file}:${o.line} statically imports '${o.spec}', which resolves into ${o.tree} ` +
         '(a static import of ciphertext fails at transform time and the tripwire cannot see the load)',
       'load it with importDecrypted() from scripts/tests/lib/git-crypt-lock.ts (a conditional dynamic import)'
     )

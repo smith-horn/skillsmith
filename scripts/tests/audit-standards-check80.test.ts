@@ -160,7 +160,7 @@ describe('Check 80: the finder', () => {
 
   it('reports the line of the import, not of the file start', () => {
     const hits = findEncryptedImports(tree({ [T]: `// c\n\nimport { a } from '${TARGET}'\n` }))
-    expect(hits).toEqual([{ file: T, line: 3, spec: TARGET }])
+    expect(hits).toEqual([{ file: T, line: 3, spec: TARGET, tree: 'supabase/functions' }])
   })
 
   it('KNOWN FALSE POSITIVE (kept, conservative): a locally shadowed require is still named', () => {
@@ -200,6 +200,16 @@ describe('Check 80: the audit:standards entry point', () => {
     expect(r.status).toBe(1)
     expect(r.stdout).toContain(`${T}:2`)
     expect(r.stdout).toContain('importDecrypted')
+  })
+
+  it('names the tree the offender actually resolves into', () => {
+    const mig = audit(tree({ [T]: `import sql from '${MIG}?raw'\n` }))
+    expect(mig.status).toBe(1)
+    expect(mig.stdout).toContain('resolves into supabase/migrations')
+    expect(mig.stdout).not.toContain('resolves into supabase/functions')
+    const fn = audit(tree({ [T]: `import { a } from '${TARGET}'\n` }))
+    expect(fn.stdout).toContain('resolves into supabase/functions')
+    expect(fn.stdout).not.toContain('resolves into supabase/migrations')
   })
 
   it('passes (exit 0) on a clean tree', () => {
