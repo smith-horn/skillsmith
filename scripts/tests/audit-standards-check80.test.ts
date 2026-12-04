@@ -32,9 +32,17 @@ function tree(files: Record<string, string>): string {
 
 const T = 'scripts/tests/indexer/x.test.ts'
 const TARGET = '../../../supabase/functions/_shared/thing.ts'
+const MIG = '../../../supabase/migrations/001_initial_schema.sql'
 
 // Known positives: every one of these must be named.
 const POSITIVE: Array<[string, string, string]> = [
+  ['migration ?raw import', T, `import sql from '${MIG}?raw'\n`],
+  ['migration ?url import', T, `import u from '${MIG}?url'\n`],
+  ['migration plain import', T, `import sql from '${MIG}'\n`],
+  ['migration side-effect import', T, `import '${MIG}'\n`],
+  ['migration export-from', T, `export { default } from '${MIG}?raw'\n`],
+  ['migration require()', T, `const sql = require('${MIG}')\n`],
+  ['the migrations directory itself', T, `import m from '../../../supabase/migrations'\n`],
   ['named import', T, `import { a } from '${TARGET}'\n`],
   ['default import', T, `import a from '${TARGET}'\n`],
   ['namespace import', T, `import * as a from '${TARGET}'\n`],
@@ -75,6 +83,22 @@ const POSITIVE: Array<[string, string, string]> = [
 
 // Known negatives: none of these may be named.
 const NEGATIVE: Array<[string, string, string]> = [
+  [
+    'a dynamic ?raw import of a migration (not a static load)',
+    T,
+    `const m = await import('${MIG}?raw')\n`,
+  ],
+  ['import type from a migration path', T, `import type { A } from '${MIG}'\n`],
+  [
+    'a sibling that merely starts with the tree name',
+    T,
+    `import a from '../../../supabase/migrations-archive/x.ts'\n`,
+  ],
+  [
+    'supabase/config.toml (not an encrypted tree)',
+    T,
+    `import c from '../../../supabase/config.toml?raw'\n`,
+  ],
   ['import type', T, `import type { A } from '${TARGET}'\n`],
   ['export type from', T, `export type { A } from '${TARGET}'\n`],
   [
@@ -136,7 +160,7 @@ describe('Check 80: the finder', () => {
 
   it('reports the line of the import, not of the file start', () => {
     const hits = findEncryptedImports(tree({ [T]: `// c\n\nimport { a } from '${TARGET}'\n` }))
-    expect(hits).toEqual([{ file: T, line: 3, spec: TARGET }])
+    expect(hits).toEqual([{ file: T, line: 3, spec: TARGET, tree: 'supabase/functions' }])
   })
 
   it('KNOWN FALSE POSITIVE (kept, conservative): a locally shadowed require is still named', () => {
@@ -176,6 +200,16 @@ describe('Check 80: the audit:standards entry point', () => {
     expect(r.status).toBe(1)
     expect(r.stdout).toContain(`${T}:2`)
     expect(r.stdout).toContain('importDecrypted')
+  })
+
+  it('names the tree the offender actually resolves into', () => {
+    const mig = audit(tree({ [T]: `import sql from '${MIG}?raw'\n` }))
+    expect(mig.status).toBe(1)
+    expect(mig.stdout).toContain('resolves into supabase/migrations')
+    expect(mig.stdout).not.toContain('resolves into supabase/functions')
+    const fn = audit(tree({ [T]: `import { a } from '${TARGET}'\n` }))
+    expect(fn.stdout).toContain('resolves into supabase/functions')
+    expect(fn.stdout).not.toContain('resolves into supabase/migrations')
   })
 
   it('passes (exit 0) on a clean tree', () => {

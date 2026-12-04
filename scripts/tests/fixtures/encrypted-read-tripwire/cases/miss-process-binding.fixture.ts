@@ -1,15 +1,15 @@
 import { expect, it } from 'vitest'
 import { TARGET, records } from './lib/target'
 
-// The tripwire installs before any test module loads, so a test cannot capture a pristine
-// readFileSync; the internal fs binding is the same thing a function captured earlier would call.
+// process.binding('fs') is the internal binding that readFileSync calls underneath; the tripwire
+// patches fs functions, never the binding, so reads through it are not seen.
 const binding = (
   process as unknown as {
     binding(name: string): { readFileUtf8(path: string, flags: number): string }
   }
 ).binding('fs')
 
-it('KNOWN MISS: a function captured before install (the internal fs binding) is not seen', () => {
+it('KNOWN MISS: process.binding fs (the internal fs binding, never patched) is not seen', () => {
   expect(binding.readFileUtf8(TARGET, 0).length).toBeGreaterThan(0)
   expect(records()).toHaveLength(0)
 })

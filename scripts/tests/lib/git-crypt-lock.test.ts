@@ -196,10 +196,10 @@ describe('readUnlocked / readUnlockedAsync: the conversion target for a raw utf8
   })
 })
 
-describe('the guard exports no way to open a raw-read allowance', () => {
+describe('the guard exports no generic way to read an encrypted path', () => {
   it('its runtime exports are exactly the lock-checking entry points', () => {
     // A generic `withEncryptedReads(paths, fn)` would let any test wrap a raw read that never checks
-    // the lock (ciphertext would come back as source on a locked tree). The allowance stays private.
+    // the lock (ciphertext would come back as source on a locked tree). The read channel stays private.
     expect(Object.keys(guard).sort()).toEqual([
       'describeDecrypted',
       'encryptedState',

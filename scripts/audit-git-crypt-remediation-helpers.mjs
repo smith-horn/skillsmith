@@ -169,7 +169,7 @@ function walk(dir, out) {
  * @param {{readText?: (fullPath: string) => string}} [opts] `readText` reads one file as text
  *   (default: a plain utf8 read). Under vitest the caller passes a reader that routes files in the
  *   git-crypt trees through scripts/tests/lib/git-crypt-lock.ts; this module has no knowledge of
- *   the runtime tripwire and takes no allowance of its own (SMI-7298).
+ *   the runtime tripwire and has no read channel of its own (SMI-7298).
  * @returns {Array<{file: string, line: number, text: string}>}
  */
 export function findGitCryptUnsetRemediations(repoRoot, opts = {}) {
