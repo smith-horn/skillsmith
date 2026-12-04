@@ -350,6 +350,11 @@ PREPARE rh_count (timestamptz) AS
     AND d.seen_at = s.last_seen_at
     AND d.deferred_until > now();
 
+-- S5 runs three EXPLAIN ANALYZE probes plus two timed calls as ONE statement, so the file-wide 8 s
+-- timeout would cancel the block before any per-call timing check could report which call was slow.
+-- Give the block room; each call is still held to PostgREST's 8 s by its own check below.
+SET LOCAL statement_timeout = '60s';
+
 DO $s5$
 DECLARE
   v_limit  integer := 1000;
@@ -418,13 +423,17 @@ BEGIN
     RAISE EXCEPTION 'S5 FAIL: the excluded-count plan sequentially scans skills';
   END IF;
 
-  -- And the functions themselves finish inside PostgREST's 8 s.
+  -- And each function finishes inside PostgREST's 8 s, timed separately because the limit is per call.
   t0 := clock_timestamp();
   PERFORM count(*) FROM public.recheck_pass1_page(now() + interval '1 day', NULL, NULL, 1000);
+  t1 := clock_timestamp();
+  IF t1 - t0 > interval '8 seconds' THEN RAISE EXCEPTION 'S5 FAIL: recheck_pass1_page took %', t1 - t0; END IF;
+  RAISE NOTICE 'S5 recheck_pass1_page in %', t1 - t0;
+  t0 := clock_timestamp();
   PERFORM public.recheck_excluded_count(now() + interval '1 day');
   t1 := clock_timestamp();
-  IF t1 - t0 > interval '8 seconds' THEN RAISE EXCEPTION 'S5 FAIL: page + count took %', t1 - t0; END IF;
-  RAISE NOTICE 'S5 PASS: bounded reads, no Sort, Anti join, no Seq Scan in the count; page + count in %', t1 - t0;
+  IF t1 - t0 > interval '8 seconds' THEN RAISE EXCEPTION 'S5 FAIL: recheck_excluded_count took %', t1 - t0; END IF;
+  RAISE NOTICE 'S5 PASS: bounded reads, no Sort, Anti join, no Seq Scan in the count; count in %', t1 - t0;
 END
 $s5$;
 

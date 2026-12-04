@@ -356,6 +356,24 @@ describe('recheck_pass1_page cursor and the rehearsal plan gate', () => {
     expect(rehearsal).toContain('EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) EXECUTE rh_count(')
   })
 
+  it('S5 lifts the block timeout above 8 s and times each function against 8 s on its own', () => {
+    // The whole DO block is one statement: under the file-wide 8 s timeout it would be cancelled
+    // before any per-call timing check could name the slow call (governance Low-G1).
+    const LIFT = "SET LOCAL statement_timeout = '60s';"
+    const s5 = rehearsal.indexOf('DO $s5$')
+    const lift = rehearsal.lastIndexOf(LIFT, s5)
+    expect(s5).toBeGreaterThan(-1)
+    expect(lift).toBeGreaterThan(-1)
+    // Nothing between the lift and the block may set the timeout back down.
+    expect(rehearsal.slice(lift + LIFT.length, s5)).not.toContain('statement_timeout')
+    expect(rehearsal).toContain(
+      "IF t1 - t0 > interval '8 seconds' THEN RAISE EXCEPTION 'S5 FAIL: recheck_pass1_page took %'"
+    )
+    expect(rehearsal).toContain(
+      "IF t1 - t0 > interval '8 seconds' THEN RAISE EXCEPTION 'S5 FAIL: recheck_excluded_count took %'"
+    )
+  })
+
   it('the gate asserts plan PROPERTIES through jsonb_path, never index names', () => {
     expect(rehearsal).not.toContain('position(')
     expect(rehearsal).not.toContain('S5 FAIL: the first-page plan does not use')
