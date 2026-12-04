@@ -1,0 +1,139 @@
+/**
+ * SMI-7325: pins for scripts/staging/smi-7325-prod-plan-check.{sql,sh}, the READ-ONLY plan gate that runs
+ * against PROD data before RECHECK_STUCK_ROW_MODE leaves `off`. No database here: these are text pins that
+ * keep the script read-only, keep its planned bodies equal to the migration's function bodies, and keep each
+ * property check and the prod-only refusal from being edited away. The script itself is executed by a human.
+ */
+
+import { describe, it, expect } from 'vitest'
+import { readFileSync } from 'node:fs'
+import { dirname, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../../..')
+const read = (rel: string) => readFileSync(resolve(REPO_ROOT, rel), 'utf-8')
+const norm = (t: string) => t.replace(/\s+/g, ' ').trim()
+
+const sqlRaw = read('scripts/staging/smi-7325-prod-plan-check.sql')
+/** The script with `--` line comments removed (comments may say "update" or "write"). */
+const sqlCode = sqlRaw
+  .split('\n')
+  .map((l) => l.replace(/--.*$/, ''))
+  .join('\n')
+const sql = norm(sqlCode)
+const migration = norm(read('supabase/migrations/20261204000000_smi7325_recheck_deferrals.sql'))
+const wrapper = read('scripts/staging/smi-7325-prod-plan-check.sh')
+
+describe('prod plan check: read-only', () => {
+  it('starts its transaction with BEGIN READ ONLY and ends DEALLOCATE ...; ROLLBACK;', () => {
+    expect(sql).toContain('BEGIN READ ONLY;')
+    expect(sql).not.toMatch(/\bBEGIN;/) // no plain BEGIN anywhere
+    expect(sql.endsWith('DEALLOCATE ph_page; DEALLOCATE ph_count; ROLLBACK;')).toBe(true)
+    expect(sql).not.toMatch(/\bCOMMIT\b/)
+  })
+
+  it('refuses to run unless the transaction really is read-only', () => {
+    expect(sql).toContain("current_setting('transaction_read_only') <> 'on'")
+    expect(sql).toContain('P0 FAIL: this check must run in BEGIN READ ONLY')
+  })
+
+  it('contains no write or DDL statement outside comments', () => {
+    // Presence control: the scanner sees the statements it is meant to allow, so the absence is real.
+    expect(sql).toContain('PREPARE ph_page')
+    expect(sql).toContain('EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) EXECUTE ph_page(')
+    expect(sql).not.toMatch(
+      /\b(INSERT|UPDATE|DELETE|TRUNCATE|ALTER|CREATE|DROP|GRANT|REVOKE|VACUUM|REINDEX)\b/i
+    )
+    // The only function calls are the two STABLE readers.
+    expect(sql).toContain('recheck_pass1_page(v_cutts, NULL, NULL, 1000)')
+    expect(sql).toContain('recheck_excluded_count(v_cutts)')
+    expect(sql).not.toMatch(/recheck_(record|clear)_deferrals|quarantine_skills_returning/)
+  })
+
+  it('has the block timeout and the per-call 8 s checks', () => {
+    expect(sql).toContain("SET LOCAL statement_timeout = '60s'")
+    expect(sql).toContain('SET LOCAL plan_cache_mode = force_generic_plan')
+    expect(sql).toContain(
+      "IF t1 - t0 > interval '8 seconds' THEN RAISE EXCEPTION 'P1 FAIL: recheck_pass1_page took %'"
+    )
+    expect(sql).toContain(
+      "IF t1 - t0 > interval '8 seconds' THEN RAISE EXCEPTION 'P1 FAIL: recheck_excluded_count took %'"
+    )
+  })
+})
+
+describe('prod plan check: planned bodies equal the migration function bodies', () => {
+  it('ph_page is the recheck_pass1_page body', () => {
+    const fn =
+      /recheck_pass1_page\([^)]*\)\s*RETURNS TABLE \([^)]*\) LANGUAGE sql STABLE SECURITY INVOKER SET search_path = public, pg_temp AS \$\$ (SELECT s\.id.*?) \$\$;/.exec(
+        migration
+      )
+    expect(fn).not.toBeNull()
+    const asPrepared = (fn?.[1] ?? '')
+      .replace(/p_cutoff/g, '$1')
+      .replace(/p_after_seen/g, '$2')
+      .replace(/p_after_id/g, '$3')
+      .replace(/p_limit/g, '$4')
+    const prepared = /PREPARE ph_page \([^)]*\) AS (SELECT s\.id.*?);/.exec(sql)
+    expect(prepared?.[1]).toBe(asPrepared)
+  })
+
+  it('ph_count is the recheck_excluded_count body', () => {
+    const fn =
+      /recheck_excluded_count\(p_cutoff timestamptz\) RETURNS integer LANGUAGE sql STABLE SECURITY INVOKER SET search_path = public, pg_temp AS \$\$ (SELECT count\(\*\)::integer.*?) \$\$;/.exec(
+        migration
+      )
+    expect(fn).not.toBeNull()
+    const asPrepared = (fn?.[1] ?? '').replace(/p_cutoff/g, '$1')
+    const prepared = /PREPARE ph_count \([^)]*\) AS (SELECT count\(\*\)::integer.*?);/.exec(sql)
+    expect(prepared?.[1]).toBe(asPrepared)
+  })
+})
+
+describe('prod plan check: the property assertions are present', () => {
+  it('bounded reads (rows read from skills, including rows removed by a Filter), for both pages', () => {
+    expect(sql).toContain(
+      `jsonb_path_query(v_plan, 'strict $.** ? (exists(@."Node Type") && @."Relation Name" == "skills")')`
+    )
+    expect(sql).toContain(`(n->>'Rows Removed by Filter')::numeric`)
+    expect(sql).toContain('IF v_reads > v_limit + v_slack THEN')
+    expect(sql).toContain('IF v_reads = 0 THEN') // a probe that read nothing proves nothing
+    expect(sql).toContain("('first-page',")
+    expect(sql).toContain("('deep-page',")
+  })
+
+  it('no Sort, an Anti join, and no Seq Scan of skills in the count', () => {
+    expect(sql).toContain(`'strict $.** ? (@."Node Type" like_regex "Sort$")'`)
+    expect(sql).toContain('P1 FAIL: the % plan contains a Sort')
+    expect(sql).toContain(
+      `NOT jsonb_path_exists(v_plan, 'strict $.** ? (@."Join Type" == "Anti")')`
+    )
+    expect(sql).toContain('P1 FAIL: the % plan has no Anti join')
+    expect(sql).toContain(
+      `IF jsonb_path_exists(v_plan, 'strict $.** ? (@."Node Type" == "Seq Scan" && @."Relation Name" == "skills")') THEN RAISE EXCEPTION 'P1 FAIL: the excluded-count plan sequentially scans skills`
+    )
+    expect(sql).toContain(
+      `IF NOT jsonb_path_exists(v_plan, 'strict $.** ? (exists(@."Node Type") && @."Relation Name" == "skills")') THEN RAISE EXCEPTION 'P1 FAIL: the count plan never touches skills`
+    )
+  })
+
+  it("the deep-page cursor is the 5,000th pass-1 candidate in the loader order, on recheck's own cutoff", () => {
+    expect(sql).toContain('ORDER BY s.last_seen_at, s.id OFFSET 4999 LIMIT 1')
+    expect(sql).toContain("v_cutts timestamptz := now() - interval '5 days'")
+    expect(sql).toContain('P1 FAIL: fewer than 5,000 pass-1 candidates')
+  })
+})
+
+describe('prod plan check wrapper', () => {
+  const w = norm(wrapper)
+  it('refuses any project ref but prod', () => {
+    expect(w).toContain('if [ "${SUPABASE_PROJECT_REF:-}" != "vrcnzpmndtroqxxoqkzy" ]; then')
+    expect(w).toContain('REFUSING: SUPABASE_PROJECT_REF is not the prod ref.')
+  })
+
+  it('runs through the session pooler, with the SQL on stdin and no secret on the command line', () => {
+    expect(w).toContain('/scripts/pooler-psql-session.sh -v ON_ERROR_STOP=1 < "$1"')
+    expect(w).not.toContain('/scripts/pooler-psql.sh')
+    expect(w).not.toMatch(/PASSWORD=|--password|-W\b/)
+  })
+})

@@ -1,0 +1,169 @@
+-- ============================================================================
+-- TARGETS PROD (vrcnzpmndtroqxxoqkzy), READ-ONLY. It lives in scripts/staging/ only because that directory holds
+-- the SMI-7325 rehearsal it complements; there is no repo directory for read-only prod DB checks
+-- (scripts/diagnostics/ holds a Node env-snapshot tool). The wrapper refuses any other project ref.
+-- ============================================================================
+-- SMI-7325: READ-ONLY plan gate for recheck_pass1_page / recheck_excluded_count on PROD data.
+-- Invocation: scripts/staging/smi-7325-prod-plan-check.sh (from any cwd). It runs through the SESSION pooler,
+-- because PREPARE and SET LOCAL plan_cache_mode need one session.
+--
+-- WHY THIS EXISTS: the staging rehearsal (smi-7325-recheck-deferrals-rehearsal.sql) proved the functions on real
+-- Postgres, but staging had 194 skills rows, so its plan gate (S5) said nothing about the plan prod's ~467k rows
+-- get: on staging the planner picked SMI-7308's single-column index plus an Incremental Sort (owner decision
+-- 2026-12-04: gate the stuck-row mode on this prod check instead). Run it after the migration and the out-of-band
+-- index are on prod, BEFORE RECHECK_STUCK_ROW_MODE leaves `off`.
+--
+-- SAFETY: one transaction, BEGIN READ ONLY ... ROLLBACK. EXPLAIN ANALYZE executes only the two SELECT bodies; it
+-- writes nothing (the transaction is read-only, so any write would raise). statement_timeout 60 s for the block,
+-- and each real function call is held to PostgREST's 8 s.
+--
+-- WHAT IT ASSERTS (properties, not index names; the reasons are in the rehearsal's S5 header):
+--   * bounded reads from skills on the first page and on a page ~5,000 rows deep (cursor applied as an index
+--     condition, not a Filter that reads everything before the cursor);
+--   * no Sort or Incremental Sort node (ORDER BY last_seen_at, id served by index order);
+--   * an Anti join for the deferral exclusion;
+--   * the excluded count does not sequentially scan skills;
+--   * each function call finishes inside 8 s.
+-- The plans are printed as NOTICEs for a human to read. Prod has no deferral rows yet, so the anti-join side is
+-- empty; the bounded-read and no-Sort checks are what this run can prove.
+-- ============================================================================
+
+\set ON_ERROR_STOP on
+
+BEGIN READ ONLY;
+SET LOCAL statement_timeout = '60s';
+SET LOCAL plan_cache_mode = force_generic_plan;
+
+DO $p0$
+DECLARE
+  v_ok boolean;
+BEGIN
+  -- Belt and braces: refuse to run at all unless the transaction really is read-only.
+  IF current_setting('transaction_read_only') <> 'on' THEN
+    RAISE EXCEPTION 'P0 FAIL: this check must run in BEGIN READ ONLY, and the transaction is not read-only';
+  END IF;
+  SELECT (i.indisvalid AND i.indisready) INTO v_ok
+    FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
+   WHERE c.relname = 'idx_skills_live_last_seen_id';
+  IF v_ok IS DISTINCT FROM true THEN
+    RAISE EXCEPTION 'P0 FAIL: idx_skills_live_last_seen_id is missing or not valid and ready';
+  END IF;
+  IF to_regprocedure('public.recheck_pass1_page(timestamptz, timestamptz, text, integer)') IS NULL
+     OR to_regprocedure('public.recheck_excluded_count(timestamptz)') IS NULL THEN
+    RAISE EXCEPTION 'P0 FAIL: the SMI-7325 functions are missing (apply the migration first)';
+  END IF;
+  RAISE NOTICE 'P0 PASS: index valid and ready, functions present';
+END
+$p0$;
+
+-- These two bodies must equal the migration's function bodies (pinned by a test, as in the rehearsal).
+PREPARE ph_page (timestamptz, timestamptz, text, integer) AS
+  SELECT s.id, s.author, s.name, s.repo_url, s.skill_path, s.quarantine_reason, s.security_findings,
+         s.quarantined, s.last_seen_at
+  FROM public.skills s
+  WHERE NOT s.quarantined
+    AND s.last_seen_at < $1
+    AND s.repo_url ILIKE 'https://github.com/%'
+    AND (s.last_seen_at, s.id) > (COALESCE($2, '-infinity'::timestamptz), COALESCE($3, ''))
+    AND NOT EXISTS (
+      SELECT 1 FROM public.recheck_deferrals d
+      WHERE d.skill_id = s.id AND d.seen_at = s.last_seen_at AND d.deferred_until > now()
+    )
+  ORDER BY s.last_seen_at, s.id
+  LIMIT least($4, 1000);
+
+PREPARE ph_count (timestamptz) AS
+  SELECT count(*)::integer
+  FROM public.recheck_deferrals d
+  JOIN public.skills s ON s.id = d.skill_id
+  WHERE NOT s.quarantined
+    AND s.last_seen_at < $1
+    AND s.repo_url ILIKE 'https://github.com/%'
+    AND d.seen_at = s.last_seen_at
+    AND d.deferred_until > now();
+
+DO $p1$
+DECLARE
+  v_limit  integer := 1000;
+  v_slack  integer := 1000;
+  -- recheck's own cutoff: rows not seen for 5 days (RECHECK_THRESHOLD_DAYS default)
+  v_cutts  timestamptz := now() - interval '5 days';
+  v_cut    text := quote_literal((now() - interval '5 days')::text) || '::timestamptz';
+  v_seen   timestamptz;
+  v_id     text;
+  v_plan   jsonb;
+  v_reads  numeric;
+  v_label  text;
+  v_sql    text;
+  t0       timestamptz;
+  t1       timestamptz;
+BEGIN
+  -- Deep-page cursor: the 5,000th pass-1 candidate (5 pages in, the current per-run cap).
+  SELECT s.last_seen_at, s.id INTO v_seen, v_id
+    FROM public.skills s
+   WHERE NOT s.quarantined AND s.last_seen_at < v_cutts AND s.repo_url ILIKE 'https://github.com/%'
+   ORDER BY s.last_seen_at, s.id
+  OFFSET 4999 LIMIT 1;
+  IF v_seen IS NULL THEN
+    RAISE EXCEPTION 'P1 FAIL: fewer than 5,000 pass-1 candidates, so the deep-page probe cannot run';
+  END IF;
+
+  FOR v_label, v_sql IN
+    SELECT * FROM (VALUES
+      ('first-page',
+       'EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) EXECUTE ph_page(' || v_cut || ', NULL, NULL, ' || v_limit || ')'),
+      ('deep-page',
+       format('EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) EXECUTE ph_page(%s, %L::timestamptz, %L, %s)', v_cut, v_seen, v_id, v_limit))
+    ) AS probes(label, sql)
+  LOOP
+    EXECUTE v_sql INTO v_plan;
+    RAISE NOTICE 'P1 % plan: %', v_label, v_plan;
+
+    SELECT coalesce(sum(
+             ((n->>'Actual Rows')::numeric
+              + coalesce((n->>'Rows Removed by Filter')::numeric, 0)
+              + coalesce((n->>'Rows Removed by Index Recheck')::numeric, 0))
+             * (n->>'Actual Loops')::numeric), 0)
+      INTO v_reads
+    FROM jsonb_path_query(v_plan, 'strict $.** ? (exists(@."Node Type") && @."Relation Name" == "skills")') AS n;
+
+    IF v_reads = 0 THEN
+      RAISE EXCEPTION 'P1 FAIL: the % probe read 0 rows from skills, so the gate proved nothing', v_label;
+    END IF;
+    IF v_reads > v_limit + v_slack THEN
+      RAISE EXCEPTION 'P1 FAIL: the % plan read % rows from skills (bound %)', v_label, v_reads, v_limit + v_slack;
+    END IF;
+    IF jsonb_path_exists(v_plan, 'strict $.** ? (@."Node Type" like_regex "Sort$")') THEN
+      RAISE EXCEPTION 'P1 FAIL: the % plan contains a Sort: ORDER BY is not served by index order', v_label;
+    END IF;
+    IF NOT jsonb_path_exists(v_plan, 'strict $.** ? (@."Join Type" == "Anti")') THEN
+      RAISE EXCEPTION 'P1 FAIL: the % plan has no Anti join', v_label;
+    END IF;
+    RAISE NOTICE 'P1 % PASS: % rows read from skills', v_label, v_reads;
+  END LOOP;
+
+  EXECUTE 'EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) EXECUTE ph_count(' || v_cut || ')' INTO v_plan;
+  RAISE NOTICE 'P1 count plan: %', v_plan;
+  IF NOT jsonb_path_exists(v_plan, 'strict $.** ? (exists(@."Node Type") && @."Relation Name" == "skills")') THEN
+    RAISE EXCEPTION 'P1 FAIL: the count plan never touches skills, so the gate proved nothing';
+  END IF;
+  IF jsonb_path_exists(v_plan, 'strict $.** ? (@."Node Type" == "Seq Scan" && @."Relation Name" == "skills")') THEN
+    RAISE EXCEPTION 'P1 FAIL: the excluded-count plan sequentially scans skills';
+  END IF;
+
+  t0 := clock_timestamp();
+  PERFORM count(*) FROM public.recheck_pass1_page(v_cutts, NULL, NULL, 1000);
+  t1 := clock_timestamp();
+  IF t1 - t0 > interval '8 seconds' THEN RAISE EXCEPTION 'P1 FAIL: recheck_pass1_page took %', t1 - t0; END IF;
+  RAISE NOTICE 'P1 recheck_pass1_page in %', t1 - t0;
+  t0 := clock_timestamp();
+  PERFORM public.recheck_excluded_count(v_cutts);
+  t1 := clock_timestamp();
+  IF t1 - t0 > interval '8 seconds' THEN RAISE EXCEPTION 'P1 FAIL: recheck_excluded_count took %', t1 - t0; END IF;
+  RAISE NOTICE 'P1 PASS: bounded reads, no Sort, Anti join, no Seq Scan in the count; count in %', t1 - t0;
+END
+$p1$;
+
+DEALLOCATE ph_page;
+DEALLOCATE ph_count;
+ROLLBACK;
