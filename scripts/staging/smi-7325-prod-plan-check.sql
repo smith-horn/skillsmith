@@ -123,7 +123,8 @@ DECLARE
   v_bound  numeric;
   -- recheck's own cutoff: rows not seen for 5 days (RECHECK_THRESHOLD_DAYS default)
   v_cutts  timestamptz := now() - interval '5 days';
-  v_cut    text := quote_literal((now() - interval '5 days')::text) || '::timestamptz';
+  -- the same cutoff value, quoted for the dynamic EXPLAIN statements
+  v_cut    text := quote_literal(v_cutts::text) || '::timestamptz';
   v_seen   timestamptz;
   v_id     text;
   v_plan   jsonb;
@@ -148,7 +149,12 @@ BEGIN
   -- been re-sighted, quarantined or is not a github.com row hides nothing, so the count of all active deferrals
   -- would overstate the allowance. Computed once, before the loop; both numbers are printed.
   SELECT count(*) INTO v_defer FROM public.recheck_deferrals d WHERE d.deferred_until > now();
+  t0 := clock_timestamp();
   v_excl := public.recheck_excluded_count(v_cutts);
+  t1 := clock_timestamp();
+  IF t1 - t0 > interval '8 seconds' THEN
+    RAISE EXCEPTION 'P1 FAIL: recheck_excluded_count (the first-page allowance) took %', t1 - t0;
+  END IF;
   v_first := v_limit + v_excl + v_slack;
   RAISE NOTICE 'P1 active deferrals: %; rows the anti-join hides (recheck_excluded_count): %; first-page bound: % (limit % + hidden + slack %); deep-page bound: %',
     v_defer, v_excl, v_first, v_limit, v_slack, v_limit + v_slack;

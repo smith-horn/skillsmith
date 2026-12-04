@@ -642,9 +642,11 @@ describe('reconcileStaleSkills — verification sweep routing (SMI-5551 item 2)'
     const result = await reconcileStaleSkills(db, 7, 'req-1')
 
     expect(rpcCalls).toHaveLength(1) // presence: the RPC was attempted
-    expect(result.errors).toEqual([
-      'quarantine_skills_returning missing: apply migration 20261204000000 first',
-    ])
+    expect(result.errors).toHaveLength(1)
+    expect(result.errors[0]).toContain(
+      'quarantine_skills_returning missing: apply migration 20261204000000 first'
+    )
+    expect(result.errors[0]).toContain('PGRST202: Could not find the function')
     expect(updates).toHaveLength(0)
     expect(result.quarantinedIds).toEqual([])
     expect(classifyMaintenanceResult(result, 1000).auditResult).toBe('partial')

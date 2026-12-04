@@ -361,7 +361,9 @@ DECLARE
   v_limit  integer := 1000;
   v_seeded integer;
   v_slack  integer := 1000;
-  v_cut    text := quote_literal((now() + interval '1 day')::text) || '::timestamptz';
+  v_cutts  timestamptz := now() + interval '1 day';  -- every live row is older than this
+  -- the same cutoff value, quoted for the dynamic EXPLAIN statements
+  v_cut    text := quote_literal(v_cutts::text) || '::timestamptz';
   v_seen   timestamptz;
   v_id     text;
   v_plan   jsonb;
@@ -374,8 +376,17 @@ DECLARE
 BEGIN
   -- First-page allowance: the rows the anti-join hides under the page predicate (what recheck_excluded_count
   -- counts), not every deferral row, since a deferral that hides nothing is never read.
-  v_seeded := public.recheck_excluded_count(now() + interval '1 day');
+  t0 := clock_timestamp();
+  v_seeded := public.recheck_excluded_count(v_cutts);
+  t1 := clock_timestamp();
+  IF t1 - t0 > interval '8 seconds' THEN
+    RAISE EXCEPTION 'S5 FAIL: recheck_excluded_count (the first-page allowance) took %', t1 - t0;
+  END IF;
   RAISE NOTICE 'S5 rows the anti-join hides (recheck_excluded_count): %', v_seeded;
+  -- Without hidden rows the first-page probe never exercises the anti-join, so S5 must not pass.
+  IF v_seeded = 0 THEN
+    RAISE EXCEPTION 'S5 FAIL: the seeded deferrals hide no pass-1 rows, so the anti-join was never exercised';
+  END IF;
   -- The deep-page cursor sits on the LAST seeded deferral: every earlier row must be skipped by the
   -- cursor itself, so the deep page may read about one page, not the 5,000 seeded rows.
   SELECT d.seen_at, d.skill_id INTO v_seen, v_id
@@ -426,12 +437,12 @@ BEGIN
 
   -- And each function finishes inside PostgREST's 8 s, timed separately because the limit is per call.
   t0 := clock_timestamp();
-  PERFORM count(*) FROM public.recheck_pass1_page(now() + interval '1 day', NULL, NULL, 1000);
+  PERFORM count(*) FROM public.recheck_pass1_page(v_cutts, NULL, NULL, 1000);
   t1 := clock_timestamp();
   IF t1 - t0 > interval '8 seconds' THEN RAISE EXCEPTION 'S5 FAIL: recheck_pass1_page took %', t1 - t0; END IF;
   RAISE NOTICE 'S5 recheck_pass1_page in %', t1 - t0;
   t0 := clock_timestamp();
-  PERFORM public.recheck_excluded_count(now() + interval '1 day');
+  PERFORM public.recheck_excluded_count(v_cutts);
   t1 := clock_timestamp();
   IF t1 - t0 > interval '8 seconds' THEN RAISE EXCEPTION 'S5 FAIL: recheck_excluded_count took %', t1 - t0; END IF;
   RAISE NOTICE 'S5 PASS: bounded reads, no Sort, no Seq Scan in the count; count in %', t1 - t0;

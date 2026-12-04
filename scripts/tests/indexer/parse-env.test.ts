@@ -261,7 +261,10 @@ describe('parseEnv', () => {
         RECHECK_STUCK_ROW_MODE_INVALID: null,
       })
       process.env.RECHECK_STUCK_ROW_MODE = '   '
-      expect(parseEnv().RECHECK_STUCK_ROW_MODE).toBe('off')
+      expect(parseEnv()).toMatchObject({
+        RECHECK_STUCK_ROW_MODE: 'off',
+        RECHECK_STUCK_ROW_MODE_INVALID: null,
+      })
     })
 
     it.each(['off', 'shadow', 'apply'])('the exact value %s is honoured', (mode) => {

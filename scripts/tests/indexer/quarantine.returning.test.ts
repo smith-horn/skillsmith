@@ -107,7 +107,12 @@ describe('quarantineSkillsReturning', () => {
       }))
       const r = await quarantineSkillsReturning(db, rows(250), FINDING, 'stale')
       expect(rpc).toHaveBeenCalledTimes(1) // presence: attempted once, then stopped
-      expect(r.errors).toEqual([QUARANTINE_RETURNING_MISSING])
+      expect(r.errors).toHaveLength(1)
+      expect(r.errors[0]).toContain(QUARANTINE_RETURNING_MISSING)
+      // the original error is kept, so the cause is not lost behind the fix text
+      expect(r.errors[0]).toContain(
+        `${code}: Could not find the function public.quarantine_skills_returning`
+      )
       expect(r.returned).toEqual([])
     }
   )

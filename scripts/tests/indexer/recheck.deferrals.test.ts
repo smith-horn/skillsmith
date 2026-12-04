@@ -334,54 +334,13 @@ describe('T7b: the buffer is flushed on every exit path', () => {
 // The keyset cursor and the staging plan gate (text pins: no database here)
 // ---------------------------------------------------------------------------
 
-describeDecrypted(MIGRATION, 'recheck_pass1_page cursor and the rehearsal plan gate', () => {
-  const norm = (t: string) => t.replace(/\s+/g, ' ').trim()
-  const migration = norm(readText(MIGRATION))
-  const rehearsal = norm(
-    readText(resolve(REPO_ROOT, 'scripts/staging/smi-7325-recheck-deferrals-rehearsal.sql'))
-  )
+const norm = (t: string) => t.replace(/\s+/g, ' ').trim()
+const rehearsal = norm(
+  readText(resolve(REPO_ROOT, 'scripts/staging/smi-7325-recheck-deferrals-rehearsal.sql'))
+)
 
-  it('the migration never creates the skills index in-band: a missing index RAISES, naming the out-of-band step', () => {
-    // Comments stripped, so a header that says "CREATE INDEX" cannot satisfy or trip the check.
-    const code = readText(MIGRATION)
-      .split('\n')
-      .map((l) => l.replace(/--.*$/, ''))
-      .join('\n')
-      .replace(/\s+/g, ' ')
-    // Presence: the verify block is there and raises when the index is absent...
-    expect(code).toContain('IF v_def IS NULL THEN RAISE EXCEPTION')
-    expect(code).toContain('Build it OUT OF BAND first')
-    expect(code).toContain('CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_skills_live_last_seen_id')
-    // ...and the definition and validity raises are kept.
-    expect(code).toContain('exists with an unexpected definition')
-    expect(code).toContain('is not usable (indisvalid=%, indisready=%)')
-    // Absence: no STATEMENT creates an index on skills. String literals are blanked first (the
-    // expected-definition literal and the error message legitimately contain the words), and the
-    // index on the NEW deferrals table is the only CREATE INDEX that may remain.
-    const statements = code.replace(/'(?:[^']|'')*'/g, "''")
-    expect(statements).toContain('CREATE INDEX IF NOT EXISTS recheck_deferrals_active') // presence: the scan sees DDL
-    expect(statements).not.toMatch(/CREATE INDEX idx_skills/)
-    expect(statements).not.toMatch(
-      /CREATE INDEX (?!IF NOT EXISTS recheck_deferrals_active)[^;]*ON public\.skills/
-    )
-  })
-
-  it('the migration header says nothing in the transaction locks skills, and the in-band path never creates the index', () => {
-    const header = readText(MIGRATION)
-      .split('\n')
-      .filter((l) => l.startsWith('--'))
-      .join(' ')
-    expect(header).toContain('this migration NEVER creates it')
-    expect(header).not.toContain('creates it only where the out-of-band step was skipped')
-  })
-
-  it('the cursor is one AND-ed row comparison with COALESCEd bounds, not an OR (a NULL id must not drop rows)', () => {
-    expect(migration).toContain(
-      "AND (s.last_seen_at, s.id) > (COALESCE(p_after_seen, '-infinity'::timestamptz), COALESCE(p_after_id, ''))"
-    )
-    expect(migration).not.toContain('p_after_seen IS NULL OR')
-  })
-
+// The rehearsal and its wrapper are plaintext: these pins run on a locked lane too.
+describe('the rehearsal plan gate (plaintext pins)', () => {
   it('the rehearsal PREPAREs the page and count bodies and plans them with a generic plan', () => {
     expect(rehearsal).toContain('PREPARE rh_page (timestamptz, timestamptz, text, integer) AS')
     expect(rehearsal).toContain('PREPARE rh_count (timestamptz) AS')
@@ -452,9 +411,18 @@ describeDecrypted(MIGRATION, 'recheck_pass1_page cursor and the rehearsal plan g
   })
 
   it('the first-page allowance is the rows the anti-join hides (recheck_excluded_count), not every deferral', () => {
+    expect(rehearsal).toContain('v_seeded := public.recheck_excluded_count(v_cutts);')
+    // S5 cannot pass without exercising the anti-join, and the allowance call is timed on its own.
     expect(rehearsal).toContain(
-      "v_seeded := public.recheck_excluded_count(now() + interval '1 day');"
+      "IF v_seeded = 0 THEN RAISE EXCEPTION 'S5 FAIL: the seeded deferrals hide no pass-1 rows"
     )
+    expect(rehearsal).toContain(
+      "RAISE EXCEPTION 'S5 FAIL: recheck_excluded_count (the first-page allowance) took %'"
+    )
+    // One cutoff value feeds both the dynamic EXPLAIN text and the direct function calls.
+    expect(rehearsal).toContain('v_cut text := quote_literal(v_cutts::text)')
+    expect(rehearsal).not.toContain("quote_literal((now() + interval '1 day')::text)")
+    expect(rehearsal).not.toContain("recheck_pass1_page(now() + interval '1 day'")
     expect(rehearsal).toContain('(v_limit + v_seeded + v_slack)::numeric')
     expect(rehearsal).not.toContain('SELECT count(*) INTO v_seeded')
   })
@@ -479,6 +447,58 @@ describeDecrypted(MIGRATION, 'recheck_pass1_page cursor and the rehearsal plan g
     )
     expect(wrapper).toContain('/scripts/pooler-psql-session.sh')
     expect(wrapper).not.toContain('/scripts/pooler-psql.sh')
+  })
+})
+
+// These pins read the encrypted migration, so the suite is guarded (SMI-7298).
+describeDecrypted(MIGRATION, 'recheck_pass1_page cursor and the migration text pins', () => {
+  const migration = norm(readText(MIGRATION))
+
+  it('the migration never creates the skills index in-band: a missing index RAISES, naming the out-of-band step', () => {
+    // Comments stripped, so a header that says "CREATE INDEX" cannot satisfy or trip the check.
+    const code = readText(MIGRATION)
+      .split('\n')
+      .map((l) => l.replace(/--.*$/, ''))
+      .join('\n')
+      .replace(/\s+/g, ' ')
+    // Presence: the verify block is there and raises when the index is absent...
+    expect(code).toContain('IF v_def IS NULL THEN RAISE EXCEPTION')
+    expect(code).toContain('Build it OUT OF BAND first')
+    expect(code).toContain('CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_skills_live_last_seen_id')
+    // ...and the definition and validity raises are kept.
+    expect(code).toContain('exists with an unexpected definition')
+    expect(code).toContain('is not usable (indisvalid=%, indisready=%)')
+    // Absence: no STATEMENT creates an index on skills. String literals are blanked first (the
+    // expected-definition literal and the error message legitimately contain the words), and the
+    // index on the NEW deferrals table is the only CREATE INDEX that may remain.
+    const statements = code.replace(/'(?:[^']|'')*'/g, "''")
+    // Exactly one index-creating statement of any spelling (case, UNIQUE, schema-qualified or not), and it is
+    // the one on the NEW deferrals table; and no dynamic SQL that could build another.
+    expect(statements.match(/\bCREATE\s+(?:UNIQUE\s+)?INDEX\b/gi) ?? []).toHaveLength(1)
+    expect(statements).toContain(
+      'CREATE INDEX IF NOT EXISTS recheck_deferrals_active ON public.recheck_deferrals'
+    )
+    expect(statements).not.toMatch(/\bEXECUTE\b(?!\s+ON\s+FUNCTION)/i)
+  })
+
+  it('the migration header says nothing in the transaction locks skills, and the in-band path never creates the index', () => {
+    const header = readText(MIGRATION)
+      .split('\n')
+      .filter((l) => l.startsWith('--'))
+      .join(' ')
+    expect(header).toContain('this migration NEVER creates it')
+    // Lock profile: the only lock on skills is ACCESS SHARE from the LANGUAGE sql bodies (measured on staging).
+    expect(header).toContain('ACCESS SHARE')
+    expect(header).toContain('Measured on staging 2026-12-04')
+    expect(header).not.toContain('Nothing in this transaction locks public.skills')
+    expect(header).not.toContain('creates it only where the out-of-band step was skipped')
+  })
+
+  it('the cursor is one AND-ed row comparison with COALESCEd bounds, not an OR (a NULL id must not drop rows)', () => {
+    expect(migration).toContain(
+      "AND (s.last_seen_at, s.id) > (COALESCE(p_after_seen, '-infinity'::timestamptz), COALESCE(p_after_id, ''))"
+    )
+    expect(migration).not.toContain('p_after_seen IS NULL OR')
   })
 
   it('the PREPAREd count body is the migration recheck_excluded_count body', () => {

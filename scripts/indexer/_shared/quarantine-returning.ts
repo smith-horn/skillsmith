@@ -73,7 +73,7 @@ export async function quarantineSkillsReturning(
       // PostgREST reports a missing function as PGRST202; a direct Postgres client as 42883.
       const missing = error.code === 'PGRST202' || error.code === '42883'
       const msg = missing
-        ? QUARANTINE_RETURNING_MISSING
+        ? `${QUARANTINE_RETURNING_MISSING} (${error.code}: ${error.message})`
         : `quarantine_skills_returning failed for ${chunk.length} rows: ${error.message}`
       result.errors.push(msg)
       return result

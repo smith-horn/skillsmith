@@ -63,9 +63,44 @@ const ALIASED =
 // the read count, and silently drops every encrypted-content test on a decrypted tree.
 const MUST_CALL: Array<[string, RegExp]> = [
   ['scripts/tests/recheck-live-last-seen-index-migration.test.ts', /\bdescribeDecrypted\(\s*MIG,/],
+  [
+    'scripts/tests/indexer/recheck.deferrals.test.ts',
+    /\bdescribeDecrypted\(\s*MIGRATION,\s*'recheck_pass1_page cursor and the migration text pins'/,
+  ],
+  [
+    'scripts/tests/indexer/recheck.deferrals.test.ts',
+    /\bdescribeDecrypted\(\s*MIGRATION,\s*'the migration implements that transition'/,
+  ],
+  [
+    'scripts/tests/indexer/smi7325-prod-plan-check.test.ts',
+    /\bdescribeDecrypted\(\s*MIGRATION,\s*'prod plan check: planned bodies equal the migration function bodies'/,
+  ],
+  [
+    'scripts/tests/indexer/quarantine.returning.test.ts',
+    /\bdescribeDecrypted\(\s*MIGRATION,\s*'quarantine_skills_returning migration text/,
+  ],
+  [
+    'scripts/tests/indexer/quarantine-returning-twin-parity.test.ts',
+    /\bdescribeDecrypted\(\s*\[DENO, NODE\],/,
+  ],
+]
+
+// Only the suites that read an encrypted path may be guarded. A plaintext pin put under describeDecrypted
+// silently stops running on a lane that is locked by design, so the number of guarded suites per file is exact.
+const GUARDED_SUITES: Array<[string, number]> = [
+  ['scripts/tests/indexer/recheck.deferrals.test.ts', 2],
+  ['scripts/tests/indexer/smi7325-prod-plan-check.test.ts', 1],
 ]
 
 describe('converted git-crypt readers', () => {
+  it.each(GUARDED_SUITES)(
+    '%s guards exactly %i suite(s), the ones that read encrypted paths',
+    (file, n) => {
+      const text = readFileSync(join(REPO_ROOT, file), 'utf8')
+      expect((text.match(/\bdescribeDecrypted\(/g) ?? []).length).toBe(n)
+    }
+  )
+
   it.each(CONVERTED)('%s imports the guard and adds no raw read', (file, ceiling) => {
     const text = readFileSync(join(REPO_ROOT, file), 'utf8')
     expect(GUARD.test(text)).toBe(true)
