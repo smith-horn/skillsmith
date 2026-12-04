@@ -12,10 +12,10 @@
  *      scanSkillContent()).
  */
 import { describe, it, expect } from 'vitest'
-import { readFileSync } from 'node:fs'
 import { resolve, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { normalizeWs, isGitCryptEncrypted } from './parity-utils.ts'
+import { readUnlocked } from '../lib/git-crypt-lock.ts'
 
 const __filename = fileURLToPath(import.meta.url)
 const __dirname = dirname(__filename)
@@ -64,8 +64,8 @@ describe('Deno <-> Node twin byte-identity (SMI-6033 Wave 2, Gap 2)', () => {
   it.skipIf(denoEncodingEncrypted)(
     'security-scanner-edge.encoding.ts twins are byte-identical modulo the @module header line',
     () => {
-      const node = normalizeWs(readFileSync(NODE_SCANNER_ENCODING, 'utf-8'))
-      const deno = readFileSync(DENO_SCANNER_ENCODING, 'utf-8').replace(
+      const node = normalizeWs(readUnlocked(NODE_SCANNER_ENCODING))
+      const deno = readUnlocked(DENO_SCANNER_ENCODING).replace(
         '@module _shared/security-scanner-edge.encoding',
         '@module scripts/indexer/_shared/security-scanner-edge.encoding (Node port)'
       )

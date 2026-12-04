@@ -16,10 +16,10 @@
  */
 
 import { describe, it, expect } from 'vitest'
-import { readFileSync } from 'node:fs'
 import { resolve, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { isGitCryptEncrypted } from './parity-utils.ts'
+import { readUnlocked } from '../lib/git-crypt-lock.ts'
 
 const __filename = fileURLToPath(import.meta.url)
 const __dirname = dirname(__filename)
@@ -70,7 +70,7 @@ describe('SMI-6020 T2.27: every quarantine write path calls shouldQuarantineFail
     it.skipIf(isDeno && isGitCryptEncrypted(absPath))(
       `${relPath} contains shouldQuarantineFailClosed( and no bare shouldQuarantine( call`,
       () => {
-        const source = readFileSync(absPath, 'utf-8')
+        const source = readUnlocked(absPath)
         const withoutImports = stripImports(source)
 
         expect(

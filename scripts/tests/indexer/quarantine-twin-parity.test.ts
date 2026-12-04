@@ -28,10 +28,10 @@
  */
 
 import { describe, it, expect } from 'vitest'
-import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { resolve, dirname } from 'node:path'
 import { normalizeWs, isGitCryptEncrypted } from './parity-utils.ts'
+import { readUnlocked } from '../lib/git-crypt-lock.ts'
 
 const __filename = fileURLToPath(import.meta.url)
 const __dirname = dirname(__filename)
@@ -45,7 +45,7 @@ const denoEncrypted = isGitCryptEncrypted(DENO_QUARANTINE)
 
 /** Slice from the first shared marker to EOF (skips the differing header/import). */
 function sharedRegion(filePath: string): string {
-  const source = readFileSync(filePath, 'utf-8')
+  const source = readUnlocked(filePath)
   const idx = source.indexOf(MARKER)
   if (idx < 0) throw new Error(`'${MARKER}' not found in ${filePath}`)
   return source.slice(idx)

@@ -37,6 +37,11 @@ export default defineConfig({
   root: fileURLToPath(new URL('../../..', import.meta.url)),
   resolve: { alias: [{ find: /^zod$/, replacement: join(zod3Dir, 'index.js') }] },
   test: {
+    // SMI-7298 Wave 3: this config does not spread the shared preset, so it names the tripwire itself.
+    // It names the file by path, not by importing the root preset, which this package's tsconfig can't see.
+    setupFiles: [
+      fileURLToPath(new URL('../../../../../vitest.encrypted-read-tripwire.ts', import.meta.url)),
+    ],
     include: ['tests/unit/__fixtures__/capture-input-parity.capture.ts'],
   },
 })

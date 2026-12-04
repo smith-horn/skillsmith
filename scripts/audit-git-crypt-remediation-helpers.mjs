@@ -148,6 +148,23 @@ function walk(dir, out) {
   }
 }
 
+const TRIPWIRE = Symbol.for('skillsmith.encryptedReadTripwire')
+
+/**
+ * SMI-7298: this scan reads every file in the repo as TEXT to look for a remediation string, so it
+ * deliberately reads the git-crypt trees too (ciphertext cannot contain the pattern, plaintext is
+ * scanned as is). That is the one in-process raw read of those trees that is by design; under the
+ * vitest runtime tripwire it is allowed per exact path, and only for files inside the two trees.
+ * Outside vitest no tripwire exists and this is a plain read.
+ */
+function readScanned(full, relPath) {
+  const tripwire = globalThis[TRIPWIRE]
+  const encryptedTree =
+    relPath.startsWith('supabase/functions/') || relPath.startsWith('supabase/migrations/')
+  if (tripwire && encryptedTree) return tripwire.allow([full], () => readFileSync(full, 'utf8'))
+  return readFileSync(full, 'utf8')
+}
+
 /**
  * Walk `repoRoot` and return every {file, line, text} occurrence of
  * `--unset` within 3 lines of a `filter.git-crypt` mention, excluding the
@@ -168,7 +185,7 @@ export function findGitCryptUnsetRemediations(repoRoot) {
 
     let content
     try {
-      content = readFileSync(full, 'utf8')
+      content = readScanned(full, relPath)
     } catch {
       continue // binary/unreadable -- can't contain a matching text line
     }

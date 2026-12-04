@@ -13,6 +13,8 @@ import {
   importDecrypted,
   lockedSkipReason,
   readDecrypted,
+  readUnlocked,
+  readUnlockedAsync,
 } from './git-crypt-lock.ts'
 
 const ENV_VAR = 'SKILLSMITH_GIT_CRYPT_EXPECTED_LOCKED'
@@ -169,5 +171,26 @@ describe('multi-path and loader failures', () => {
         })
       )
     ).rejects.toBe(boom)
+  })
+})
+
+describe('readUnlocked / readUnlockedAsync: the conversion target for a raw utf8 read', () => {
+  it('returns the text verbatim, sync and async', async () => {
+    expect(withDeclared(undefined, () => readUnlocked(plain))).toBe('export const x = 1\n')
+    expect(await withDeclared(undefined, () => readUnlockedAsync(plain))).toBe(
+      'export const x = 1\n'
+    )
+  })
+
+  it('ciphertext throws whether or not the lock was declared: a read ran that a skip should have prevented', () => {
+    expect(() => withDeclared(undefined, () => readUnlocked(cipher))).toThrow(/not set/)
+    expect(() => withDeclared('1', () => readUnlocked(cipher))).toThrow(/skip the suite first/)
+  })
+
+  it('the async form rejects rather than returning null', async () => {
+    await expect(withDeclared('1', () => readUnlockedAsync(cipher))).rejects.toThrow(
+      /skip the suite first/
+    )
+    await expect(readUnlockedAsync(join(dir, 'missing.ts'))).rejects.toThrow(/ENOENT/)
   })
 })

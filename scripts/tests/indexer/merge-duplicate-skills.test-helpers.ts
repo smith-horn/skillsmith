@@ -24,7 +24,6 @@
  *   SMI5879_TEST_PGDATABASE=postgres npx vitest run scripts/tests/indexer/merge-duplicate-skills.test.ts
  */
 
-import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import {
   runPsql,
@@ -32,6 +31,7 @@ import {
   testConnParamsFromEnv,
   type PgConnParams,
 } from '../../indexer/smi5879-census.pg.ts'
+import { readUnlocked } from '../lib/git-crypt-lock.ts'
 
 const MIGRATION_PATH = join(
   process.cwd(),
@@ -113,7 +113,7 @@ export async function resetSchema(conn: PgConnParams, schemaName: string): Promi
   const scoped: PgConnParams = { ...conn, searchPath: `${schemaName},public` }
   await runPsql(scoped, 'CREATE EXTENSION IF NOT EXISTS pgcrypto;')
   await runPsql(scoped, CREATE_FIXTURES_SQL)
-  const migrationSql = readFileSync(MIGRATION_PATH, 'utf8')
+  const migrationSql = readUnlocked(MIGRATION_PATH)
   await runPsql(scoped, migrationSql)
   return scoped
 }

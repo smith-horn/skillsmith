@@ -40,10 +40,10 @@
  * @module scripts/tests/supabase/private-registry-content-release.test-helpers
  */
 
-import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { extractFunction, extractStatement, type TestConn } from './pg-session.ts'
 import { readMigrationText } from '../lib/migration-text-guards.ts'
+import { readUnlocked } from '../lib/git-crypt-lock.ts'
 
 export { PsqlSession, type TestConn } from './pg-session.ts'
 
@@ -238,7 +238,7 @@ function realPoliciesAndGrants(): string {
 /** The REAL new migration file, verbatim, unmodified. */
 export function migrationSql(): string {
   const path = join(process.cwd(), MIGRATIONS_DIR, NEW_MIGRATION)
-  return readFileSync(path, 'utf8')
+  return readUnlocked(path)
 }
 
 /** True when this migration is git-crypt ciphertext on disk AND that was expected (SMI-5984).

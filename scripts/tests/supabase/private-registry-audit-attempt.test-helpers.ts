@@ -27,10 +27,10 @@
  * @module scripts/tests/supabase/private-registry-audit-attempt.test-helpers
  */
 
-import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { extractFunction, extractStatement, type TestConn, type PsqlSession } from './pg-session.ts'
 import { readMigrationText } from '../lib/migration-text-guards.ts'
+import { readUnlocked } from '../lib/git-crypt-lock.ts'
 
 export { PsqlSession, type TestConn } from './pg-session.ts'
 
@@ -72,7 +72,7 @@ export function requireTestConn(): TestConn {
 }
 
 export function migrationSql(): string {
-  return readFileSync(join(process.cwd(), 'supabase/migrations', NEW_MIGRATION), 'utf8')
+  return readUnlocked(join(process.cwd(), 'supabase/migrations', NEW_MIGRATION))
 }
 
 /** True when the migration is git-crypt ciphertext AND that was declared expected. */

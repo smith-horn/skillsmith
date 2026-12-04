@@ -35,7 +35,6 @@
  */
 
 import { describe, it, expect } from 'vitest'
-import { readFileSync } from 'node:fs'
 import { resolve, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
@@ -51,6 +50,7 @@ import {
 import { classifyEvidence } from '../../indexer/_shared/security-scanner-edge.evidence.ts'
 import { JAILBREAK_PATTERNS } from '../../indexer/_shared/security-scanner-edge.patterns.ts'
 import { normalizeWs, isGitCryptEncrypted } from './parity-utils.ts'
+import { readUnlocked } from '../lib/git-crypt-lock.ts'
 
 const __filename = fileURLToPath(import.meta.url)
 const __dirname = dirname(__filename)
@@ -123,11 +123,8 @@ describe('Deno <-> Node twin byte-identity (SMI-5207)', () => {
     it.skipIf(denoEncrypted)(
       `${twin.label} twins are byte-identical modulo the @module header line`,
       () => {
-        const node = normalizeWs(readFileSync(twin.node, 'utf-8'))
-        const deno = readFileSync(twin.deno, 'utf-8').replace(
-          twin.denoModuleLine,
-          twin.nodeModuleLine
-        )
+        const node = normalizeWs(readUnlocked(twin.node))
+        const deno = readUnlocked(twin.deno).replace(twin.denoModuleLine, twin.nodeModuleLine)
         expect(
           node,
           `${twin.label} drift between supabase/functions/_shared/ and scripts/indexer/_shared/ twins (beyond the permitted @module line)`

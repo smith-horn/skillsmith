@@ -32,14 +32,47 @@ const FLAGS = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK
 
 export type EncryptedState = 'cipher' | 'plain' | 'empty'
 
+// SMI-7298 Wave 3: the runtime tripwire (vitest.encrypted-read-tripwire.ts) publishes its allowance
+// API on this global. Absent (a script outside vitest, a config without the setup file), every read
+// below runs exactly as before.
+interface Tripwire {
+  allow<T>(paths: readonly string[], fn: () => T): T
+  allowStream<S extends NodeJS.EventEmitter>(path: string, make: () => S): S
+}
+function tripwire(): Tripwire | undefined {
+  return (globalThis as unknown as Record<symbol, Tripwire | undefined>)[
+    Symbol.for('skillsmith.encryptedReadTripwire')
+  ]
+}
+
+/**
+ * Runs `fn` with the tripwire told that exactly `paths` may be read raw. The allowance is revoked as
+ * soon as `fn` (or the promise it returns) settles; work it leaves running afterwards is not covered.
+ */
+export function withEncryptedReads<T>(paths: readonly string[], fn: () => T): T {
+  const t = tripwire()
+  return t ? t.allow(paths, fn) : fn()
+}
+
+/** As `withEncryptedReads`, for a stream: the allowance ends when the stream closes. */
+export function withEncryptedReadStream<S extends NodeJS.EventEmitter>(
+  path: string,
+  make: () => S
+): S {
+  const t = tripwire()
+  return t ? t.allowStream(path, make) : make()
+}
+
 function readWhole(path: string): Buffer {
-  const fd = openSync(path, FLAGS)
-  try {
-    if (!fstatSync(fd).isFile()) throw new Error(`not a regular file: ${path}`)
-    return readFileSync(fd)
-  } finally {
-    closeSync(fd)
-  }
+  return withEncryptedReads([path], () => {
+    const fd = openSync(path, FLAGS)
+    try {
+      if (!fstatSync(fd).isFile()) throw new Error(`not a regular file: ${path}`)
+      return readFileSync(fd)
+    } finally {
+      closeSync(fd)
+    }
+  })
 }
 
 function stateOf(body: Buffer): EncryptedState {
@@ -91,6 +124,30 @@ export function readDecrypted(path: string): string | null {
     return null
   }
   return body.toString('utf8')
+}
+
+/**
+ * Text of a file that the CALLER has already decided to read: the suite is skipped on a declared
+ * lock (`describeDecrypted`, `it.skipIf(lockedSkipReason(...) !== null)`), or it never runs when the
+ * tree is locked (supabase/functions tests are excluded by the root configs). Ciphertext throws
+ * here even when the lock was declared, because reaching a read of a locked file means a skip is
+ * missing; an undeclared lock throws with the unlock remediation. This is the conversion target for
+ * a raw `readFileSync(path, 'utf8')` of an encrypted path.
+ */
+export function readUnlocked(path: string): string {
+  const text = readDecrypted(path)
+  if (text === null) {
+    throw new Error(
+      `${path} is git-crypt-locked (declared) but a read of it ran: skip the suite first, with ` +
+        'describeDecrypted or it.skipIf(lockedSkipReason(path) !== null).'
+    )
+  }
+  return text
+}
+
+/** `readUnlocked` for call sites that were `await readFile(path, 'utf8')`. */
+export async function readUnlockedAsync(path: string): Promise<string> {
+  return readUnlocked(path)
 }
 
 /**
