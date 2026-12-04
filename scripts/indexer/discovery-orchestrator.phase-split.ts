@@ -223,7 +223,11 @@ export async function writeDiscoveryAuditLog(
     tree_hash_cache_misses: input.treeHashCacheMisses,
     discovery_phase: input.discoveryPhase,
   }
-  await writeIndexerAuditLog(supabase, input.failed === 0 ? 'success' : 'partial', {
+  // SMI-7325: partial when any upsert failed OR the stale phase reported errors (a missing
+  // quarantine_skills_returning, a failed candidate query): a run that could not do its stale work is not 'success'.
+  const auditResult =
+    input.failed === 0 && input.staleVerification.errors === 0 ? 'success' : 'partial'
+  await writeIndexerAuditLog(supabase, auditResult, {
     requestId: input.requestId,
     topics: input.topics,
     runType: 'discovery',

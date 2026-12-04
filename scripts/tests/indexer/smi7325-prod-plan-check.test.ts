@@ -126,7 +126,7 @@ describe('prod plan check: the property assertions are present', () => {
     expect(sql).toContain("('deep-page',")
   })
 
-  it('the first-page bound is limit + the rows the anti-join hides (recheck_excluded_count) + slack; the deep page is limit + slack', () => {
+  it('both page bounds are limit + the rows the anti-join hides (recheck_excluded_count) + the old non-github rows + slack', () => {
     // Both numbers are printed: the count of all active deferrals and the exact hidden rows.
     expect(sql).toContain(
       'SELECT count(*) INTO v_defer FROM public.recheck_deferrals d WHERE d.deferred_until > now();'
@@ -138,12 +138,21 @@ describe('prod plan check: the property assertions are present', () => {
     )
     expect(sql).toContain('v_cut text := quote_literal(v_cutts::text)')
     expect(sql).not.toContain("quote_literal((now() - interval '5 days')::text)")
-    expect(sql).toContain('v_first := v_limit + v_excl + v_slack;')
+    expect(sql).toContain('v_first := v_limit + v_excl + v_nonurl + v_slack;')
+    expect(sql).toContain('v_deep := v_limit + v_excl + v_nonurl + v_slack;')
     expect(sql).not.toContain('v_limit + v_defer + v_slack')
+    expect(sql).not.toContain('v_first := v_limit + v_excl + v_slack;')
+    // The non-github count is carried from its own DO block into the gate block, transaction-locally.
+    expect(sql).toContain("PERFORM set_config('smi7325.nonurl', v_nonurl::text, true);")
+    expect(sql).toContain("PERFORM set_config('smi7325.nonurl', '5001', true);")
+    expect(sql).toContain(
+      "v_nonurl bigint := coalesce(nullif(current_setting('smi7325.nonurl', true), '')::bigint, 5001);"
+    )
     expect(sql).toContain('rows the anti-join hides (recheck_excluded_count): %')
     expect(sql).toContain('first-page bound: %')
     expect(sql).toContain("v_first), ('deep-page'")
-    expect(sql).toContain('(v_limit + v_slack)::numeric) ) AS probes(label, sql, bound)')
+    expect(sql).toContain('v_deep) ) AS probes(label, sql, bound)')
+    expect(sql).toContain('old non-github rows (capped): %')
     expect(sql).toContain('IF v_reads > v_bound THEN')
     expect(sql).not.toContain('v_reads > v_limit + v_slack')
   })

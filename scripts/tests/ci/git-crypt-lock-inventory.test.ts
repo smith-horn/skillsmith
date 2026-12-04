@@ -24,6 +24,7 @@ const CONVERTED: Array<[string, number]> = [
   ['scripts/tests/indexer/compatibility-map.test.ts', 0],
   ['scripts/tests/indexer/parity-utils.ts', 5],
   ['scripts/tests/indexer/parity.test.ts', 17],
+  ['scripts/tests/indexer/discovery-stale-errors-partial.test.ts', 0],
   ['scripts/tests/indexer/quarantine-returning-twin-parity.test.ts', 0],
   ['scripts/tests/indexer/quarantine.returning.test.ts', 0],
   ['scripts/tests/indexer/recheck.deferrals.test.ts', 0],
@@ -84,6 +85,10 @@ const MUST_CALL: Array<[string, RegExp]> = [
     'scripts/tests/indexer/quarantine-returning-twin-parity.test.ts',
     /\bdescribeDecrypted\(\s*\[DENO, NODE\],/,
   ],
+  [
+    'scripts/tests/indexer/discovery-stale-errors-partial.test.ts',
+    /\bdescribeDecrypted\(\s*DENO_DISCOVERY,/,
+  ],
 ]
 
 // Only the suites that read an encrypted path may be guarded. A plaintext pin put under describeDecrypted
@@ -94,6 +99,7 @@ const MUST_CALL: Array<[string, RegExp]> = [
 const GUARDED_SUITES: Array<[string, number]> = [
   ['scripts/tests/indexer/recheck.deferrals.test.ts', 2],
   ['scripts/tests/indexer/smi7325-prod-plan-check.test.ts', 1],
+  ['scripts/tests/indexer/discovery-stale-errors-partial.test.ts', 1],
 ]
 
 // Counted from the syntax tree, not the text: comments and string literals can't add or hide a call (a text

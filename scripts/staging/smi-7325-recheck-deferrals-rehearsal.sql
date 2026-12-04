@@ -360,6 +360,7 @@ DO $s5$
 DECLARE
   v_limit  integer := 1000;
   v_seeded integer;
+  v_nonurl bigint;
   v_slack  integer := 1000;
   v_cutts  timestamptz := now() + interval '1 day';  -- every live row is older than this
   -- the same cutoff value, quoted for the dynamic EXPLAIN statements
@@ -383,6 +384,13 @@ BEGIN
     RAISE EXCEPTION 'S5 FAIL: recheck_excluded_count (the first-page allowance) took %', t1 - t0;
   END IF;
   RAISE NOTICE 'S5 rows the anti-join hides (recheck_excluded_count): %', v_seeded;
+  -- Old live NON-github rows are never refreshed by recheck, sit at the oldest end of the order and are read
+  -- once and filtered out on any page that starts before them: allowance for both pages. Capped at 5,001.
+  SELECT count(*) INTO v_nonurl FROM (
+    SELECT 1 FROM public.skills s
+     WHERE NOT s.quarantined AND s.last_seen_at < v_cutts AND s.repo_url NOT ILIKE 'https://github.com/%'
+     LIMIT 5001) capped;
+  RAISE NOTICE 'S5 old live non-github rows (capped at 5001): %', v_nonurl;
   -- Without hidden rows the first-page probe never exercises the anti-join, so S5 must not pass.
   IF v_seeded = 0 THEN
     RAISE EXCEPTION 'S5 FAIL: the seeded deferrals hide no pass-1 rows, so the anti-join was never exercised';
@@ -396,10 +404,12 @@ BEGIN
     SELECT * FROM (VALUES
       ('first-page',
        'EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) EXECUTE rh_page(' || v_cut || ', NULL, NULL, ' || v_limit || ')',
-       (v_limit + v_seeded + v_slack)::numeric),
+       (v_limit + v_seeded + v_nonurl + v_slack)::numeric),
       ('deep-page',
        format('EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) EXECUTE rh_page(%s, %L::timestamptz, %L, %s)', v_cut, v_seen, v_id, v_limit),
-       (v_limit + v_slack)::numeric)
+       -- The deep cursor sits on the LAST seeded deferral, so by construction it is past every hidden row:
+       -- the hidden-row allowance is NOT added here (it would hide a cursor applied as a Filter).
+       (v_limit + v_nonurl + v_slack)::numeric)
     ) AS probes(label, sql, bound)
   LOOP
     EXECUTE v_sql INTO v_plan;

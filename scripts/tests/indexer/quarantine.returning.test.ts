@@ -125,7 +125,10 @@ describe('quarantineSkillsReturning', () => {
     const r = await quarantineSkillsReturning(db, rows(1), FINDING, 'stale')
     expect(r.errors).toHaveLength(1)
     expect(r.errors[0]).toContain('canceling statement')
-    expect(r.errors[0]).not.toBe(QUARANTINE_RETURNING_MISSING)
+    // The generic form, with its row count; and none of the missing-function text (a message that merely
+    // CONTAINS the fix text is the classifier misfiring, which `not.toBe` could never catch).
+    expect(r.errors[0]).toMatch(/^quarantine_skills_returning failed for 1 rows: /)
+    expect(r.errors[0]).not.toContain(QUARANTINE_RETURNING_MISSING)
   })
 
   it('keeps what earlier chunks quarantined when a later chunk fails', async () => {

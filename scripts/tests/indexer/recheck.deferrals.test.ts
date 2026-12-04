@@ -390,9 +390,10 @@ describe('the rehearsal plan gate (plaintext pins)', () => {
     expect(rehearsal).toContain(`(n->>'Actual Loops')::numeric`)
     expect(rehearsal).toContain('IF v_reads > v_bound THEN')
     expect(rehearsal).toContain('IF v_reads = 0 THEN') // a probe that read nothing proves nothing
-    // The deep page is bounded by one page plus slack, NOT by page + seeded rows (that bound would not
-    // distinguish a cursor that skips the seeded rows from one that reads them).
-    expect(rehearsal).toContain('(v_limit + v_slack)::numeric')
+    // The deep page is bounded by one page plus slack plus the old non-github rows, NOT by page + seeded
+    // rows (that bound would not distinguish a cursor that skips the seeded rows from one that reads them).
+    expect(rehearsal).toContain('(v_limit + v_nonurl + v_slack)::numeric')
+    expect(rehearsal).not.toContain('(v_limit + v_slack)::numeric')
   })
 
   it('the gate RAISES on a Sort and a Seq Scan of skills in the count, and has NO Anti-join requirement', () => {
@@ -423,7 +424,11 @@ describe('the rehearsal plan gate (plaintext pins)', () => {
     expect(rehearsal).toContain('v_cut text := quote_literal(v_cutts::text)')
     expect(rehearsal).not.toContain("quote_literal((now() + interval '1 day')::text)")
     expect(rehearsal).not.toContain("recheck_pass1_page(now() + interval '1 day'")
-    expect(rehearsal).toContain('(v_limit + v_seeded + v_slack)::numeric')
+    expect(rehearsal).toContain('(v_limit + v_seeded + v_nonurl + v_slack)::numeric')
+    // The old non-github rows are counted (capped) and allowed for on both pages.
+    expect(rehearsal).toContain(
+      "AND s.repo_url NOT ILIKE 'https://github.com/%' LIMIT 5001) capped;"
+    )
     expect(rehearsal).not.toContain('SELECT count(*) INTO v_seeded')
   })
 
@@ -454,7 +459,7 @@ describe('the rehearsal plan gate (plaintext pins)', () => {
 describeDecrypted(MIGRATION, 'recheck_pass1_page cursor and the migration text pins', () => {
   const migration = norm(readText(MIGRATION))
 
-  it('the migration never creates the skills index in-band: a missing index RAISES, naming the out-of-band step', () => {
+  it('on a populated table the migration never creates the skills index: a missing index RAISES; only an EMPTY table builds it in-band', () => {
     // Comments stripped, so a header that says "CREATE INDEX" cannot satisfy or trip the check.
     const code = readText(MIGRATION)
       .split('\n')
@@ -462,7 +467,9 @@ describeDecrypted(MIGRATION, 'recheck_pass1_page cursor and the migration text p
       .join('\n')
       .replace(/\s+/g, ' ')
     // Presence: the verify block is there and raises when the index is absent...
-    expect(code).toContain('IF v_def IS NULL THEN RAISE EXCEPTION')
+    expect(code).toContain(
+      "ELSE RAISE EXCEPTION 'SMI-7325: idx_skills_live_last_seen_id does not exist"
+    )
     expect(code).toContain('Build it OUT OF BAND first')
     expect(code).toContain('CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_skills_live_last_seen_id')
     // ...and the definition and validity raises are kept.
@@ -472,16 +479,25 @@ describeDecrypted(MIGRATION, 'recheck_pass1_page cursor and the migration text p
     // expected-definition literal and the error message legitimately contain the words), and the
     // index on the NEW deferrals table is the only CREATE INDEX that may remain.
     const statements = code.replace(/'(?:[^']|'')*'/g, "''")
-    // Exactly one index-creating statement of any spelling (case, UNIQUE, schema-qualified or not), and it is
-    // the one on the NEW deferrals table; and no dynamic SQL that could build another.
-    expect(statements.match(/\bCREATE\s+(?:UNIQUE\s+)?INDEX\b/gi) ?? []).toHaveLength(1)
-    expect(statements).toContain(
+    // The ONE allowed index build on skills: inside the empty-table branch, nowhere else. Assert the branch
+    // condition text around it, then remove exactly that statement and hold everything else to the old rule.
+    const guarded =
+      'IF v_def IS NULL THEN IF NOT EXISTS (SELECT 1 FROM public.skills) THEN CREATE INDEX idx_skills_live_last_seen_id ON public.skills USING btree (last_seen_at, id) WHERE (NOT quarantined); ELSE RAISE EXCEPTION'
+    expect(statements.split(guarded)).toHaveLength(2) // present exactly once, inside its guard
+    const rest = statements.replace(
+      'CREATE INDEX idx_skills_live_last_seen_id ON public.skills USING btree (last_seen_at, id) WHERE (NOT quarantined);',
+      ''
+    )
+    // Everything else: exactly one index-creating statement of any spelling (case, UNIQUE, schema-qualified
+    // or not) and it is the one on the NEW deferrals table; and no dynamic SQL that could build another.
+    expect(rest.match(/\bCREATE\s+(?:UNIQUE\s+)?INDEX\b/gi) ?? []).toHaveLength(1)
+    expect(rest).toContain(
       'CREATE INDEX IF NOT EXISTS recheck_deferrals_active ON public.recheck_deferrals'
     )
-    expect(statements).not.toMatch(/\bEXECUTE\b(?!\s+ON\s+FUNCTION)/i)
-    // The property, not just index statements: NO DDL of any kind names skills. ALTER TABLE ... ADD
-    // CONSTRAINT ... UNIQUE would build an index under a heavier lock than the removed fallback.
-    expect(statements).not.toMatch(
+    expect(rest).not.toMatch(/\bEXECUTE\b(?!\s+ON\s+FUNCTION)/i)
+    // The property, not just index statements: NO other DDL names skills. ALTER TABLE ... ADD
+    // CONSTRAINT ... UNIQUE would build an index under a heavier lock.
+    expect(rest).not.toMatch(
       /\b(?:ALTER\s+TABLE|CREATE\s+(?:UNIQUE\s+)?INDEX|DROP|LOCK\s+TABLE|CLUSTER|REINDEX|TRUNCATE|VACUUM)\b[^;]*?\bskills\b/i
     )
     // Presence pair: the scan does see DDL (the deferrals table's own CREATE TABLE and index).
@@ -494,6 +510,11 @@ describeDecrypted(MIGRATION, 'recheck_pass1_page cursor and the migration text p
       .filter((l) => l.startsWith('--'))
       .join(' ')
     expect(header).toContain('this migration NEVER creates it')
+    // The two cases are stated plainly: populated (never creates, raises) and empty (builds in-band).
+    expect(header).toContain('POPULATED public.skills')
+    expect(header).toContain('EMPTY public.skills')
+    expect(header).toContain('NOT EXISTS (SELECT 1 FROM public.skills)')
+    expect(header).toContain('the ONLY statement in this file that builds an index on skills')
     // Lock profile: the only lock on skills is ACCESS SHARE from the LANGUAGE sql bodies (measured on staging).
     expect(header).toContain('ACCESS SHARE')
     expect(header).toContain('Measured on staging 2026-12-04')

@@ -107,8 +107,13 @@ BEGIN
        AND s.repo_url NOT ILIKE 'https://github.com/%'
      LIMIT 5001) capped;
   RAISE NOTICE 'P1 old live non-github rows (capped at 5001): %', v_nonurl;
+  -- Carried into the next DO block (a separate block cannot see this one's variables) through a
+  -- transaction-local setting; set_config is not a write, so it is allowed in READ ONLY.
+  PERFORM set_config('smi7325.nonurl', v_nonurl::text, true);
 EXCEPTION WHEN query_canceled THEN
-  RAISE NOTICE 'P1 old live non-github row count skipped: it exceeded 10 s';
+  -- Unknown: assume the cap, so the allowance is generous rather than a false FAIL.
+  PERFORM set_config('smi7325.nonurl', '5001', true);
+  RAISE NOTICE 'P1 old live non-github row count skipped: it exceeded 10 s (assuming the 5001 cap)';
 END
 $pn$;
 SET LOCAL statement_timeout = '60s';
@@ -119,7 +124,9 @@ DECLARE
   v_slack  integer := 1000;
   v_defer  bigint;
   v_excl   integer;
+  v_nonurl bigint := coalesce(nullif(current_setting('smi7325.nonurl', true), '')::bigint, 5001);
   v_first  numeric;
+  v_deep   numeric;
   v_bound  numeric;
   -- recheck's own cutoff: rows not seen for 5 days (RECHECK_THRESHOLD_DAYS default)
   v_cutts  timestamptz := now() - interval '5 days';
@@ -155,9 +162,14 @@ BEGIN
   IF t1 - t0 > interval '8 seconds' THEN
     RAISE EXCEPTION 'P1 FAIL: recheck_excluded_count (the first-page allowance) took %', t1 - t0;
   END IF;
-  v_first := v_limit + v_excl + v_slack;
-  RAISE NOTICE 'P1 active deferrals: %; rows the anti-join hides (recheck_excluded_count): %; first-page bound: % (limit % + hidden + slack %); deep-page bound: %',
-    v_defer, v_excl, v_first, v_limit, v_slack, v_limit + v_slack;
+  -- Old live NON-github rows are never refreshed by recheck, sit at the oldest end of the order, and are
+  -- read once and filtered out by repo_url on every page that starts before them: they are allowance too.
+  -- Both pages get both allowances: the deep cursor skips earlier rows, but a deferral or a non-github row
+  -- past the cursor is read just the same.
+  v_first := v_limit + v_excl + v_nonurl + v_slack;
+  v_deep := v_limit + v_excl + v_nonurl + v_slack;
+  RAISE NOTICE 'P1 active deferrals: %; rows the anti-join hides (recheck_excluded_count): %; old non-github rows (capped): %; first-page bound: %; deep-page bound: % (limit % + hidden + non-github + slack %)',
+    v_defer, v_excl, v_nonurl, v_first, v_deep, v_limit, v_slack;
 
   FOR v_label, v_sql, v_bound IN
     SELECT * FROM (VALUES
@@ -166,7 +178,7 @@ BEGIN
        v_first),
       ('deep-page',
        format('EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) EXECUTE ph_page(%s, %L::timestamptz, %L, %s)', v_cut, v_seen, v_id, v_limit),
-       (v_limit + v_slack)::numeric)
+       v_deep)
     ) AS probes(label, sql, bound)
   LOOP
     EXECUTE v_sql INTO v_plan;
