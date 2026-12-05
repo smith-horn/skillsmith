@@ -23,8 +23,13 @@ name: Post-Merge Verify
 #
 # Rollback: rename this file to `post-merge-verify.yml.disabled` or set
 # `if: false` on the `verify` job. Close any open auto-issues manually.
+#
+# SMI-7298: `workflow_dispatch` lets a branch be verified on this runner
+# before merge. The auto-issue step fires only for a push to main, so a
+# manual run never comments on the tracking issue.
 
 on:
+  workflow_dispatch:
   push:
     branches: [main]
     paths-ignore:
@@ -113,7 +118,7 @@ jobs:
         run: npx vitest run --config vitest.config.root-tests.ts
 
       - name: File or update auto-issue on failure
-        if: failure()
+        if: failure() && github.event_name == 'push' && github.ref == 'refs/heads/main'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |

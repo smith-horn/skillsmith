@@ -24,6 +24,7 @@ import { readFileSync } from 'fs'
 import { resolve, dirname } from 'path'
 import { fileURLToPath } from 'url'
 import { describe, expect, it, beforeAll } from 'vitest'
+import { parse } from 'yaml'
 
 // ---------------------------------------------------------------------------
 // File resolution — locate from the test file's directory, then walk up to
@@ -99,5 +100,37 @@ describe('native module rebuild step', () => {
 
   it('does not contain the stale SMI-4239 claim that npm ci alone provides native bindings', () => {
     expect(workflowSrc).not.toMatch(/npm ci runs install lifecycle scripts/)
+  })
+})
+
+// ---------------------------------------------------------------------------
+// 5. SMI-7298: a manual run never files or comments on the auto-issue
+// ---------------------------------------------------------------------------
+
+describe('auto-issue guard (SMI-7298)', () => {
+  type Step = { name?: string; if?: string }
+  const issueStep = (): Step => {
+    const doc = parse(workflowSrc) as { jobs: { verify: { steps: Step[] } } }
+    const matches = doc.jobs.verify.steps.filter(
+      (s) => s.name === 'File or update auto-issue on failure'
+    )
+    expect(matches, 'exactly one auto-issue step').toHaveLength(1)
+    return matches[0]
+  }
+
+  it('the workflow can be dispatched manually', () => {
+    const on = (parse(workflowSrc) as { on: Record<string, unknown> }).on
+    expect(Object.keys(on)).toContain('workflow_dispatch')
+  })
+
+  it('the auto-issue step requires a failure, a push event and the main ref', () => {
+    const clauses = (issueStep().if ?? '').split('&&').map((c) => c.trim())
+    expect(clauses).toContain('failure()')
+    expect(clauses).toContain("github.event_name == 'push'")
+    expect(clauses).toContain("github.ref == 'refs/heads/main'")
+  })
+
+  it('the auto-issue condition has no OR that could bypass the guard', () => {
+    expect(issueStep().if ?? '').not.toContain('||')
   })
 })
