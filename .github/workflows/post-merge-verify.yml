@@ -25,8 +25,11 @@ name: Post-Merge Verify
 # `if: false` on the `verify` job. Close any open auto-issues manually.
 #
 # SMI-7298: `workflow_dispatch` lets a branch be verified on this runner
-# before merge. The auto-issue step fires only for a push to main, so a
-# manual run never comments on the tracking issue.
+# before merge. A dispatched run executes the chosen ref's code, so the job
+# that runs code has `contents: read` only and checks out without persisting
+# credentials. Issue reporting lives in a separate `report` job that checks
+# out nothing, runs no repository code, and runs only after a failed push to
+# main, so a manual run can never file, comment on, or label an issue.
 
 on:
   workflow_dispatch:
@@ -40,7 +43,6 @@ on:
 
 permissions:
   contents: read
-  issues: write
 
 env:
   NODE_VERSION: '22'
@@ -52,19 +54,14 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Setup Node
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: ${{ env.NODE_VERSION }}
           cache: 'npm'
-
-      - name: Ensure auto-issue labels exist
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          gh label create ci-failure --color B60205 --description "Automated CI failure report" 2>/dev/null || true
-          gh label create post-merge-verify --color FBCA04 --description "Post-merge verification observer" 2>/dev/null || true
 
       - name: Install dependencies
         run: npm ci --ignore-scripts
@@ -117,10 +114,28 @@ jobs:
         # downgrading to an existence-only check.
         run: npx vitest run --config vitest.config.root-tests.ts
 
-      - name: File or update auto-issue on failure
-        if: failure() && github.event_name == 'push' && github.ref == 'refs/heads/main'
+  # SMI-7298: the only job with issues: write. It needs no checkout and runs
+  # no repository code; it runs only when verify failed on a push to main.
+  report:
+    needs: verify
+    if: always() && needs.verify.result == 'failure' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      - name: Ensure auto-issue labels exist
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh label create ci-failure --color B60205 --description "Automated CI failure report" 2>/dev/null || true
+          gh label create post-merge-verify --color FBCA04 --description "Post-merge verification observer" 2>/dev/null || true
+
+      - name: File or update auto-issue on failure
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
           TITLE="Post-merge verify failed on main"
