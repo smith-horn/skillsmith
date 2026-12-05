@@ -109,6 +109,17 @@ describe('assert-nonroot-lane-skips.mjs', () => {
     expect(r.stderr).toContain(`required skip missing: ${name}`)
   })
 
+  it('a required skip reported twice fails: three skipped rows are not two', () => {
+    const report = loadFixture()
+    const entry = probeEntry(report)
+    const row = entry.assertionResults.find((a) => a.fullName === SKIP_1)
+    expect(row, 'control: the required skip exists in the fixture').toBeDefined()
+    entry.assertionResults.push({ ...row! })
+    const r = runOn(report)
+    expect(r.status).toBe(1)
+    expect(r.stderr).toContain(`required skip appears 2 times, expected once: ${SKIP_1}`)
+  })
+
   it('a required test that ran instead of skipping fails', () => {
     const report = loadFixture()
     probeEntry(report).assertionResults.find((a) => a.fullName === SKIP_1)!.status = 'passed'
@@ -223,8 +234,13 @@ function* walk(path: string): Generator<string> {
   }
 }
 
+// The scan matches the NONROOT component in any case, with or without an
+// underscore, not the whole variable name, so a name assembled from parts
+// ('SKILLSMITH_NONROOT_' + 'LANE', or a join of its components) is still found.
+// A name split inside that component ('NON' + 'ROOT') would evade it; this
+// guards against honest reuse, not deliberate obfuscation.
 describe('SKILLSMITH_NONROOT_LANE exclusivity', () => {
-  const token = ['SKILLSMITH', 'NONROOT', 'LANE'].join('_')
+  const token = /non_?root/i
   const hits: string[] = []
   let scanned = 0
   for (const root of ROOTS) {
@@ -236,7 +252,7 @@ describe('SKILLSMITH_NONROOT_LANE exclusivity', () => {
         continue
       }
       scanned++
-      if (src.includes(token)) hits.push(relative(REPO_ROOT, file))
+      if (token.test(src)) hits.push(relative(REPO_ROOT, file))
     }
   }
 

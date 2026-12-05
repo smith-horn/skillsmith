@@ -63,7 +63,8 @@ fi
 
 [[ "$rc" -eq 0 ]] || fail "fstype '$fstype' is supported, but worktree_lifecycle_lock_acquire returned $rc"
 if worktree_lifecycle_lock_release; then rrc=0; else rrc=$?; fi
-acquired=0
+# Clear the flag only after a clean release, so a failed one is retried by the trap.
 [[ "$rrc" -eq 0 ]] || fail "fstype '$fstype' is supported, but worktree_lifecycle_lock_release returned $rrc"
+acquired=0
 printf 'refusal not applicable: %s is supported\n' "$fstype"
 exit 0

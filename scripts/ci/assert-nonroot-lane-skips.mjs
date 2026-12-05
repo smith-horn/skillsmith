@@ -42,16 +42,22 @@ export function checkReport(report) {
   if (assertions.length === 0) {
     return [`${PROBE_PATH_SUFFIX} has zero assertionResults`]
   }
-  const skipped = new Set(
-    assertions.filter((a) => a && a.status === SKIP_STATUS).map((a) => String(a.fullName))
-  )
+  // Count rows, never a Set: a required name skipped twice is three skips, not two.
+  const counts = new Map()
+  for (const a of assertions) {
+    if (a && a.status === SKIP_STATUS) {
+      const name = String(a.fullName)
+      counts.set(name, (counts.get(name) ?? 0) + 1)
+    }
+  }
   const required = new Set(REQUIRED_SKIPS)
   const problems = []
-  for (const name of skipped) {
+  for (const [name, n] of counts) {
     if (!required.has(name)) problems.push(`unexpected skipped test: ${name}`)
+    else if (n !== 1) problems.push(`required skip appears ${n} times, expected once: ${name}`)
   }
   for (const name of required) {
-    if (!skipped.has(name)) problems.push(`required skip missing: ${name}`)
+    if (!counts.has(name)) problems.push(`required skip missing: ${name}`)
   }
   return problems
 }
