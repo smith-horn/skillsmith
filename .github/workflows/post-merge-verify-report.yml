@@ -1,0 +1,76 @@
+name: Post-Merge Verify Report
+
+# SMI-7298: files or updates the auto-issue when Post-Merge Verify fails on a
+# push to main. A workflow_run workflow always runs from the default branch's
+# copy of this file, so a branch dispatch of Post-Merge Verify can never
+# rewrite this reporter or reach its issues: write token. It checks out
+# nothing and runs no repository code. Event fields reach the shell through
+# env, never by interpolation into the script.
+#
+# Rollback: rename this file to `post-merge-verify-report.yml.disabled`.
+# Post-Merge Verify keeps running; failures are then visible only in Actions.
+
+on:
+  workflow_run:
+    workflows: ['Post-Merge Verify']
+    types: [completed]
+    branches: [main]
+
+permissions:
+  issues: write
+
+jobs:
+  report:
+    if: github.event.workflow_run.conclusion == 'failure' && github.event.workflow_run.event == 'push' && github.event.workflow_run.head_branch == 'main' && github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Ensure auto-issue labels exist
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh label create ci-failure --color B60205 --description "Automated CI failure report" 2>/dev/null || true
+          gh label create post-merge-verify --color FBCA04 --description "Post-merge verification observer" 2>/dev/null || true
+
+      - name: File or update auto-issue on failure
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          FAILED_RUN_URL: ${{ github.event.workflow_run.html_url }}
+          FAILED_SHA: ${{ github.event.workflow_run.head_sha }}
+          FAILED_ACTOR: ${{ github.event.workflow_run.actor.login }}
+        run: |
+          set -euo pipefail
+          TITLE="Post-merge verify failed on main"
+          RUN_URL="$FAILED_RUN_URL"
+          BODY=$(cat <<EOF
+          Post-merge verification failed on \`main\`.
+
+          - Commit: $FAILED_SHA
+          - Run: $RUN_URL
+          - Triggered by: @$FAILED_ACTOR
+
+          This workflow runs host-equivalent typecheck and the combined root vitest
+          config (\`vitest.config.root-tests.ts\`). The PR matrix runs that config
+          split in two (Test (root), Test (root colocated)); pre-push does not run
+          it since SMI-7218.
+          See \`docs/internal/implementation/smi-4210-4212-ci-safety-net.md\` (SMI-4211).
+          EOF
+          )
+          EXISTING=$(gh issue list \
+            --label post-merge-verify \
+            --state open \
+            --search "$TITLE in:title" \
+            --json number \
+            --jq '.[0].number // empty')
+          if [ -n "$EXISTING" ]; then
+            echo "Commenting on existing issue #$EXISTING"
+            gh issue comment "$EXISTING" --body "$BODY"
+          else
+            echo "Filing new auto-issue"
+            gh issue create \
+              --title "$TITLE ($RUN_URL)" \
+              --body "$BODY" \
+              --label ci-failure,post-merge-verify
+          fi
