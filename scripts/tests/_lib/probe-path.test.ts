@@ -162,13 +162,30 @@ describe('requirePresence (SMI-6771)', () => {
 // 'unreachable' test above -- kept as a separate top-level check so a CI
 // runner that ever changes this loudly reports which arm it affects instead
 // of the 'unreachable' test failing with no context.
+//
+// SMI-7298: the host post-merge-verify lane runs as a non-root uid on purpose
+// and declares itself with SKILLSMITH_NONROOT_LANE=1. Only there, and only
+// when the uid really is non-zero, do these two harness checks skip. Any other
+// non-root run still fails them. scripts/ci/assert-nonroot-lane-skips.mjs
+// fails the lane unless exactly these two tests carry the skip.
+function skipOnDeclaredNonRootLane(ctx: { skip: (note?: string) => void }): void {
+  if (process.getuid?.() !== 0 && process.env.SKILLSMITH_NONROOT_LANE === '1') {
+    ctx.skip(
+      `declared non-root lane (SKILLSMITH_NONROOT_LANE=1, uid ${process.getuid?.()}): ` +
+        'the root-only harness assumption does not apply (SMI-7298)'
+    )
+  }
+}
+
 describe('harness assumption: this process runs as root (SMI-6771)', () => {
-  it('process.getuid() is 0, or this file documents why not', () => {
+  it('process.getuid() is 0, or this file documents why not', (ctx) => {
+    skipOnDeclaredNonRootLane(ctx)
     const uid = process.getuid?.()
     expect(uid, 'process.getuid() -- expected 0 in this dev container and CI').toBe(0)
   })
 
-  it('uid 65534 (nobody) is resolvable for the dropped-privilege spawn above', () => {
+  it('uid 65534 (nobody) is resolvable for the dropped-privilege spawn above', (ctx) => {
+    skipOnDeclaredNonRootLane(ctx)
     // getent is not present on every minimal image; fall back to a direct
     // spawnSync probe of the uid itself, which is what the test above
     // actually depends on.

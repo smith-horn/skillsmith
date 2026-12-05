@@ -185,6 +185,104 @@ describe('dispatchable workflow holds no issue write (SMI-7298)', () => {
   })
 })
 
+// ---------------------------------------------------------------------------
+// 6. SMI-7298: the host lane's fixture tmpfs, the live refusal check and the
+// named non-root skip check, in order, with TMPDIR scoped to vitest only.
+// ---------------------------------------------------------------------------
+
+type EnvStep = WfStep & { env?: Record<string, string>; if?: string }
+
+describe('host-lane fixture steps (SMI-7298)', () => {
+  let steps: EnvStep[]
+  const idx = (prefix: string): number => {
+    const hits = steps.flatMap((s, i) => ((s.name ?? '').startsWith(prefix) ? [i] : []))
+    expect(hits, `exactly one step named "${prefix}..."`).toHaveLength(1)
+    return hits[0]
+  }
+  const REFUSAL = 'Assert default temp dir lock refusal (SMI-7298)'
+  const MOUNT = 'Mount exec tmpfs for fixtures (SMI-7298)'
+  const VITEST = 'Root vitest config'
+  const CHECKER = 'Assert only the declared non-root skips (SMI-7298)'
+
+  beforeAll(() => {
+    const wf = parse(workflowSrc) as Wf
+    steps = (wf.jobs.verify?.steps ?? []) as EnvStep[]
+  })
+
+  it('orders refusal, then mount, then vitest, then the skip checker', () => {
+    const r = idx(REFUSAL)
+    const m = idx(MOUNT)
+    const v = idx(VITEST)
+    const c = idx(CHECKER)
+    expect(r, 'refusal before mount').toBeLessThan(m)
+    expect(m, 'mount before vitest').toBeLessThan(v)
+    expect(v, 'checker after vitest').toBeLessThan(c)
+  })
+
+  it('the refusal step runs the committed script', () => {
+    expect(steps[idx(REFUSAL)].run?.trim()).toBe(
+      'bash scripts/ci/assert-default-tmp-lock-refused.sh'
+    )
+  })
+
+  it('the mount step mounts an exec-capable tmpfs and proves type and exec', () => {
+    const run = steps[idx(MOUNT)].run ?? ''
+    const mount = run.split('\n').find((l) => /\bmount -t tmpfs\b/.test(l)) ?? ''
+    expect(mount).toContain('size=2g,mode=1777,nosuid,nodev tmpfs /mnt/fixture-tmp')
+    expect(mount, 'noexec would break the fixtures (M2)').not.toMatch(/noexec/)
+    expect(run).toContain('stat -f -c %T /mnt/fixture-tmp')
+    expect(run).toMatch(/!= "tmpfs"/)
+    expect(run).toContain('EXEC_OK')
+    expect(run).toMatch(/exit 1/)
+  })
+
+  it('TMPDIR is set on the vitest step and nowhere else', () => {
+    steps.forEach((s, i) => {
+      const has = s.env !== undefined && 'TMPDIR' in s.env
+      expect(has, `step "${s.name}" TMPDIR`).toBe(i === idx(VITEST))
+    })
+    expect(steps[idx(VITEST)].env?.TMPDIR).toBe('/mnt/fixture-tmp')
+    const wf = parse(workflowSrc) as Wf & { env?: Record<string, string> }
+    expect(wf.env ?? {}).not.toHaveProperty('TMPDIR')
+  })
+
+  it('the vitest step declares the non-root lane and writes JSON to runner.temp', () => {
+    const v = steps[idx(VITEST)]
+    expect(v.env?.SKILLSMITH_NONROOT_LANE).toBe('1')
+    expect(v.run).toContain('--reporter=default')
+    expect(v.run).toContain('--reporter=json')
+    expect(v.run).toContain('--outputFile.json=${{ runner.temp }}/vitest.json')
+  })
+
+  it('the skip checker always runs, on the same report', () => {
+    const c = steps[idx(CHECKER)]
+    expect(c.if).toBe('always()')
+    expect(c.run?.trim()).toBe(
+      'node scripts/ci/assert-nonroot-lane-skips.mjs ${{ runner.temp }}/vitest.json'
+    )
+  })
+
+  it('the verify job has the raised 25-minute budget', () => {
+    const wf = parse(workflowSrc) as { jobs: Record<string, Record<string, unknown>> }
+    expect(wf.jobs.verify?.['timeout-minutes']).toBe(25)
+  })
+
+  it('scripts/** no longer suppresses the lane', () => {
+    const wf = parse(workflowSrc) as Wf
+    const push = wf.on.push as { 'paths-ignore'?: string[] }
+    expect(push['paths-ignore'], 'paths-ignore still present (control)').toBeDefined()
+    expect(push['paths-ignore']).not.toContain('scripts/**')
+  })
+
+  it('the SMI-7298 steps are ASCII-only', () => {
+    for (const name of [REFUSAL, MOUNT, VITEST, CHECKER]) {
+      const s = steps[idx(name)]
+      // eslint-disable-next-line no-control-regex
+      expect(JSON.stringify(s), `step "${s.name}"`).not.toMatch(/[^\x00-\x7f]/)
+    }
+  })
+})
+
 describe('post-merge-verify-report.yml reports only failed pushes to main (SMI-7298)', () => {
   let report: Wf
   let verifyName: string | undefined

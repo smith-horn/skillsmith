@@ -58,6 +58,7 @@ import { join, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import { makeFixtureEnv, makeFixtureTempDir } from './_lib/git-fixture-env.js'
+import { BASE_TOOLS, sealedToolDir } from './_lib/sealed-path.js'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const REPO_SCRIPTS_DIR = join(__dirname, '..')
@@ -670,8 +671,11 @@ describe('regen-lockfile.sh worktree routing (SMI-5724)', () => {
     // test to the "pgrep specifically missing" cause (running_script_pids'
     // FIRST missing-tool check).
     rmSync(join(binDir, 'pgrep'))
+    // SMI-7298: a sealed PATH tail, not /usr/bin, so a host that ships procps
+    // (ubuntu-latest) cannot supply a real pgrep behind the deleted stub.
+    const sealed = sealedToolDir(tempRoot, BASE_TOOLS, { omit: ['pgrep'] })
 
-    const result = runScript(repoDir, [], binDir)
+    const result = runScript(repoDir, [], binDir, [sealed])
     expect(result.status).not.toBe(0)
     const combined = stripAnsi(result.stdout + result.stderr)
     expect(combined).toMatch(/[Cc]annot verify no host native repair is currently running/)
@@ -690,8 +694,10 @@ describe('regen-lockfile.sh worktree routing (SMI-5724)', () => {
     // test to the "ps specifically missing" cause (running_script_pids'
     // SECOND missing-tool check).
     rmSync(join(binDir, 'ps'))
+    // SMI-7298: sealed PATH tail, so a real host ps cannot stand in for the stub.
+    const sealed = sealedToolDir(tempRoot, BASE_TOOLS, { omit: ['ps'] })
 
-    const result = runScript(repoDir, [], binDir)
+    const result = runScript(repoDir, [], binDir, [sealed])
     expect(result.status).not.toBe(0)
     const combined = stripAnsi(result.stdout + result.stderr)
     expect(combined).toMatch(/[Cc]annot verify no host native repair is currently running/)

@@ -16,7 +16,10 @@
  * cannot distinguish keyed-by-client from keyed-by-name, however many
  * assertions it makes.
  */
-import { describe, it, expect, vi, beforeEach } from 'vitest'
+import { mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { describe, it, expect, vi, beforeEach, afterEach, afterAll } from 'vitest'
 
 // `detectModifications` is the first thing reached once an entry with an
 // `originalContentHash` is found, and it touches the filesystem. Stub it so a
@@ -131,7 +134,7 @@ function manifestWithEntry(key: string, version = '1.0.0'): SkillManifest {
         name: 'my-skill',
         version,
         source: 'registry',
-        installPath: '/installed/my-skill',
+        installPath: installPath(),
         installedAt: '2026-01-01T00:00:00Z',
         lastUpdated: '2026-01-01T00:00:00Z',
         originalContentHash: 'hash-abc',
@@ -140,7 +143,69 @@ function manifestWithEntry(key: string, version = '1.0.0'): SkillManifest {
   } as unknown as SkillManifest
 }
 
+// SMI-7298: handleMergeAction's CONFLICTING branch really calls fs.mkdir and
+// writes SKILL.md under the install path. A literal absolute path made that a
+// write to `/installed` -- EACCES on the non-root host lane, and litter at the
+// filesystem root of a root container. Each test gets its own fixture root, and
+// installPath() is the single place the path is built.
+let fixtureRoot = ''
+let readBackDone = false
+
+function installPath(): string {
+  return join(fixtureRoot, 'installed', 'my-skill')
+}
+
+/** The mocked threeWayMerge's conflicting output, which handleMergeAction writes. */
+const MERGED = '<<<<<<< conflict'
+
+/**
+ * Read the written file back from the fixture root. Built from `fixtureRoot`
+ * directly, NOT through installPath(), so a regression inside the helper (for
+ * example a return to an absolute path) fails here instead of reading back
+ * whatever it wrote.
+ */
+function expectMergedWriteUnderRoot(): void {
+  readBackDone = true
+  const written = readFileSync(join(fixtureRoot, 'installed', 'my-skill', 'SKILL.md'), 'utf8')
+  expect(written).toBe(MERGED)
+}
+
+/** Every test that reaches the real write (E24, from CI run 47424111082). */
+const READ_BACK_REQUIRED: readonly string[] = [
+  'a nullish installedSkills does not crash the conflict pre-flight (SMI-6886) > handleMergeAction: the ENTRY read answers exactly as an empty manifest does (installedSkills absent)',
+  'a nullish installedSkills does not crash the conflict pre-flight (SMI-6886) > handleMergeAction: the ENTRY read answers exactly as an empty manifest does (installedSkills: null)',
+  'a nullish installedSkills does not crash the conflict pre-flight (SMI-6886) > handleMergeAction: the WRITE updater survives a nullish re-read (installedSkills absent)',
+  'a nullish installedSkills does not crash the conflict pre-flight (SMI-6886) > handleMergeAction: the WRITE updater survives a nullish re-read (installedSkills: null)',
+  'handleMergeAction keys by client too (SMI-6358 retro) > finds the client-scoped entry when it exists',
+  'handleMergeAction keys by client too (SMI-6358 retro) > reads the client-scoped entry, not the canonical one',
+  'handleMergeAction keys by client too (SMI-6358 retro) > writes the manifest back under the client-scoped key',
+  ...['agents', 'antigravity', 'copilot', 'cursor', 'grok', 'hermes', 'opencode', 'windsurf'].map(
+    (c) => `non-canonical client ${c} > handleMergeAction reads and writes under this client key`
+  ),
+]
+const readBackRan = new Set<string>()
+
+afterEach(() => {
+  const name = expect.getState().currentTestName ?? ''
+  rmSync(fixtureRoot, { recursive: true, force: true })
+  if (READ_BACK_REQUIRED.includes(name)) {
+    readBackRan.add(name)
+    if (!readBackDone) {
+      throw new Error(`"${name}" reaches the real write but never read it back (SMI-7298)`)
+    }
+  }
+})
+
+afterAll(() => {
+  const missing = READ_BACK_REQUIRED.filter((n) => !readBackRan.has(n))
+  if (missing.length > 0) {
+    throw new Error(`read-back tests that never ran (renamed or removed?):\n${missing.join('\n')}`)
+  }
+})
+
 beforeEach(() => {
+  fixtureRoot = mkdtempSync(join(realpathSync(tmpdir()), 'install-conflict-'))
+  readBackDone = false
   vi.clearAllMocks()
   // Any entry we actually find is locally modified, so finding one is visible.
   mockDetectModifications.mockResolvedValue({
@@ -161,7 +226,7 @@ describe('checkForConflicts keys by client, not by bare name (SMI-6358)', () => 
     // client must look under `my-skill::cursor`, find nothing, and proceed.
     const result = await checkForConflicts(
       'my-skill',
-      '/installed/my-skill',
+      installPath(),
       manifestWithEntry('my-skill'),
       undefined,
       'owner/repo/my-skill',
@@ -189,7 +254,7 @@ describe('checkForConflicts keys by client, not by bare name (SMI-6358)', () => 
   it('does consult the client-scoped entry when one exists', async () => {
     const result = await checkForConflicts(
       'my-skill',
-      '/installed/my-skill',
+      installPath(),
       manifestWithEntry(`my-skill::${OTHER}`),
       undefined,
       'owner/repo/my-skill',
@@ -208,7 +273,7 @@ describe('checkForConflicts keys by client, not by bare name (SMI-6358)', () => 
     // future change to the keying scheme cannot silently move it.
     const result = await checkForConflicts(
       'my-skill',
-      '/installed/my-skill',
+      installPath(),
       manifestWithEntry('my-skill'),
       undefined,
       'owner/repo/my-skill',
@@ -224,7 +289,7 @@ describe('checkForConflicts keys by client, not by bare name (SMI-6358)', () => 
     // get wrong in one direction only.
     const result = await checkForConflicts(
       'my-skill',
-      '/installed/my-skill',
+      installPath(),
       manifestWithEntry(`my-skill::${OTHER}`),
       undefined,
       'owner/repo/my-skill',
@@ -257,7 +322,7 @@ describe('handleMergeAction keys by client too (SMI-6358 retro)', () => {
     // storeOriginal, so a bare-name lookup would surface '9.9.9' there.
     await handleMergeAction(
       'my-skill',
-      '/installed/my-skill',
+      installPath(),
       'upstream content',
       manifestWithEntry('my-skill', '9.9.9'),
       'owner',
@@ -269,12 +334,13 @@ describe('handleMergeAction keys by client too (SMI-6358 retro)', () => {
     expect(mockStoreOriginal).toHaveBeenCalledOnce()
     const meta = mockStoreOriginal.mock.calls[0]![2] as { version: string }
     expect(meta.version).toBe('1.0.0')
+    expectMergedWriteUnderRoot()
   })
 
   it('finds the client-scoped entry when it exists', async () => {
     await handleMergeAction(
       'my-skill',
-      '/installed/my-skill',
+      installPath(),
       'upstream content',
       manifestWithEntry(`my-skill::${OTHER}`, '9.9.9'),
       'owner',
@@ -285,12 +351,13 @@ describe('handleMergeAction keys by client too (SMI-6358 retro)', () => {
 
     const meta = mockStoreOriginal.mock.calls[0]![2] as { version: string }
     expect(meta.version).toBe('9.9.9')
+    expectMergedWriteUnderRoot()
   })
 
   it('writes the manifest back under the client-scoped key', async () => {
     await handleMergeAction(
       'my-skill',
-      '/installed/my-skill',
+      installPath(),
       'upstream content',
       manifestWithEntry(`my-skill::${OTHER}`, '9.9.9'),
       'owner',
@@ -307,6 +374,7 @@ describe('handleMergeAction keys by client too (SMI-6358 retro)', () => {
     }
     const written = updater({ version: '1', installedSkills: {} })
     expect(Object.keys(written.installedSkills)).toEqual([`my-skill::${OTHER}`])
+    expectMergedWriteUnderRoot()
   })
 })
 
@@ -367,7 +435,7 @@ describe('a nullish installedSkills does not crash the conflict pre-flight (SMI-
       // and a bare `.resolves.not.toThrow()` would not see it.
       const nullish = await checkForConflicts(
         'my-skill',
-        '/installed/my-skill',
+        installPath(),
         build(),
         undefined,
         'owner/repo/my-skill',
@@ -375,7 +443,7 @@ describe('a nullish installedSkills does not crash the conflict pre-flight (SMI-
       )
       const empty = await checkForConflicts(
         'my-skill',
-        '/installed/my-skill',
+        installPath(),
         { version: '1.0.0', installedSkills: {} } as unknown as SkillManifest,
         undefined,
         'owner/repo/my-skill',
@@ -411,7 +479,7 @@ describe('a nullish installedSkills does not crash the conflict pre-flight (SMI-
       // the latter would also pass for a fix that answered differently.
       await handleMergeAction(
         'my-skill',
-        '/installed/my-skill',
+        installPath(),
         'upstream content',
         build(),
         'owner',
@@ -424,7 +492,7 @@ describe('a nullish installedSkills does not crash the conflict pre-flight (SMI-
       mockStoreOriginal.mockClear()
       await handleMergeAction(
         'my-skill',
-        '/installed/my-skill',
+        installPath(),
         'upstream content',
         { version: '1.0.0', installedSkills: {} } as unknown as SkillManifest,
         'owner',
@@ -436,6 +504,7 @@ describe('a nullish installedSkills does not crash the conflict pre-flight (SMI-
 
       expect(nullishMeta.version).toBe(emptyMeta.version)
       expect(nullishMeta.version).toBe('1.0.0')
+      expectMergedWriteUnderRoot()
     }
   )
 
@@ -448,7 +517,7 @@ describe('a nullish installedSkills does not crash the conflict pre-flight (SMI-
       // captured updater with that document directly.
       await handleMergeAction(
         'my-skill',
-        '/installed/my-skill',
+        installPath(),
         'upstream content',
         manifestWithEntry('my-skill', '9.9.9'),
         'owner',
@@ -468,6 +537,7 @@ describe('a nullish installedSkills does not crash the conflict pre-flight (SMI-
       // than being swallowed.
       expect(Object.keys(written.installedSkills)).toEqual(['my-skill'])
       expect(written.installedSkills['my-skill']?.originalContentHash).toBeTruthy()
+      expectMergedWriteUnderRoot()
     }
   )
 })
@@ -489,7 +559,7 @@ describe.each(NON_CANONICAL)('non-canonical client %s', (client) => {
   it('checkForConflicts does not consult the canonical entry', async () => {
     const result = await checkForConflicts(
       'my-skill',
-      '/installed/my-skill',
+      installPath(),
       manifestWithEntry('my-skill'),
       undefined,
       'owner/repo/my-skill',
@@ -504,7 +574,7 @@ describe.each(NON_CANONICAL)('non-canonical client %s', (client) => {
   it('checkForConflicts finds this client own entry', async () => {
     const result = await checkForConflicts(
       'my-skill',
-      '/installed/my-skill',
+      installPath(),
       manifestWithEntry(`my-skill::${client}`),
       undefined,
       'owner/repo/my-skill',
@@ -524,7 +594,7 @@ describe.each(NON_CANONICAL)('non-canonical client %s', (client) => {
     // was the round-2 finding, and this is the arm that reaches the other site.
     await handleMergeAction(
       'my-skill',
-      '/installed/my-skill',
+      installPath(),
       'upstream content',
       manifestWithEntry(`my-skill::${client}`, '7.7.7'),
       'owner',
@@ -541,5 +611,17 @@ describe.each(NON_CANONICAL)('non-canonical client %s', (client) => {
     }
     const written = updater({ version: '1', installedSkills: {} })
     expect(Object.keys(written.installedSkills)).toEqual([`my-skill::${client}`])
+    expectMergedWriteUnderRoot()
+  })
+})
+
+describe('no absolute install path (SMI-7298)', () => {
+  it('the file holds no root-anchored install literal; every site goes through installPath()', () => {
+    const src = readFileSync(new URL(import.meta.url), 'utf8')
+    // Built, not written, so this assertion does not match itself.
+    const literal = ["'/", 'installed'].join('')
+    expect(src.includes(literal)).toBe(false)
+    // Known positive for the same instrument: the helper's call sites are found.
+    expect(src.split('installPath()').length - 1).toBeGreaterThanOrEqual(16)
   })
 })

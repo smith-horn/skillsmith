@@ -13,20 +13,11 @@
  */
 
 import { spawnSync } from 'child_process'
-import {
-  chmodSync,
-  cpSync,
-  existsSync,
-  mkdirSync,
-  readFileSync,
-  renameSync,
-  rmSync,
-  symlinkSync,
-  writeFileSync,
-} from 'fs'
+import { chmodSync, cpSync, existsSync, readFileSync, renameSync, writeFileSync } from 'fs'
 import { join } from 'path'
 
 import { makeFixtureEnv } from './git-fixture-env.js'
+import { BASE_TOOLS, sealedToolDir } from './sealed-path.js'
 import {
   addWorktree,
   setupFixture,
@@ -353,65 +344,5 @@ export const runDocker = (fx: AttrFixture, args: string[], env: Record<string, s
  * installed" case: `command -v docker` must fail, which a shim on PATH never does.
  */
 export function pathWithoutDocker(fx: { tempRoot: string }): string {
-  const dir = join(fx.tempRoot, 'nodocker-bin')
-  rmSync(dir, { recursive: true, force: true })
-  mkdirSync(dir, { recursive: true })
-  const tools = [
-    'bash',
-    'sh',
-    'env',
-    'git',
-    'perl',
-    'node',
-    'sed',
-    'tr',
-    'grep',
-    'awk',
-    'cat',
-    'head',
-    'tail',
-    'wc',
-    'cut',
-    'sort',
-    'uniq',
-    'paste',
-    'basename',
-    'dirname',
-    'mkdir',
-    'rm',
-    'mv',
-    'cp',
-    'ln',
-    'ls',
-    'date',
-    'uname',
-    'df',
-    'mount',
-    'readlink',
-    'stat',
-    'id',
-    'sleep',
-    'tput',
-    'touch',
-    'chmod',
-    'find',
-    'xargs',
-    'diff',
-    'mktemp',
-    'realpath',
-    'true',
-    'false',
-  ]
-  for (const t of tools) {
-    const r = spawnSync('bash', ['-c', `command -v ${t}`], { encoding: 'utf8' })
-    const p = (r.stdout ?? '').trim()
-    if (r.status === 0 && p.startsWith('/')) {
-      try {
-        symlinkSync(p, join(dir, t))
-      } catch {
-        // already linked
-      }
-    }
-  }
-  return dir
+  return sealedToolDir(fx.tempRoot, BASE_TOOLS, { omit: ['docker'], name: 'nodocker-bin' })
 }
