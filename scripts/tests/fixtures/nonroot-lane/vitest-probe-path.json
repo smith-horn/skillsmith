@@ -1,0 +1,195 @@
+{
+  "numTotalTestSuites": 6,
+  "numPassedTestSuites": 6,
+  "numFailedTestSuites": 0,
+  "numPendingTestSuites": 0,
+  "numTotalTests": 14,
+  "numPassedTests": 12,
+  "numFailedTests": 0,
+  "numPendingTests": 2,
+  "numTodoTests": 0,
+  "snapshot": {
+    "added": 0,
+    "failure": false,
+    "filesAdded": 0,
+    "filesRemoved": 0,
+    "filesRemovedList": [],
+    "filesUnmatched": 0,
+    "filesUpdated": 0,
+    "matched": 0,
+    "total": 0,
+    "unchecked": 0,
+    "uncheckedKeysByFile": [],
+    "unmatched": 0,
+    "updated": 0,
+    "didUpdate": false
+  },
+  "startTime": 1796447914561,
+  "success": true,
+  "testResults": [
+    {
+      "assertionResults": [
+        {
+          "ancestorTitles": ["probePath (SMI-6771)"],
+          "fullName": "probePath (SMI-6771) present: a real, freshly-staged file",
+          "status": "passed",
+          "title": "present: a real, freshly-staged file",
+          "duration": 1.5411249999999939,
+          "failureMessages": [],
+          "meta": {},
+          "tags": []
+        },
+        {
+          "ancestorTitles": ["probePath (SMI-6771)"],
+          "fullName": "probePath (SMI-6771) absent: a path that was never created",
+          "status": "passed",
+          "title": "absent: a path that was never created",
+          "duration": 0.41166699999999423,
+          "failureMessages": [],
+          "meta": {},
+          "tags": []
+        },
+        {
+          "ancestorTitles": ["probePath (SMI-6771)"],
+          "fullName": "probePath (SMI-6771) unreachable: a child of a mode-000 directory, observed under a dropped-privilege probe",
+          "status": "passed",
+          "title": "unreachable: a child of a mode-000 directory, observed under a dropped-privilege probe",
+          "duration": 27.731625000000008,
+          "failureMessages": [],
+          "meta": {},
+          "tags": []
+        },
+        {
+          "ancestorTitles": [
+            "probePath (SMI-6771)",
+            "ENOENT-vs-other classification, direct (injectable stat, root-independent)"
+          ],
+          "fullName": "probePath (SMI-6771) ENOENT-vs-other classification, direct (injectable stat, root-independent) ENOENT -> absent",
+          "status": "passed",
+          "title": "ENOENT -> absent",
+          "duration": 0.24100000000001387,
+          "failureMessages": [],
+          "meta": {},
+          "tags": []
+        },
+        {
+          "ancestorTitles": [
+            "probePath (SMI-6771)",
+            "ENOENT-vs-other classification, direct (injectable stat, root-independent)"
+          ],
+          "fullName": "probePath (SMI-6771) ENOENT-vs-other classification, direct (injectable stat, root-independent) EACCES -> unreachable",
+          "status": "passed",
+          "title": "EACCES -> unreachable",
+          "duration": 0.09370799999999235,
+          "failureMessages": [],
+          "meta": {},
+          "tags": []
+        },
+        {
+          "ancestorTitles": [
+            "probePath (SMI-6771)",
+            "ENOENT-vs-other classification, direct (injectable stat, root-independent)"
+          ],
+          "fullName": "probePath (SMI-6771) ENOENT-vs-other classification, direct (injectable stat, root-independent) ENOTDIR -> unreachable",
+          "status": "passed",
+          "title": "ENOTDIR -> unreachable",
+          "duration": 0.06883400000000961,
+          "failureMessages": [],
+          "meta": {},
+          "tags": []
+        },
+        {
+          "ancestorTitles": [
+            "probePath (SMI-6771)",
+            "ENOENT-vs-other classification, direct (injectable stat, root-independent)"
+          ],
+          "fullName": "probePath (SMI-6771) ENOENT-vs-other classification, direct (injectable stat, root-independent) a thrown value with no .code -> unreachable, never silently absent",
+          "status": "passed",
+          "title": "a thrown value with no .code -> unreachable, never silently absent",
+          "duration": 0.2154999999999916,
+          "failureMessages": [],
+          "meta": {},
+          "tags": []
+        },
+        {
+          "ancestorTitles": [
+            "probePath (SMI-6771)",
+            "ENOENT-vs-other classification, direct (injectable stat, root-independent)"
+          ],
+          "fullName": "probePath (SMI-6771) ENOENT-vs-other classification, direct (injectable stat, root-independent) stat succeeding -> present",
+          "status": "passed",
+          "title": "stat succeeding -> present",
+          "duration": 0.0710409999999797,
+          "failureMessages": [],
+          "meta": {},
+          "tags": []
+        },
+        {
+          "ancestorTitles": ["requirePresence (SMI-6771)"],
+          "fullName": "requirePresence (SMI-6771) 'present' -> true",
+          "status": "passed",
+          "title": "'present' -> true",
+          "duration": 0.386084000000011,
+          "failureMessages": [],
+          "meta": {},
+          "tags": []
+        },
+        {
+          "ancestorTitles": ["requirePresence (SMI-6771)"],
+          "fullName": "requirePresence (SMI-6771) 'absent' -> false (the legitimate skip case)",
+          "status": "passed",
+          "title": "'absent' -> false (the legitimate skip case)",
+          "duration": 0.11770799999999326,
+          "failureMessages": [],
+          "meta": {},
+          "tags": []
+        },
+        {
+          "ancestorTitles": ["requirePresence (SMI-6771)"],
+          "fullName": "requirePresence (SMI-6771) 'unreachable' -> throws, naming the caller's label",
+          "status": "passed",
+          "title": "'unreachable' -> throws, naming the caller's label",
+          "duration": 0.5757499999999993,
+          "failureMessages": [],
+          "meta": {},
+          "tags": []
+        },
+        {
+          "ancestorTitles": ["harness assumption: this process runs as root (SMI-6771)"],
+          "fullName": "harness assumption: this process runs as root (SMI-6771) process.getuid() is 0, or this file documents why not",
+          "status": "skipped",
+          "title": "process.getuid() is 0, or this file documents why not",
+          "duration": 0.20562499999999773,
+          "failureMessages": [],
+          "meta": {},
+          "tags": []
+        },
+        {
+          "ancestorTitles": ["harness assumption: this process runs as root (SMI-6771)"],
+          "fullName": "harness assumption: this process runs as root (SMI-6771) uid 65534 (nobody) is resolvable for the dropped-privilege spawn above",
+          "status": "skipped",
+          "title": "uid 65534 (nobody) is resolvable for the dropped-privilege spawn above",
+          "duration": 0.06816700000001674,
+          "failureMessages": [],
+          "meta": {},
+          "tags": []
+        },
+        {
+          "ancestorTitles": ["classify script harness sanity (SMI-6771)"],
+          "fullName": "classify script harness sanity (SMI-6771) the inline classify script reports \"present\" for an ordinary reachable file",
+          "status": "passed",
+          "title": "the inline classify script reports \"present\" for an ordinary reachable file",
+          "duration": 23.413291000000015,
+          "failureMessages": [],
+          "meta": {},
+          "tags": []
+        }
+      ],
+      "startTime": 1796447914846,
+      "endTime": 1796447914901.4133,
+      "status": "passed",
+      "message": "",
+      "name": "/app/scripts/tests/_lib/probe-path.test.ts"
+    }
+  ]
+}

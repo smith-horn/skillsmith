@@ -38,7 +38,6 @@ on:
     paths-ignore:
       - 'docs/**'
       - '**/*.md'
-      - 'scripts/**'
       - '.claude/**'
 
 permissions:
@@ -107,9 +106,51 @@ jobs:
       - name: Declare git-crypt locked by design
         run: bash scripts/ci/declare-git-crypt-locked-by-design.sh
 
+      # SMI-7298 (ADR-180): the fixture temp dirs below move to a tmpfs, which
+      # the worktree lifecycle lock supports. That would hide the lock's real
+      # refusal of this runner's default temp dir, so this step runs the real
+      # lock there first and logs the fs type and the outcome.
+      - name: Assert default temp dir lock refusal (SMI-7298)
+        run: bash scripts/ci/assert-default-tmp-lock-refused.sh
+
+      # SMI-7298 (ADR-180): CI fixtures reach a supported filesystem by mounting
+      # one, never by widening the lock's allowlist. No noexec: the fixtures run
+      # shims from their temp root. Fails unless the mount is tmpfs and exec works.
+      - name: Mount exec tmpfs for fixtures (SMI-7298)
+        run: |
+          set -eu
+          sudo mkdir -p /mnt/fixture-tmp
+          sudo mount -t tmpfs -o size=2g,mode=1777,nosuid,nodev tmpfs /mnt/fixture-tmp
+          fstype="$(stat -f -c %T /mnt/fixture-tmp)"
+          echo "fixture-tmp fstype=${fstype}"
+          grep ' /mnt/fixture-tmp ' /proc/mounts
+          if [ "${fstype}" != "tmpfs" ]; then
+            echo "::error::/mnt/fixture-tmp is ${fstype}, expected tmpfs"
+            exit 1
+          fi
+          printf '#!/bin/sh\necho EXEC_OK\n' > /mnt/fixture-tmp/exec-probe.sh
+          chmod +x /mnt/fixture-tmp/exec-probe.sh
+          out="$(/mnt/fixture-tmp/exec-probe.sh)" || out=""
+          rm -f /mnt/fixture-tmp/exec-probe.sh
+          if [ "${out}" != "EXEC_OK" ]; then
+            echo "::error::a script on /mnt/fixture-tmp did not execute (got '${out}')"
+            exit 1
+          fi
+          echo "${out}"
+
       - name: Root vitest config (SMI-3502 runner)
         # PR-review correction (SMI-5984): scripts/tests/private-registry-rls.test.ts only
         # accepts a git-crypt-locked checkout as legitimate when the lock is declared by the
         # step above. Anywhere else, a detected lock now fails loudly instead of silently
         # downgrading to an existence-only check.
-        run: npx vitest run --config vitest.config.root-tests.ts
+        # SMI-7298: fixtures use the tmpfs above. SKILLSMITH_NONROOT_LANE lets exactly
+        # two root-only probe-path harness checks skip on this non-root lane; the
+        # JSON report goes to runner.temp so the next step can verify that.
+        env:
+          TMPDIR: /mnt/fixture-tmp
+          SKILLSMITH_NONROOT_LANE: '1'
+        run: npx vitest run --config vitest.config.root-tests.ts --reporter=default --reporter=json --outputFile.json=${{ runner.temp }}/vitest.json
+
+      - name: Assert only the declared non-root skips (SMI-7298)
+        if: always()
+        run: node scripts/ci/assert-nonroot-lane-skips.mjs ${{ runner.temp }}/vitest.json
