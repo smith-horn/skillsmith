@@ -262,6 +262,11 @@ describe('host-lane fixture steps (SMI-7298)', () => {
     )
   })
 
+  it('the verify job has the raised 25-minute budget', () => {
+    const wf = parse(workflowSrc) as { jobs: Record<string, Record<string, unknown>> }
+    expect(wf.jobs.verify?.['timeout-minutes']).toBe(25)
+  })
+
   it('scripts/** no longer suppresses the lane', () => {
     const wf = parse(workflowSrc) as Wf
     const push = wf.on.push as { 'paths-ignore'?: string[] }

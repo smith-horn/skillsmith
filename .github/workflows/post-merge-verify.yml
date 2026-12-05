@@ -49,7 +49,9 @@ env:
 jobs:
   verify:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    # SMI-7298: 25, not 15. Once the suite ran fully on this runner, the job
+    # took 815 s (91% of 15 min); the plan's preset rule raises it past 12 min.
+    timeout-minutes: 25
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
