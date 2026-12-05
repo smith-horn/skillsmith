@@ -38,9 +38,18 @@ type Report = { testResults: Entry[] }
 const scratch = mkdtempSync(join(tmpdir(), 'smi7298-nonroot-skips-'))
 afterAll(() => rmSync(scratch, { recursive: true, force: true }))
 
-const loadFixture = (): Report => JSON.parse(readFileSync(FIXTURE, 'utf8')) as Report
+const PROBE_PATH = 'scripts/tests/_lib/probe-path.test.ts'
+const PROBE_ABS = join(REPO_ROOT, PROBE_PATH)
+const loadRaw = (): Report => JSON.parse(readFileSync(FIXTURE, 'utf8')) as Report
+// The fixture was captured at /app; re-root its entry so the checker, which
+// requires exactly <cwd>/scripts/tests/_lib/probe-path.test.ts, sees this checkout.
+const loadFixture = (): Report => {
+  const r = loadRaw()
+  for (const e of r.testResults) if (e.name.endsWith(`/${PROBE_PATH}`)) e.name = PROBE_ABS
+  return r
+}
 const probeEntry = (r: Report): Entry => {
-  const hits = r.testResults.filter((e) => e.name.endsWith('scripts/tests/_lib/probe-path.test.ts'))
+  const hits = r.testResults.filter((e) => e.name === PROBE_ABS)
   expect(hits).toHaveLength(1)
   return hits[0]
 }
@@ -57,16 +66,18 @@ function runChecker(content: string | null): {
     writeFileSync(file, content)
     args.push(file)
   }
-  const r = spawnSync(process.execPath, args, { encoding: 'utf8' })
+  const r = spawnSync(process.execPath, args, { encoding: 'utf8', cwd: REPO_ROOT })
   return { status: r.status, stdout: r.stdout, stderr: r.stderr }
 }
 const runOn = (r: Report) => runChecker(JSON.stringify(r))
 
 describe('fixture schema (captured from a uid-65534 run)', () => {
   it('has the fields the checker reads, and the two declared skips use the measured status', () => {
-    const report = loadFixture()
+    const report = loadRaw()
     expect(Array.isArray(report.testResults)).toBe(true)
-    const entry = probeEntry(report)
+    const entries = report.testResults.filter((e) => e.name.endsWith(`/${PROBE_PATH}`))
+    expect(entries).toHaveLength(1)
+    const entry = entries[0]
     expect(typeof entry.name).toBe('string')
     expect(entry.assertionResults.length).toBeGreaterThan(2)
     for (const a of entry.assertionResults) {
@@ -84,10 +95,50 @@ describe('fixture schema (captured from a uid-65534 run)', () => {
 
 describe('assert-nonroot-lane-skips.mjs', () => {
   it('baseline: the captured fixture passes', () => {
-    const r = runChecker(readFileSync(FIXTURE, 'utf8'))
+    const r = runOn(loadFixture())
     expect(r.stderr).toBe('')
     expect(r.status).toBe(0)
     expect(r.stdout).toContain('OK: exactly the 2 declared harness checks skipped')
+  })
+
+  it.each(['todo', 'pending', 'skip', 'failed', 'skipped-corrupt'])(
+    'a non-required test with status %s fails',
+    (status) => {
+      const report = loadFixture()
+      probeEntry(report).assertionResults.find((a) => a.fullName === THIRD)!.status = status
+      const r = runOn(report)
+      expect(r.status).toBe(1)
+      expect(r.stderr).toContain(`unexpected status '${status}': ${THIRD}`)
+    }
+  )
+
+  it('a required test with a corrupted skip status fails', () => {
+    const report = loadFixture()
+    probeEntry(report).assertionResults.find((a) => a.fullName === SKIP_1)!.status =
+      'skipped-corrupt'
+    const r = runOn(report)
+    expect(r.status).toBe(1)
+    expect(r.stderr).toContain(`required skip missing: ${SKIP_1}`)
+  })
+
+  it.each([
+    ['a null row', null],
+    ['a non-string fullName', { fullName: 42, status: 'passed' }],
+    ['a missing status', { fullName: 'x' }],
+  ])('%s fails', (_label, row) => {
+    const report = loadFixture()
+    ;(probeEntry(report).assertionResults as unknown[]).push(row)
+    const r = runOn(report)
+    expect(r.status).toBe(1)
+    expect(r.stderr).toContain('is not an object with string fullName and status')
+  })
+
+  it('a look-alike path that only ends with the probe-path suffix does not count', () => {
+    const report = loadFixture()
+    probeEntry(report).name = `/tmp/not-the-probe-${PROBE_PATH}`
+    const r = runOn(report)
+    expect(r.status).toBe(1)
+    expect(r.stderr).toContain('matched 0')
   })
 
   it('a third skipped test fails and is named verbatim', () => {
@@ -138,15 +189,13 @@ describe('assert-nonroot-lane-skips.mjs', () => {
     expect(r.stderr).toContain('matched 0')
   })
 
-  it('a duplicated probe-path entry fails with matched 2 and both names', () => {
+  it('a duplicated probe-path entry fails with matched 2', () => {
     const report = loadFixture()
     const entry = probeEntry(report)
-    report.testResults.push({ ...entry, name: '/elsewhere/scripts/tests/_lib/probe-path.test.ts' })
+    report.testResults.push({ ...entry })
     const r = runOn(report)
     expect(r.status).toBe(1)
-    expect(r.stderr).toContain('matched 2')
-    expect(r.stderr).toContain(entry.name)
-    expect(r.stderr).toContain('/elsewhere/scripts/tests/_lib/probe-path.test.ts')
+    expect(r.stderr).toContain(`expected exactly one ${PROBE_ABS} entry, matched 2`)
   })
 
   it('zero assertionResults fails', () => {
