@@ -479,6 +479,12 @@ describeDecrypted(MIGRATION, 'recheck_pass1_page cursor and the migration text p
     // expected-definition literal and the error message legitimately contain the words), and the
     // index on the NEW deferrals table is the only CREATE INDEX that may remain.
     const statements = code.replace(/'(?:[^']|'')*'/g, "''")
+    // Fail loud on RLS: a role subject to RLS would see an empty skills and take the empty-table branch on a
+    // populated database; with row_security off it gets an error instead. Set before the verify block.
+    const rls = code.indexOf('SET LOCAL row_security = off;')
+    expect(rls).toBeGreaterThan(0)
+    expect(code.indexOf('IF v_def IS NULL THEN')).toBeGreaterThan(rls)
+    expect(code.indexOf('SELECT 1 FROM public.skills')).toBeGreaterThan(rls)
     // The ONE allowed index build on skills: inside the empty-table branch, nowhere else. Assert the branch
     // condition text around it, then remove exactly that statement and hold everything else to the old rule.
     const guarded =

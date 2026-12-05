@@ -126,7 +126,7 @@ describe('prod plan check: the property assertions are present', () => {
     expect(sql).toContain("('deep-page',")
   })
 
-  it('both page bounds are limit + the rows the anti-join hides (recheck_excluded_count) + the old non-github rows + slack', () => {
+  it('the first page gets every allowance; the deep page only what lies past its cursor', () => {
     // Both numbers are printed: the count of all active deferrals and the exact hidden rows.
     expect(sql).toContain(
       'SELECT count(*) INTO v_defer FROM public.recheck_deferrals d WHERE d.deferred_until > now();'
@@ -139,15 +139,22 @@ describe('prod plan check: the property assertions are present', () => {
     expect(sql).toContain('v_cut text := quote_literal(v_cutts::text)')
     expect(sql).not.toContain("quote_literal((now() - interval '5 days')::text)")
     expect(sql).toContain('v_first := v_limit + v_excl + v_nonurl + v_slack;')
-    expect(sql).toContain('v_deep := v_limit + v_excl + v_nonurl + v_slack;')
+    // The deep page starts at the cursor: only the hidden and non-github rows PAST it count.
+    expect(sql).toContain('v_deep := v_limit + v_dhid + v_dnon + v_slack;')
+    expect(sql).not.toContain('v_deep := v_limit + v_excl')
     expect(sql).not.toContain('v_limit + v_defer + v_slack')
     expect(sql).not.toContain('v_first := v_limit + v_excl + v_slack;')
     // The non-github count is carried from its own DO block into the gate block, transaction-locally.
     expect(sql).toContain("PERFORM set_config('smi7325.nonurl', v_nonurl::text, true);")
     expect(sql).toContain("PERFORM set_config('smi7325.nonurl', '5001', true);")
+    // A carry that did not happen is an error, never a default that silently widens the bounds.
     expect(sql).toContain(
+      "IF nullif(current_setting('smi7325.nonurl', true), '') IS NULL THEN RAISE EXCEPTION 'P1 FAIL: the non-github count was not carried from $pn$'"
+    )
+    expect(sql).not.toContain(
       "v_nonurl bigint := coalesce(nullif(current_setting('smi7325.nonurl', true), '')::bigint, 5001);"
     )
+    expect(sql).toContain("v_nonurl := current_setting('smi7325.nonurl')::bigint;")
     expect(sql).toContain('rows the anti-join hides (recheck_excluded_count): %')
     expect(sql).toContain('first-page bound: %')
     expect(sql).toContain("v_first), ('deep-page'")
@@ -155,6 +162,34 @@ describe('prod plan check: the property assertions are present', () => {
     expect(sql).toContain('old non-github rows (capped): %')
     expect(sql).toContain('IF v_reads > v_bound THEN')
     expect(sql).not.toContain('v_reads > v_limit + v_slack')
+  })
+
+  it('the deep-page allowances are counted PAST the cursor, capped and time-boxed in $pn$; a bound too wide to discriminate FAILS', () => {
+    // Past the cursor, under the page's cutoff and predicate.
+    expect(sql).toContain(
+      "AND s.repo_url NOT ILIKE 'https://github.com/%' AND (s.last_seen_at, s.id) > (v_cs, v_ci) LIMIT 5001) capped;"
+    )
+    expect(sql).toContain('AND d.deferred_until > now() AND (s.last_seen_at, s.id) > (v_cs, v_ci);')
+    expect(sql).toContain("PERFORM set_config('smi7325.deep_nonurl', v_dnon::text, true);")
+    expect(sql).toContain("PERFORM set_config('smi7325.deep_hidden', v_dhid::text, true);")
+    // They are measured inside $pn$ (top-level 10 s), not in the gate block.
+    const pn = sql.slice(sql.indexOf('DO $pn$'), sql.indexOf('END $pn$'))
+    expect(pn).toContain('v_dnon')
+    expect(pn).toContain('v_dhid')
+    expect(sql.slice(sql.indexOf('DO $p1$'))).not.toContain(
+      'FROM public.skills s WHERE NOT s.quarantined AND s.last_seen_at < v_cutts AND s.repo_url NOT ILIKE'
+    )
+    // The discrimination check: a bound that reaches limit + 4999 admits a cursor applied as a Filter.
+    expect(sql).toContain(
+      "IF v_deep >= v_limit + 4999 THEN RAISE EXCEPTION 'P1 FAIL: deep-page bound % cannot distinguish a cursor applied as a Filter', v_deep;"
+    )
+    // The timeout fallback assumes the cap, which makes that check fail closed.
+    expect(sql).toContain("PERFORM set_config('smi7325.deep_nonurl', '5001', true);")
+    expect(sql).toContain("PERFORM set_config('smi7325.deep_hidden', '5001', true);")
+    // The cursor is computed once, carried, and checked before use.
+    expect(sql).toContain("PERFORM set_config('smi7325.cur_seen', v_seen::text, true);")
+    expect(sql).toContain('P1 FAIL: the deep-page cursor was not carried from $pc$')
+    expect(sql).toContain('P1 FAIL: the deep-page allowances were not carried from $pn$')
   })
 
   it('reports the old live non-github row count as a capped, time-boxed NOTICE (never a failure)', () => {

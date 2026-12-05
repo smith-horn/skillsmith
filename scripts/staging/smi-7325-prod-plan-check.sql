@@ -91,6 +91,28 @@ PREPARE ph_count (timestamptz) AS
     AND d.seen_at = s.last_seen_at
     AND d.deferred_until > now();
 
+-- The deep-page cursor: the 5,000th pass-1 candidate (5 pages in, the current per-run cap) on recheck's own
+-- cutoff, computed ONCE here because the deep-page allowances below are counted PAST it. Index-ordered OFFSET
+-- (SMI-7308 measured OFFSET 4000 fast); a slow or missing cursor is itself a FAIL, so it is not swallowed.
+-- It runs under the file-wide 60 s timeout and is carried to later blocks through transaction-local settings.
+DO $pc$
+DECLARE
+  v_seen timestamptz;
+  v_id   text;
+BEGIN
+  SELECT s.last_seen_at, s.id INTO v_seen, v_id
+    FROM public.skills s
+   WHERE NOT s.quarantined AND s.last_seen_at < now() - interval '5 days' AND s.repo_url ILIKE 'https://github.com/%'
+   ORDER BY s.last_seen_at, s.id
+  OFFSET 4999 LIMIT 1;
+  IF v_seen IS NULL THEN
+    RAISE EXCEPTION 'P1 FAIL: fewer than 5,000 pass-1 candidates, so the deep-page probe cannot run';
+  END IF;
+  PERFORM set_config('smi7325.cur_seen', v_seen::text, true);
+  PERFORM set_config('smi7325.cur_id', v_id, true);
+END
+$pc$;
+
 -- Diagnostic only (never a failure): old live rows that are NOT github.com rows. Recheck never refreshes them,
 -- so they pile up at the oldest end of the (last_seen_at, id) order and inflate first-page reads.
 -- Its own TOP-LEVEL statement with its own timeout: Postgres arms statement_timeout once per top-level
@@ -100,6 +122,11 @@ SET LOCAL statement_timeout = '10s';
 DO $pn$
 DECLARE
   v_nonurl bigint;
+  v_cutts  timestamptz := now() - interval '5 days';
+  v_cs     timestamptz := current_setting('smi7325.cur_seen')::timestamptz;
+  v_ci     text := current_setting('smi7325.cur_id');
+  v_dnon   bigint;
+  v_dhid   bigint;
 BEGIN
   SELECT count(*) INTO v_nonurl FROM (
     SELECT 1 FROM public.skills s
@@ -110,10 +137,33 @@ BEGIN
   -- Carried into the next DO block (a separate block cannot see this one's variables) through a
   -- transaction-local setting; set_config is not a write, so it is allowed in READ ONLY.
   PERFORM set_config('smi7325.nonurl', v_nonurl::text, true);
+
+  -- The deep-page allowances, counted PAST the cursor only, under the page's cutoff and predicate: a page that
+  -- starts at the cursor can only read rows after it, so allowing for rows before it would make the deep bound
+  -- so wide that a cursor applied as a Filter (which reads everything before the cursor) would pass.
+  -- Bounded in time here, at the top-level 10 s: the non-github count is LIMIT-capped (and a range scan of the
+  -- live partial index past the cursor); the hidden-row count drives from the small deferrals table.
+  SELECT count(*) INTO v_dnon FROM (
+    SELECT 1 FROM public.skills s
+     WHERE NOT s.quarantined AND s.last_seen_at < v_cutts AND s.repo_url NOT ILIKE 'https://github.com/%'
+       AND (s.last_seen_at, s.id) > (v_cs, v_ci)
+     LIMIT 5001) capped;
+  SELECT count(*) INTO v_dhid
+    FROM public.recheck_deferrals d
+    JOIN public.skills s ON s.id = d.skill_id
+   WHERE NOT s.quarantined AND s.last_seen_at < v_cutts AND s.repo_url ILIKE 'https://github.com/%'
+     AND d.seen_at = s.last_seen_at AND d.deferred_until > now()
+     AND (s.last_seen_at, s.id) > (v_cs, v_ci);
+  RAISE NOTICE 'P1 past the deep-page cursor: non-github rows (capped at 5001): %; rows hidden by active deferrals: %', v_dnon, v_dhid;
+  PERFORM set_config('smi7325.deep_nonurl', v_dnon::text, true);
+  PERFORM set_config('smi7325.deep_hidden', v_dhid::text, true);
 EXCEPTION WHEN query_canceled THEN
-  -- Unknown: assume the cap, so the allowance is generous rather than a false FAIL.
+  -- Unknown: assume the cap. The first page stays generous; the deep-page discrimination check below then
+  -- FAILS CLOSED (a bound this wide cannot tell a Filter cursor from an index condition), loudly.
   PERFORM set_config('smi7325.nonurl', '5001', true);
-  RAISE NOTICE 'P1 old live non-github row count skipped: it exceeded 10 s (assuming the 5001 cap)';
+  PERFORM set_config('smi7325.deep_nonurl', '5001', true);
+  PERFORM set_config('smi7325.deep_hidden', '5001', true);
+  RAISE NOTICE 'P1 old live non-github / deferral allowance counts skipped: they exceeded 10 s (assuming the 5001 cap)';
 END
 $pn$;
 SET LOCAL statement_timeout = '60s';
@@ -124,7 +174,9 @@ DECLARE
   v_slack  integer := 1000;
   v_defer  bigint;
   v_excl   integer;
-  v_nonurl bigint := coalesce(nullif(current_setting('smi7325.nonurl', true), '')::bigint, 5001);
+  v_nonurl bigint;
+  v_dnon   bigint;
+  v_dhid   bigint;
   v_first  numeric;
   v_deep   numeric;
   v_bound  numeric;
@@ -141,15 +193,24 @@ DECLARE
   t0       timestamptz;
   t1       timestamptz;
 BEGIN
-  -- Deep-page cursor: the 5,000th pass-1 candidate (5 pages in, the current per-run cap).
-  SELECT s.last_seen_at, s.id INTO v_seen, v_id
-    FROM public.skills s
-   WHERE NOT s.quarantined AND s.last_seen_at < v_cutts AND s.repo_url ILIKE 'https://github.com/%'
-   ORDER BY s.last_seen_at, s.id
-  OFFSET 4999 LIMIT 1;
-  IF v_seen IS NULL THEN
-    RAISE EXCEPTION 'P1 FAIL: fewer than 5,000 pass-1 candidates, so the deep-page probe cannot run';
+  -- Everything carried from the earlier blocks must be there. Both $pn$ paths always set the values, so a
+  -- missing one means the carry broke; assuming a default would silently widen the bounds, so fail instead.
+  IF nullif(current_setting('smi7325.nonurl', true), '') IS NULL THEN
+    RAISE EXCEPTION 'P1 FAIL: the non-github count was not carried from $pn$';
   END IF;
+  IF nullif(current_setting('smi7325.deep_nonurl', true), '') IS NULL
+     OR nullif(current_setting('smi7325.deep_hidden', true), '') IS NULL THEN
+    RAISE EXCEPTION 'P1 FAIL: the deep-page allowances were not carried from $pn$';
+  END IF;
+  IF nullif(current_setting('smi7325.cur_seen', true), '') IS NULL
+     OR nullif(current_setting('smi7325.cur_id', true), '') IS NULL THEN
+    RAISE EXCEPTION 'P1 FAIL: the deep-page cursor was not carried from $pc$';
+  END IF;
+  v_nonurl := current_setting('smi7325.nonurl')::bigint;
+  v_dnon := current_setting('smi7325.deep_nonurl')::bigint;
+  v_dhid := current_setting('smi7325.deep_hidden')::bigint;
+  v_seen := current_setting('smi7325.cur_seen')::timestamptz;
+  v_id := current_setting('smi7325.cur_id');
 
   -- First-page bound: the page, plus the EXACT rows the anti-join hides under the page predicate (each is read
   -- once and skipped: that is what public.recheck_excluded_count counts), plus slack. A deferral whose row has
@@ -164,12 +225,20 @@ BEGIN
   END IF;
   -- Old live NON-github rows are never refreshed by recheck, sit at the oldest end of the order, and are
   -- read once and filtered out by repo_url on every page that starts before them: they are allowance too.
-  -- Both pages get both allowances: the deep cursor skips earlier rows, but a deferral or a non-github row
-  -- past the cursor is read just the same.
+  -- The FIRST page starts at the beginning and gets every allowance. The DEEP page starts at the cursor, so it
+  -- gets only what lies PAST the cursor (counted above): that is what keeps its bound narrow enough to catch a
+  -- cursor applied as a Filter, which reads everything BEFORE the cursor.
   v_first := v_limit + v_excl + v_nonurl + v_slack;
-  v_deep := v_limit + v_excl + v_nonurl + v_slack;
-  RAISE NOTICE 'P1 active deferrals: %; rows the anti-join hides (recheck_excluded_count): %; old non-github rows (capped): %; first-page bound: %; deep-page bound: % (limit % + hidden + non-github + slack %)',
-    v_defer, v_excl, v_nonurl, v_first, v_deep, v_limit, v_slack;
+  v_deep := v_limit + v_dhid + v_dnon + v_slack;
+  RAISE NOTICE 'P1 active deferrals: %; rows the anti-join hides (recheck_excluded_count): %; old non-github rows (capped): %; first-page bound: %',
+    v_defer, v_excl, v_nonurl, v_first;
+  RAISE NOTICE 'P1 past the cursor: hidden rows: %; non-github rows (capped): %; deep-page bound: % (limit % + hidden + non-github + slack %)',
+    v_dhid, v_dnon, v_deep, v_limit, v_slack;
+  -- The cursor sits 4,999 rows in. A deep bound that reaches limit + 4,999 would admit a cursor applied as a
+  -- Filter (it reads those 4,999 earlier rows plus the page), so the page proves nothing: fail instead of passing.
+  IF v_deep >= v_limit + 4999 THEN
+    RAISE EXCEPTION 'P1 FAIL: deep-page bound % cannot distinguish a cursor applied as a Filter', v_deep;
+  END IF;
 
   FOR v_label, v_sql, v_bound IN
     SELECT * FROM (VALUES
