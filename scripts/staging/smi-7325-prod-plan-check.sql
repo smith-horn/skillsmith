@@ -12,8 +12,9 @@
 -- get: on staging the planner picked SMI-7308's single-column index plus an Incremental Sort (owner decision
 -- 2026-12-04: gate the stuck-row mode on this prod check instead). Run it after the migration and the out-of-band
 -- index are on prod, BEFORE RECHECK_STUCK_ROW_MODE leaves `off`, and run it AGAIN after the first `apply` run
--- (about 900 deferrals by then): the first-page bound grows with the active deferrals, so the same script
--- measures the anti-join cost with deferrals present without false-failing. On a FAIL, the response is
+-- (about 900 deferrals by then): the first-page bound adds the rows the deferrals actually hide
+-- (recheck_excluded_count), so the same script measures the anti-join cost with deferrals present without
+-- false-failing. On a FAIL, the response is
 -- RECHECK_STUCK_ROW_MODE=off (gh variable set RECHECK_STUCK_ROW_MODE --body off --repo smith-horn/skillsmith).
 --
 -- SAFETY: one transaction, BEGIN READ ONLY ... ROLLBACK. EXPLAIN ANALYZE executes only the two SELECT bodies; it
