@@ -485,15 +485,18 @@ describeDecrypted(MIGRATION, 'recheck_pass1_page cursor and the migration text p
     expect(rls).toBeGreaterThan(0)
     expect(code.indexOf('IF v_def IS NULL THEN')).toBeGreaterThan(rls)
     expect(code.indexOf('SELECT 1 FROM public.skills')).toBeGreaterThan(rls)
-    // The ONE allowed index build on skills: inside the empty-table branch, nowhere else. Assert the branch
-    // condition text around it, then remove exactly that statement and hold everything else to the old rule.
-    const guarded =
-      'IF v_def IS NULL THEN IF NOT EXISTS (SELECT 1 FROM public.skills) THEN CREATE INDEX idx_skills_live_last_seen_id ON public.skills USING btree (last_seen_at, id) WHERE (NOT quarantined); ELSE RAISE EXCEPTION'
-    expect(statements.split(guarded)).toHaveLength(2) // present exactly once, inside its guard
-    const rest = statements.replace(
-      'CREATE INDEX idx_skills_live_last_seen_id ON public.skills USING btree (last_seen_at, id) WHERE (NOT quarantined);',
-      ''
-    )
+    // The ONE allowed index build on skills: inside the empty-table branch, nowhere else, and only AFTER
+    // SHARE is held (PR #3333 gate: without the lock, a writer's uncommitted insert is invisible to the
+    // emptiness check and the build then runs over the rows it commits). NOWAIT, with a named error.
+    // Assert the whole sequence as one string, then remove exactly those two statements and hold
+    // everything else to the old rule.
+    const lockStmt = 'LOCK TABLE public.skills IN SHARE MODE NOWAIT;'
+    const buildStmt =
+      'CREATE INDEX idx_skills_live_last_seen_id ON public.skills USING btree (last_seen_at, id) WHERE (NOT quarantined);'
+    const guarded = `IF v_def IS NULL THEN BEGIN ${lockStmt} EXCEPTION WHEN lock_not_available THEN RAISE EXCEPTION ''; END; IF NOT EXISTS (SELECT 1 FROM public.skills) THEN ${buildStmt} ELSE RAISE EXCEPTION`
+    expect(statements.split(guarded)).toHaveLength(2) // present exactly once, in this order
+    expect(code).toContain('has an open writer, so it is not a fresh database')
+    const rest = statements.replace(buildStmt, '').replace(lockStmt, '')
     // Everything else: exactly one index-creating statement of any spelling (case, UNIQUE, schema-qualified
     // or not) and it is the one on the NEW deferrals table; and no dynamic SQL that could build another.
     expect(rest.match(/\bCREATE\s+(?:UNIQUE\s+)?INDEX\b/gi) ?? []).toHaveLength(1)
@@ -521,6 +524,12 @@ describeDecrypted(MIGRATION, 'recheck_pass1_page cursor and the migration text p
     expect(header).toContain('EMPTY public.skills')
     expect(header).toContain('NOT EXISTS (SELECT 1 FROM public.skills)')
     expect(header).toContain('the ONLY statement in this file that builds an index on skills')
+    // The missing-index lock is stated, with its measurement, and the old unconditional claim is gone.
+    expect(header).toContain('LOCK TABLE public.skills IN SHARE MODE NOWAIT, then')
+    expect(header).toContain('rolled-back transactions on a stand-in table')
+    expect(header).not.toContain(
+      "transaction's only lock on skills, since no other statement names skills"
+    )
     // Lock profile: the only lock on skills is ACCESS SHARE from the LANGUAGE sql bodies (measured on staging).
     expect(header).toContain('ACCESS SHARE')
     expect(header).toContain('Measured on staging 2026-12-04')
