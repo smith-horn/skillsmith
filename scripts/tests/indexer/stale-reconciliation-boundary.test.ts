@@ -38,13 +38,16 @@ import { makeRow } from './recheck.test-helpers.ts'
 // scripts/tests/indexer → repo root is three levels up.
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../../..')
 
-// quarantineSkillsBatch is invoked by reconcileStaleSkills after the SELECT.
-// Stub it so the test needs no real Supabase RPC surface.
-vi.mock('../../indexer/_shared/quarantine.ts', () => ({
-  quarantineSkillsBatch: vi.fn(async (_db: unknown, ids: string[]) => ({
-    quarantined: ids.length,
-    errors: 0,
+// quarantineSkillsReturning (SMI-7325) is invoked by reconcileStaleSkills after the SELECT.
+// Stub it so the test needs no real Supabase RPC surface: it reports every sent row as quarantined.
+vi.mock('../../indexer/_shared/quarantine-returning.ts', () => ({
+  quarantineSkillsReturning: vi.fn(async (_db: unknown, rows: Array<{ id: string }>) => ({
+    returned: rows.map((r) => ({ skill_id: r.id, before_reason: null })),
+    errors: [],
+    capped: 0,
   })),
+}))
+vi.mock('../../indexer/_shared/quarantine.ts', () => ({
   FINDING_STALE: {
     type: 'stale',
     severity: 'info',
@@ -198,6 +201,8 @@ function makeMockDb(allRows: (ReconcileRow | StaleQuarantinedRow)[]): MockHandle
     from() {
       return {
         select: () => makeSelectChain(),
+        // SMI-7325: the sweep writes one audit row for the rows it quarantined.
+        insert: () => Promise.resolve({ error: null }),
         update() {
           // eslint-disable-next-line @typescript-eslint/no-explicit-any -- test double
           const ch: any = {

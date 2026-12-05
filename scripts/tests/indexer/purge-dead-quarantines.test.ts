@@ -31,6 +31,7 @@ import {
   runPurge,
   parseLimitArg,
   parseExportArg,
+  applyDeadSetFilter,
   type DeadRow,
 } from '../../indexer/purge-dead-quarantines.ts'
 
@@ -451,5 +452,45 @@ describe('parseLimitArg / parseExportArg — a supplied-but-valueless or malform
 
   it('--export immediately followed by another flag throws instead of treating the flag name as a path', () => {
     expect(() => parseExportArg(['node', 'script', '--export', '--apply'])).toThrow(/no value/)
+  })
+})
+
+// SMI-7325 T17: the stale sweep's quarantines now carry an `op` key on their `stale` finding. The
+// purge's dead set is keyed on repo_url / quarantine_reason, never on the finding's shape, so a
+// finding that gained a key is neither newly selected nor newly missed.
+describe('purge dead-set predicate ignores the stale finding shape (T17)', () => {
+  it('filters on repo_url and quarantine_reason only: no reference to security_findings or the finding type', () => {
+    const calls: Array<[string, unknown[]]> = []
+    const rec: Record<string, (...a: unknown[]) => unknown> = {}
+    for (const m of ['eq', 'or']) {
+      rec[m] = (...a: unknown[]) => {
+        calls.push([m, a])
+        return rec
+      }
+    }
+    applyDeadSetFilter(rec)
+    // Presence: the recorder saw the real predicate (so the absence checks below can fail).
+    const orArg = String(calls.find(([m]) => m === 'or')?.[1][0])
+    expect(orArg).toContain('quarantine_reason.ilike.repository*')
+    expect(orArg).toContain('repo_url.is.null')
+    // Absence: nothing about findings.
+    const all = JSON.stringify(calls)
+    expect(all).not.toContain('security_findings')
+    expect(all).not.toContain('stale')
+  })
+
+  it('a row whose finding gained an `op` key exports and classifies exactly as before', async () => {
+    const withOp = makeRow({
+      id: 'op-row',
+      security_findings: [{ type: 'stale', severity: 'info', op: 'req-1' }],
+    })
+    const without = makeRow({
+      id: 'plain-row',
+      security_findings: [{ type: 'stale', severity: 'info' }],
+    })
+    expect(classifyCohort(withOp)).toBe(classifyCohort(without))
+    const csv = buildCsv([withOp, without]).csv
+    expect(csv).toContain('req-1') // the op survives into the export (the purge's undo record)
+    expect(buildCsv([withOp, without]).rowCount).toBe(2)
   })
 })

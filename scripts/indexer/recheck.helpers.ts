@@ -96,6 +96,17 @@ export function zeroCounters(killswitchEngaged: boolean): RecheckAuditCounters {
     deferred_cap: 0,
     // SMI-6020 (design §3.3.6): rows whose scan hit the multiline iteration ceiling.
     scan_incomplete: 0,
+    // SMI-7325
+    unreadable: 0,
+    unavailable: 0,
+    not_found_live: 0,
+    unparseable_live: 0,
+    deferred_written: 0,
+    deferred_excluded: 0,
+    deferral_writes_skipped_throttled: 0,
+    deferral_flush_errors: 0,
+    dup_rows: 0,
+    stuck_mode: 'off',
   }
 }
 
@@ -271,4 +282,87 @@ export async function loadPass3Candidates(
     throw new Error(`Failed to load PASS 3 sibling candidates (RPC): ${error.message}`)
   }
   return (data ?? []) as unknown as StaleQuarantinedRow[]
+}
+
+// ---------------------------------------------------------------------------
+// SMI-7325: pass-1 keyset paging with the deferral anti-join
+// ---------------------------------------------------------------------------
+
+/**
+ * Page pass 1 through `recheck_pass1_page` with a `(last_seen_at, id)` keyset cursor.
+ * OFFSET paging over a non-unique `last_seen_at` order skipped and repeated rows whenever
+ * a row moved between pages (50 live rows share one timestamp on prod); the keyset is
+ * strictly increasing, and the RPC hides rows with an active deferral for their CURRENT
+ * `last_seen_at`. Rows are still de-duplicated by id and counted in `dupRows` as a canary.
+ *
+ * `last_seen_at` is passed back exactly as the RPC returned it (microsecond precision):
+ * a `Date` round trip would truncate to milliseconds and re-select the previous row.
+ */
+export async function loadPass1Keyset(
+  db: SupabaseClient,
+  cutoff: string,
+  limit: number
+): Promise<{ rows: StaleQuarantinedRow[]; dupRows: number; stalled: boolean }> {
+  const rows: StaleQuarantinedRow[] = []
+  const seen = new Set<string>()
+  let dupRows = 0
+  let stalled = false
+  let afterSeen: string | null = null
+  let afterId: string | null = null
+  for (let page = 0; ; page++) {
+    const want = Math.min(PAGE_SIZE, limit - rows.length)
+    if (want <= 0) break
+    const { data, error } = await db.rpc('recheck_pass1_page', {
+      p_cutoff: cutoff,
+      p_after_seen: afterSeen,
+      p_after_id: afterId,
+      p_limit: want,
+    })
+    if (error) {
+      throw new Error(
+        `Failed to load recheck candidates (pass1-keyset, page ${page}): ${error.message}`
+      )
+    }
+    const batch = (data ?? []) as unknown as StaleQuarantinedRow[]
+    let added = 0
+    for (const r of batch) {
+      if (seen.has(r.id)) dupRows++
+      else {
+        seen.add(r.id)
+        rows.push(r)
+        added++
+      }
+    }
+    if (batch.length < want) break
+    // A full page of rows already seen, or a last row with no timestamp, means the cursor cannot advance:
+    // stop rather than loop forever, and say so (the caller marks the run partial).
+    const last = batch[batch.length - 1]
+    if (added === 0 || !last.last_seen_at) {
+      stalled = true
+      console.error(
+        `[recheck] pass1-keyset cursor stalled at page ${page} (${rows.length} rows loaded): stopping`
+      )
+      break
+    }
+    afterSeen = last.last_seen_at
+    afterId = last.id
+  }
+  return { rows: rows.slice(0, limit), dupRows, stalled }
+}
+
+/**
+ * How many pass-1 rows the deferral anti-join hid (`recheck_excluded_count`). Once per run.
+ * Never throws: a failure is logged and reported as `failed` so the run is marked partial.
+ */
+export async function countDeferredExcludedSafe(
+  db: SupabaseClient,
+  thresholdDays: number
+): Promise<{ count: number; failed: boolean }> {
+  const cutoff = new Date(Date.now() - thresholdDays * 86_400_000).toISOString()
+  const { data, error } = await db.rpc('recheck_excluded_count', { p_cutoff: cutoff })
+  if (error) {
+    console.error(`[recheck] recheck_excluded_count failed: ${error.message}`)
+    return { count: 0, failed: true }
+  }
+  return { count: typeof data === 'number' ? data : 0, failed: false }
 }

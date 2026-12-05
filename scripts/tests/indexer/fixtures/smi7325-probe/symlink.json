@@ -1,0 +1,8 @@
+{
+  "type": "symlink",
+  "target": "../../outside/dir/SKILL.md",
+  "name": "SKILL.md",
+  "path": "skills/example/SKILL.md",
+  "size": 26,
+  "sha": "0000000000000000000000000000000000000001"
+}

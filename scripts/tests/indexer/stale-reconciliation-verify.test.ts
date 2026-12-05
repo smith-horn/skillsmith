@@ -27,11 +27,9 @@ const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../../..')
 // routes on the repo name embedded in the Contents API URL, so fixtures pick
 // their verification outcome via their repo_url — no per-test mock mutation.
 
+// SMI-7325: the sweep quarantines through quarantine-returning.ts (REAL, not mocked: these tests
+// observe the RPC calls on the db double). Only the FINDING_STALE constant is stubbed here.
 vi.mock('../../indexer/_shared/quarantine.ts', () => ({
-  quarantineSkillsBatch: vi.fn(async (_db: unknown, ids: string[]) => ({
-    quarantined: ids.length,
-    errors: 0,
-  })),
   FINDING_STALE: {
     type: 'stale',
     severity: 'info',
@@ -51,6 +49,17 @@ vi.mock('../../indexer/_shared/skill-md-fetch.ts', async (importOriginal) => {
     fetchSkillMd: vi.fn(async (parsed: { apiUrl: string }) => {
       if (parsed.apiUrl.includes('/repos/acme/transient/')) {
         return { kind: 'transient' as const, status: 403 }
+      }
+      if (parsed.apiUrl.includes('/repos/acme/symlink/')) {
+        return {
+          kind: 'unreadable' as const,
+          reason: 'symlink' as const,
+          status: 200 as const,
+          detail: '../x',
+        }
+      }
+      if (parsed.apiUrl.includes('/repos/acme/legal/')) {
+        return { kind: 'unavailable' as const, status: 451 as const }
       }
       if (parsed.apiUrl.includes('/repos/acme/live-clean/')) {
         return { kind: 'content' as const, content: 'clean skill content' }
@@ -105,12 +114,13 @@ import {
   STALE_QUARANTINE_DISABLE_ENV,
   type StaleCandidateRow,
 } from '../../indexer/stale-reconciliation.ts'
-import { resolveMaintenanceStaleThreshold } from '../../indexer/maintenance-helpers.ts'
-import { quarantineSkillsBatch } from '../../indexer/_shared/quarantine.ts'
+import {
+  resolveMaintenanceStaleThreshold,
+  classifyMaintenanceResult,
+} from '../../indexer/maintenance-helpers.ts'
 import { buildGitHubHeaders } from '../../indexer/_shared/github-auth.ts'
 import { readUnlocked } from '../lib/git-crypt-lock.ts'
 
-const mockQuarantineBatch = vi.mocked(quarantineSkillsBatch)
 const mockBuildHeaders = vi.mocked(buildGitHubHeaders)
 
 // Fixtures + capture-mock DB
@@ -140,11 +150,44 @@ function makeDb(opts: {
   selectRows?: StaleCandidateRow[]
   selectError?: { message: string } | null
   updateData?: (c: UpdateCapture) => { data: unknown[] | null; error: { message: string } | null }
-}): { db: SupabaseClient; updates: UpdateCapture[]; selectCalls: number[] } {
+  /** SMI-7325: what quarantine_skills_returning returns. Default: every sent row, before_reason null. */
+  rpcResult?: (params: { p_rows: Array<{ id: string; seen_at: string }> }) => {
+    data: unknown
+    error: { message: string; code?: string } | null
+  }
+}): {
+  db: SupabaseClient
+  updates: UpdateCapture[]
+  selectCalls: number[]
+  rpcCalls: Array<[string, Record<string, unknown>]>
+  audits: Array<Record<string, unknown>>
+} {
   const updates: UpdateCapture[] = []
   const selectCalls: number[] = []
+  const rpcCalls: Array<[string, Record<string, unknown>]> = []
+  const audits: Array<Record<string, unknown>> = []
   const db = {
-    from() {
+    rpc(name: string, params: Record<string, unknown>) {
+      rpcCalls.push([name, params])
+      const p = params as { p_rows: Array<{ id: string; seen_at: string }> }
+      return Promise.resolve(
+        opts.rpcResult
+          ? opts.rpcResult(p)
+          : {
+              data: p.p_rows.map((r) => ({ skill_id: r.id, before_reason: null })),
+              error: null,
+            }
+      )
+    },
+    from(table?: string) {
+      if (table === 'audit_logs') {
+        return {
+          insert(payload: Record<string, unknown>) {
+            audits.push(payload)
+            return Promise.resolve({ error: null })
+          },
+        }
+      }
       return {
         select() {
           selectCalls.push(1)
@@ -177,7 +220,7 @@ function makeDb(opts: {
       }
     },
   }
-  return { db: db as unknown as SupabaseClient, updates, selectCalls }
+  return { db: db as unknown as SupabaseClient, updates, selectCalls, rpcCalls, audits }
 }
 
 afterEach(() => {
@@ -227,7 +270,7 @@ describe('reconcileStaleSkills — incident brake (SMI-5551 item 1)', () => {
     async (value) => {
       vi.stubEnv(STALE_QUARANTINE_DISABLE_ENV, value)
       const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
-      const { db, updates, selectCalls } = makeDb({ selectRows: [makeRow('r1', null)] })
+      const { db, updates, selectCalls, rpcCalls } = makeDb({ selectRows: [makeRow('r1', null)] })
 
       const result = await reconcileStaleSkills(db, 7)
 
@@ -241,7 +284,7 @@ describe('reconcileStaleSkills — incident brake (SMI-5551 item 1)', () => {
       })
       expect(selectCalls).toHaveLength(0) // no candidate query
       expect(updates).toHaveLength(0) // no writes
-      expect(mockQuarantineBatch).not.toHaveBeenCalled()
+      expect(rpcCalls).toHaveLength(0)
       expect(mockBuildHeaders).not.toHaveBeenCalled()
       expect(warn).toHaveBeenCalledWith(expect.stringContaining(STALE_QUARANTINE_DISABLE_ENV))
     }
@@ -288,7 +331,23 @@ describe('verifyAndReconcileStaleSkill — outcome routing (SMI-5551 item 2)', (
     )
     expect(outcome).toBe('transient')
     expect(updates).toHaveLength(0)
-    expect(mockQuarantineBatch).not.toHaveBeenCalled()
+  })
+
+  // SMI-7325: deterministic non-content answers are not proof of death. Same no-write skip a
+  // transient takes (the sweep's rule is unchanged); distinct outcomes so they are counted apart.
+  it.each([
+    ['symlink', 'unreadable'],
+    ['legal', 'unavailable'],
+  ])('%s answer → %s, row left completely untouched', async (repo, expected) => {
+    const { db, updates, rpcCalls } = makeDb({})
+    const outcome = await verifyAndReconcileStaleSkill(
+      db,
+      makeRow('x', `https://github.com/acme/${repo}`),
+      {}
+    )
+    expect(outcome).toBe(expected)
+    expect(updates).toHaveLength(0)
+    expect(rpcCalls).toHaveLength(0)
   })
 
   it('live + clean → live-refreshed: CAS heartbeat touch, never quarantined', async () => {
@@ -383,17 +442,27 @@ describe('reconcileStaleSkills — verification sweep routing (SMI-5551 item 2)'
       makeRow('evil', 'https://github.com/acme/malicious'),
       makeRow('unparseable', 'not-a-github-url'),
     ]
-    const { db, updates } = makeDb({ selectRows: rows })
+    const { db, updates, rpcCalls } = makeDb({ selectRows: rows })
 
     const result = await reconcileStaleSkills(db, 7)
 
-    // Terminal rows (404 + parse failure) went through the shared batch
-    // helper with the 'stale' reason — exactly as before, nothing else did.
-    expect(mockQuarantineBatch).toHaveBeenCalledTimes(1)
-    const [, ids, finding, reason] = mockQuarantineBatch.mock.calls[0]
-    expect(ids).toEqual(['dead-404', 'unparseable'])
-    expect((finding as { type: string }).type).toBe('stale')
-    expect(reason).toBe('stale')
+    // Terminal rows (404 + parse failure) went through the id-returning RPC with the
+    // 'stale' reason — exactly the rows the unchanged rule calls dead, nothing else did.
+    expect(rpcCalls).toHaveLength(1)
+    const [rpcName, rpcParams] = rpcCalls[0]
+    expect(rpcName).toBe('quarantine_skills_returning')
+    const sent = rpcParams as {
+      p_rows: Array<{ id: string; seen_at: string }>
+      p_reason: string
+      p_finding: { type: string; op: string }
+    }
+    expect(sent.p_rows.map((r) => r.id)).toEqual(['dead-404', 'unparseable'])
+    // seen_at is the row's last_seen_at exactly as loaded (the RPC's re-sighting guard).
+    expect(sent.p_rows.every((r) => r.seen_at === '2026-06-28T00:00:00.000Z')).toBe(true)
+    expect(sent.p_finding.type).toBe('stale')
+    expect(typeof sent.p_finding.op).toBe('string')
+    expect(sent.p_finding.op.length).toBeGreaterThan(0)
+    expect(sent.p_reason).toBe('stale')
 
     expect(result.staleQuarantined).toBe(2)
     expect(result.maliciousQuarantined).toBe(1)
@@ -418,11 +487,11 @@ describe('reconcileStaleSkills — verification sweep routing (SMI-5551 item 2)'
       makeRow('a', 'https://github.com/acme/live-clean'),
       makeRow('b', 'https://github.com/acme/live-clean'),
     ]
-    const { db } = makeDb({ selectRows: rows })
+    const { db, rpcCalls } = makeDb({ selectRows: rows })
 
     const result = await reconcileStaleSkills(db, 7)
 
-    expect(mockQuarantineBatch).not.toHaveBeenCalled()
+    expect(rpcCalls).toHaveLength(0)
     expect(result.staleQuarantined).toBe(0)
     expect(result.verifiedLive).toBe(2)
     expect(result.quarantinedIds).toEqual([])
@@ -441,7 +510,7 @@ describe('reconcileStaleSkills — verification sweep routing (SMI-5551 item 2)'
   it('fails safe when GitHub headers cannot be built: error recorded, ZERO quarantines', async () => {
     vi.spyOn(console, 'log').mockImplementation(() => undefined)
     mockBuildHeaders.mockRejectedValueOnce(new Error('no token'))
-    const { db, updates } = makeDb({
+    const { db, updates, rpcCalls } = makeDb({
       selectRows: [makeRow('dead-404', 'https://github.com/acme/gone')],
     })
 
@@ -449,19 +518,155 @@ describe('reconcileStaleSkills — verification sweep routing (SMI-5551 item 2)'
 
     expect(result.staleQuarantined).toBe(0)
     expect(result.errors.some((e) => e.includes('no token'))).toBe(true)
-    expect(mockQuarantineBatch).not.toHaveBeenCalled()
+    expect(rpcCalls).toHaveLength(0)
     expect(updates).toHaveLength(0)
   })
 
-  it('query error returns the zero-result shape (unchanged early-out)', async () => {
+  // T3 (SMI-7325 F1): a candidate-query failure used to return the bare zero result, so a sweep that
+  // timed out reported `success` (52 consecutive sweeps did). It must surface in `errors`, which is
+  // what maintenance classifies as 'partial'.
+  it('query error is surfaced in errors, and nothing is quarantined', async () => {
     const errSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined)
-    const { db } = makeDb({ selectError: { message: 'db down' } })
+    const { db, rpcCalls } = makeDb({ selectError: { message: 'db down' } })
 
     const result = await reconcileStaleSkills(db, 7)
 
     expect(result.staleQuarantined).toBe(0)
     expect(errSpy).toHaveBeenCalled()
-    expect(mockQuarantineBatch).not.toHaveBeenCalled()
+    expect(rpcCalls).toHaveLength(0)
+    expect(result.errors).toEqual(['Stale candidate query failed: db down'])
+    // The consumer's classification of that result: maintenance reports 'partial', not 'success'.
+    expect(classifyMaintenanceResult(result, 1000).auditResult).toBe('partial')
+  })
+
+  // T2 (SMI-7325 F6): `quarantinedIds = confirmedDeadIds.slice(0, quarantined)` named the first N
+  // input ids when the CAS skipped any row, so the wrong authors were notified. The notified ids
+  // are exactly the ids the RPC returned.
+  it('notifies exactly the ids the RPC returned, not a prefix of the input', async () => {
+    const log = vi.spyOn(console, 'log').mockImplementation(() => undefined)
+    const rows = ['a', 'b', 'c'].map((id) => makeRow(id, 'https://github.com/acme/gone'))
+    const { db, rpcCalls, audits } = makeDb({
+      selectRows: rows,
+      // the RPC skipped a and c (already quarantined / re-sighted): only b changed
+      rpcResult: () => ({ data: [{ skill_id: 'b', before_reason: 'old-reason' }], error: null }),
+    })
+
+    const result = await reconcileStaleSkills(db, 7)
+
+    expect(rpcCalls).toHaveLength(1) // presence: the RPC path ran
+    expect((rpcCalls[0][1] as { p_rows: unknown[] }).p_rows).toHaveLength(3)
+    expect(result.quarantinedIds).toEqual(['b'])
+    expect(result.staleQuarantined).toBe(1)
+    // excluded = input - returned is logged, and the audit row carries the before-image.
+    const summary = log.mock.calls.map((c) => String(c[0])).find((l) => l.includes('returned_ids='))
+    expect(summary).toContain('returned_ids=1 excluded=2')
+    expect(audits).toHaveLength(1)
+    const meta = audits[0].metadata as Record<string, unknown>
+    expect(meta.returned).toEqual([{ skill_id: 'b', before_reason: 'old-reason' }])
+    expect(meta.excluded).toBe(2)
+    expect(typeof meta.op).toBe('string')
+  })
+
+  // SMI-7325 plan section 5: the finding's `op` is the run's request id, so the finding on each
+  // skill, the audit row and the rollback are keyed by the same id.
+  it('uses the supplied request id as the finding op and on the audit row', async () => {
+    vi.spyOn(console, 'log').mockImplementation(() => undefined)
+    const rows = [makeRow('a', 'https://github.com/acme/gone')]
+    const { db, rpcCalls, audits } = makeDb({ selectRows: rows })
+
+    await reconcileStaleSkills(db, 7, 'req-xyz')
+
+    expect((rpcCalls[0][1] as { p_finding: { op: string } }).p_finding.op).toBe('req-xyz')
+    expect((audits[0].metadata as { op: string }).op).toBe('req-xyz')
+  })
+
+  it('a caller with no request id gets a generated op, which is logged', async () => {
+    const log = vi.spyOn(console, 'log').mockImplementation(() => undefined)
+    const rows = [makeRow('a', 'https://github.com/acme/gone')]
+    const { db, rpcCalls } = makeDb({ selectRows: rows })
+
+    await reconcileStaleSkills(db, 7)
+
+    const op = (rpcCalls[0][1] as { p_finding: { op: string } }).p_finding.op
+    expect(op.length).toBeGreaterThan(0)
+    const lines = log.mock.calls.map((c) => String(c[0]))
+    expect(lines).toContain(`[StaleDetection] no request id supplied; op=${op}`)
+  })
+
+  it('the summary line reports capped alongside returned_ids and excluded', async () => {
+    const log = vi.spyOn(console, 'log').mockImplementation(() => undefined)
+    const rows = [makeRow('a', 'https://github.com/acme/gone')]
+    const { db } = makeDb({ selectRows: rows })
+
+    await reconcileStaleSkills(db, 7, 'req-xyz')
+
+    const summary = log.mock.calls.map((c) => String(c[0])).find((l) => l.includes('returned_ids='))
+    expect(summary).toContain('returned_ids=1 excluded=0 capped=0')
+  })
+
+  // T18 (SMI-7325 R3-11): an RPC error quarantines and notifies nothing, with NO fallback to
+  // direct row updates (the old helper fell back, which also named the wrong ids).
+  it('an RPC error: one errors entry, no skills update, no ids to notify, no audit row', async () => {
+    vi.spyOn(console, 'log').mockImplementation(() => undefined)
+    vi.spyOn(console, 'error').mockImplementation(() => undefined)
+    const rows = [makeRow('dead-404', 'https://github.com/acme/gone')]
+    const { db, updates, rpcCalls, audits } = makeDb({
+      selectRows: rows,
+      rpcResult: () => ({ data: null, error: { message: 'function does not exist' } }),
+    })
+
+    const result = await reconcileStaleSkills(db, 7)
+
+    expect(rpcCalls).toHaveLength(1) // presence: the RPC was attempted
+    expect(result.errors).toHaveLength(1)
+    expect(result.errors[0]).toContain('function does not exist')
+    expect(result.quarantinedIds).toEqual([])
+    expect(result.staleQuarantined).toBe(0)
+    expect(updates).toHaveLength(0) // no direct-update fallback
+    expect(audits).toHaveLength(0)
+  })
+
+  // SMI-7325: the migration is not applied. The sweep fails closed and loud: one specific error, no
+  // direct-update fallback, no ids to notify, and maintenance classifies the run 'partial'.
+  it('a missing quarantine_skills_returning: specific error, no fallback, run is partial', async () => {
+    vi.spyOn(console, 'log').mockImplementation(() => undefined)
+    vi.spyOn(console, 'error').mockImplementation(() => undefined)
+    const { db, updates, rpcCalls } = makeDb({
+      selectRows: [makeRow('dead-404', 'https://github.com/acme/gone')],
+      rpcResult: () => ({
+        data: null,
+        error: { code: 'PGRST202', message: 'Could not find the function' },
+      }),
+    })
+
+    const result = await reconcileStaleSkills(db, 7, 'req-1')
+
+    expect(rpcCalls).toHaveLength(1) // presence: the RPC was attempted
+    expect(result.errors).toHaveLength(1)
+    expect(result.errors[0]).toContain(
+      'quarantine_skills_returning missing: apply migration 20261204000000 first'
+    )
+    expect(result.errors[0]).toContain('PGRST202: Could not find the function')
+    expect(updates).toHaveLength(0)
+    expect(result.quarantinedIds).toEqual([])
+    expect(classifyMaintenanceResult(result, 1000).auditResult).toBe('partial')
+  })
+
+  it('counts unreadable and unavailable rows as transient-skipped, with no write', async () => {
+    vi.spyOn(console, 'log').mockImplementation(() => undefined)
+    const rows = [
+      makeRow('s1', 'https://github.com/acme/symlink'),
+      makeRow('l1', 'https://github.com/acme/legal'),
+      makeRow('t1', 'https://github.com/acme/transient'),
+    ]
+    const { db, updates, rpcCalls } = makeDb({ selectRows: rows })
+
+    const result = await reconcileStaleSkills(db, 7)
+
+    expect(result.transientSkipped).toBe(3)
+    expect(updates).toHaveLength(0)
+    expect(rpcCalls).toHaveLength(0)
+    expect(result.quarantinedIds).toEqual([])
   })
 })
 
@@ -484,10 +689,17 @@ describe('SMI-5551 twin alignment — Deno sources carry the same three items', 
       expect(src).toContain("fetched.kind === 'transient'")
       expect(src).toContain('verifyAndReconcileStaleSkill')
       expect(src).toContain('export function resolveStaleThresholdDays')
-      // The shared batch helper is fed ONLY the directly-verified dead set.
+      // SMI-7325: the id-returning RPC is fed ONLY the directly-verified dead set, the candidate
+      // query failure is surfaced, and the unreadable/unavailable kinds take the no-write skip.
       expect(src.replace(/\s+/g, ' ')).toContain(
-        'quarantineSkillsBatch( supabase, confirmedDeadIds,'
+        'quarantineSkillsReturning( supabase, confirmedDead,'
       )
+      expect(src).toContain('Stale candidate query failed')
+      expect(src).toContain('capped=${capped}')
+      expect(src).toContain('const op = requestId ?? crypto.randomUUID()')
+      expect(src).toContain("fetched.kind === 'unreadable'")
+      expect(src).toContain("fetched.kind === 'unavailable'")
+      expect(src).not.toContain('quarantineSkillsBatch')
     }
   )
 
@@ -498,6 +710,8 @@ describe('SMI-5551 twin alignment — Deno sources carry the same three items', 
       expect(src).toContain('export function parseSkillMdUrl')
       expect(src).toContain("kind: 'transient'")
       expect(src).toContain("kind: 'not-found'")
+      expect(src).toContain("kind: 'unreadable'")
+      expect(src).toContain("kind: 'unavailable'")
     }
   )
 

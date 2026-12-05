@@ -145,6 +145,10 @@ const PINNED_SHAPE4_UNGATED_GUARD = [
   // blast-radius scripts above — a guarded direct entry point that reads the
   // population and reports, and never writes through an indexer writer.
   'smi6441-blast-radius.ts',
+  // SMI-7325: read-only re-check of stale quarantines. It reads a snapshot file, opens no
+  // database connection, calls GitHub through `gh`, and writes only its own output and
+  // checkpoint files; it never touches `skills`.
+  'recheck-stale-quarantines-audit.ts',
   'smi5879-dispose-terminal.ts',
 ].sort()
 

@@ -119,7 +119,16 @@ describe('runStaleReconciliationPhase — backfillMode=false (normal path)', () 
 
     await runStaleReconciliationPhase(noop, 14, true, false)
 
-    expect(mockReconcileStaleSkills).toHaveBeenCalledWith(noop, 14)
+    expect(mockReconcileStaleSkills).toHaveBeenCalledWith(noop, 14, undefined)
+  })
+
+  // SMI-7325: the run's request id becomes the sweep's finding `op`.
+  it('threads the run request id through to reconcileStaleSkills', async () => {
+    mockReconcileStaleSkills.mockResolvedValueOnce(staleResult())
+
+    await runStaleReconciliationPhase(noop, 14, true, false, 'req-123')
+
+    expect(mockReconcileStaleSkills).toHaveBeenCalledWith(noop, 14, 'req-123')
   })
 
   it('forwards staleQuarantined count from reconcileStaleSkills', async () => {
@@ -193,6 +202,6 @@ describe('runStaleReconciliationPhase — backfillMode=false (normal path)', () 
 
     await runStaleReconciliationPhase(noop, undefined, true, false)
 
-    expect(mockReconcileStaleSkills).toHaveBeenCalledWith(noop, 30)
+    expect(mockReconcileStaleSkills).toHaveBeenCalledWith(noop, 30, undefined)
   })
 })

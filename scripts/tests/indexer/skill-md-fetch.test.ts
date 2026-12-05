@@ -10,6 +10,7 @@
 
 import { describe, it, expect, vi, afterEach } from 'vitest'
 import { fetchSkillMd, type ParsedSkillUrl } from '../../indexer/_shared/skill-md-fetch.ts'
+import { defineDeterministicKindCases } from './skill-md-fetch.cases.ts'
 
 const parsed: ParsedSkillUrl = {
   owner: 'acme',
@@ -76,3 +77,6 @@ describe('fetchSkillMd', () => {
     expect(spy).toHaveBeenCalledTimes(2)
   }, 10000)
 })
+
+// SMI-7325 T1: deterministic outcomes (shared cases; the Deno twin runs the same list).
+defineDeterministicKindCases(fetchSkillMd)

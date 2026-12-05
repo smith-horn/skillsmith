@@ -105,6 +105,26 @@ export interface RecheckAuditCounters {
    *  iteration ceiling (a scan-integrity gap). Counted separately from
    *  fetch_error so it can never inflate fetch_error_rate / trip the throttle. */
   scan_incomplete: number
+  /** SMI-7325: rows whose path is a symlink/submodule/directory/too-large file. Never counted in fetch_error. */
+  unreadable: number
+  /** SMI-7325: rows GitHub answered 451 for. Never counted in fetch_error. */
+  unavailable: number
+  /** SMI-7325: LIVE rows (pass 1) whose SKILL.md returned 404. Deferred, never quarantined. */
+  not_found_live: number
+  /** SMI-7325: LIVE rows whose repo_url could not be parsed. Deferred, never quarantined. */
+  unparseable_live: number
+  /** SMI-7325: deferral rows written by `recheck_record_deferrals` this run (0 in shadow/off). */
+  deferred_written: number
+  /** SMI-7325: pass-1 rows the deferral anti-join hid from this run's candidate list. */
+  deferred_excluded: number
+  /** SMI-7325: transient deferrals dropped because the run was throttled (fetch_error_rate > 0.1). */
+  deferral_writes_skipped_throttled: number
+  /** SMI-7325: deferral RPC calls that failed (record or clear). */
+  deferral_flush_errors: number
+  /** SMI-7325: candidate rows the keyset loader saw twice (a canary; expected 0). */
+  dup_rows: number
+  /** SMI-7325: RECHECK_STUCK_ROW_MODE this run executed under. */
+  stuck_mode: 'off' | 'shadow' | 'apply'
 }
 
 /**

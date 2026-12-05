@@ -1,0 +1,4 @@
+{
+  "message": "This API returns blobs up to 1 MB in size. The requested blob is too large to fetch via the API.",
+  "errors": [{ "resource": "Blob", "field": "data", "code": "too_large" }]
+}

@@ -5,6 +5,7 @@
  *   - isSiblingFinding (H4 predicate): filePath != null && !== ''
  *   - getRecheckMaxSiblingClears (C2): default + env override + clamp
  *   - loadPass3Candidates (H1): RPC call, row mapping, empty result, error propagation
+ *   - loadPass1Keyset / countDeferredExcludedSafe (SMI-7325 T9): keyset paging over a non-unique order
  */
 
 import { describe, it, expect, vi, afterEach } from 'vitest'
@@ -13,6 +14,8 @@ import {
   isSiblingQuarantineRow,
   getRecheckMaxSiblingClears,
   loadPass3Candidates,
+  loadPass1Keyset,
+  countDeferredExcludedSafe,
 } from '../../indexer/recheck.helpers.ts'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import type { StaleQuarantinedRow } from '../../indexer/revalidate-stale-quarantines.ts'
@@ -215,5 +218,110 @@ describe('loadPass3Candidates — H1 DB-predicate RPC', () => {
     const db = { rpc: rpcMock } as unknown as SupabaseClient
     const result = await loadPass3Candidates(db, cutoff, 10)
     expect(result).toHaveLength(0)
+  })
+})
+
+// ---------------------------------------------------------------------------
+// SMI-7325 T9: loadPass1Keyset pages by (last_seen_at, id), not by OFFSET
+// ---------------------------------------------------------------------------
+
+/**
+ * A `recheck_pass1_page` double with the SQL's keyset semantics:
+ * `(s.last_seen_at, s.id) > (p_after_seen, p_after_id)`, ordered by the same key, page size
+ * `least(p_limit, 1000)`. A NULL id with an equal timestamp compares as unknown (excluded), exactly
+ * like the row-wise comparison in SQL. `onPage` runs after each served page so a test can move rows
+ * between pages the way a concurrent run does.
+ */
+function makeKeysetDb(
+  live: Map<string, string>,
+  onPage: (pageIndex: number) => void
+): { db: SupabaseClient; pages: number } {
+  const handle = { db: null as unknown as SupabaseClient, pages: 0 }
+  handle.db = {
+    rpc: vi.fn(async (name: string, p: Record<string, unknown>) => {
+      expect(name).toBe('recheck_pass1_page')
+      const seen = p.p_after_seen as string | null
+      const afterId = p.p_after_id as string | null
+      const rows = [...live.entries()]
+        .map(([id, ts]) => ({ id, last_seen_at: ts, quarantined: false }))
+        .filter((r) => {
+          if (seen === null) return true
+          if (r.last_seen_at !== seen) return r.last_seen_at > seen
+          return r.id > (afterId ?? '') // COALESCE(p_after_id, '') in the SQL
+        })
+        .sort((a, b) => {
+          if (a.last_seen_at !== b.last_seen_at) return a.last_seen_at < b.last_seen_at ? -1 : 1
+          return a.id < b.id ? -1 : 1
+        })
+        .slice(0, Math.min(Number(p.p_limit), 1000))
+      const idx = handle.pages++
+      onPage(idx)
+      return { data: rows, error: null }
+    }),
+  } as unknown as SupabaseClient
+  return handle
+}
+
+describe('loadPass1Keyset (T9)', () => {
+  const TS = '2026-01-01T00:00:00.123456+00:00'
+  const ids = Array.from({ length: 2500 }, (_, i) => `row${String(i).padStart(4, '0')}`)
+
+  it('2,500 rows on ONE timestamp, pages of 1,000, a row touched and a row removed between pages: no duplicate, nothing missed', async () => {
+    const live = new Map(ids.map((id) => [id, TS]))
+    const h = makeKeysetDb(live, (pageIndex) => {
+      if (pageIndex === 0) {
+        live.delete('row1500') // touched by a concurrent run: no longer older than the cutoff
+        live.delete('row2000') // removed
+      }
+    })
+    const { rows, dupRows } = await loadPass1Keyset(h.db, '2026-02-01T00:00:00Z', 5000)
+
+    const got = rows.map((r) => r.id)
+    expect(h.pages).toBe(3) // presence: it really paged (1000 + 1000 + 498)
+    expect(new Set(got).size).toBe(got.length) // no duplicate
+    expect(dupRows).toBe(0)
+    // nothing missed: every row served before the change, or still live after it, is returned
+    const expected = ids.filter((id) => id !== 'row1500' && id !== 'row2000')
+    expect(got).toEqual(expected)
+  })
+
+  it('stops at the cap without a further call', async () => {
+    const live = new Map(ids.map((id) => [id, TS]))
+    const h = makeKeysetDb(live, () => undefined)
+    const { rows } = await loadPass1Keyset(h.db, '2026-02-01T00:00:00Z', 1000)
+    expect(rows).toHaveLength(1000)
+    expect(h.pages).toBe(1)
+  })
+
+  it('passes the cursor back with the timestamp exactly as the RPC returned it', async () => {
+    const live = new Map(ids.slice(0, 1500).map((id) => [id, TS]))
+    const h = makeKeysetDb(live, () => undefined)
+    await loadPass1Keyset(h.db, '2026-02-01T00:00:00Z', 5000)
+    const second = vi.mocked(h.db.rpc).mock.calls[1][1] as Record<string, unknown>
+    expect(second.p_after_seen).toBe(TS) // microseconds intact: a Date round trip would truncate
+    expect(second.p_after_id).toBe('row0999')
+  })
+
+  it('throws on an RPC error, naming the page', async () => {
+    const db = {
+      rpc: vi.fn().mockResolvedValue({ data: null, error: { message: 'canceling statement' } }),
+    } as unknown as SupabaseClient
+    await expect(loadPass1Keyset(db, '2026-02-01T00:00:00Z', 10)).rejects.toThrow(
+      'pass1-keyset, page 0): canceling statement'
+    )
+  })
+})
+
+describe('countDeferredExcludedSafe', () => {
+  it('returns the count, and reports a failure instead of throwing', async () => {
+    const ok = {
+      rpc: vi.fn().mockResolvedValue({ data: 7, error: null }),
+    } as unknown as SupabaseClient
+    expect(await countDeferredExcludedSafe(ok, 5)).toEqual({ count: 7, failed: false })
+    vi.spyOn(console, 'error').mockImplementation(() => undefined)
+    const bad = {
+      rpc: vi.fn().mockResolvedValue({ data: null, error: { message: 'nope' } }),
+    } as unknown as SupabaseClient
+    expect(await countDeferredExcludedSafe(bad, 5)).toEqual({ count: 0, failed: true })
   })
 })

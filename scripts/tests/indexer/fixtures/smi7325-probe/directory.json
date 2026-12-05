@@ -1,0 +1,4 @@
+[
+  { "type": "file", "name": "README.md", "path": "skills/example/SKILL.md/README.md", "size": 10 },
+  { "type": "dir", "name": "nested", "path": "skills/example/SKILL.md/nested", "size": 0 }
+]
