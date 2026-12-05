@@ -493,9 +493,16 @@ describeDecrypted(MIGRATION, 'recheck_pass1_page cursor and the migration text p
     const lockStmt = 'LOCK TABLE public.skills IN SHARE MODE NOWAIT;'
     const buildStmt =
       'CREATE INDEX idx_skills_live_last_seen_id ON public.skills USING btree (last_seen_at, id) WHERE (NOT quarantined);'
-    const guarded = `IF v_def IS NULL THEN BEGIN ${lockStmt} EXCEPTION WHEN lock_not_available THEN RAISE EXCEPTION ''; END; IF NOT EXISTS (SELECT 1 FROM public.skills) THEN ${buildStmt} ELSE RAISE EXCEPTION`
+    // First, the branch refuses unless it runs at READ COMMITTED: only then does the emptiness check take
+    // a snapshot after the lock (literals are blanked in `statements`, so the setting is pinned on `code`).
+    const isoGuard =
+      "IF current_setting('') <> '' THEN RAISE EXCEPTION '', current_setting(''); END IF;"
+    const guarded = `IF v_def IS NULL THEN ${isoGuard} BEGIN ${lockStmt} EXCEPTION WHEN lock_not_available THEN RAISE EXCEPTION ''; END; IF NOT EXISTS (SELECT 1 FROM public.skills) THEN ${buildStmt} ELSE RAISE EXCEPTION`
     expect(statements.split(guarded)).toHaveLength(2) // present exactly once, in this order
-    expect(code).toContain('has an open writer, so it is not a fresh database')
+    expect(code).toContain(
+      "IF current_setting('transaction_isolation') <> 'read committed' THEN RAISE EXCEPTION"
+    )
+    expect(code).toContain('public.skills is locked by another session (usually an open writer')
     const rest = statements.replace(buildStmt, '').replace(lockStmt, '')
     // Everything else: exactly one index-creating statement of any spelling (case, UNIQUE, schema-qualified
     // or not) and it is the one on the NEW deferrals table; and no dynamic SQL that could build another.
@@ -507,13 +514,13 @@ describeDecrypted(MIGRATION, 'recheck_pass1_page cursor and the migration text p
     // The property, not just index statements: NO other DDL names skills. ALTER TABLE ... ADD
     // CONSTRAINT ... UNIQUE would build an index under a heavier lock.
     expect(rest).not.toMatch(
-      /\b(?:ALTER\s+TABLE|CREATE\s+(?:UNIQUE\s+)?INDEX|DROP|LOCK\s+TABLE|CLUSTER|REINDEX|TRUNCATE|VACUUM)\b[^;]*?\bskills\b/i
+      /\b(?:ALTER\s+TABLE|CREATE\s+(?:UNIQUE\s+)?INDEX|DROP|LOCK(?:\s+TABLE)?|CLUSTER|REINDEX|TRUNCATE|VACUUM)\b[^;]*?\bskills\b/i
     )
     // Presence pair: the scan does see DDL (the deferrals table's own CREATE TABLE and index).
     expect(statements).toMatch(/\bCREATE\s+TABLE\b[^;]*\brecheck_deferrals\b/i)
   })
 
-  it('the migration header states its one lock on skills as measured, and the in-band path never creates the index', () => {
+  it('the migration header states its locks on skills as measured, and the in-band path never creates the index', () => {
     const header = readText(MIGRATION)
       .split('\n')
       .filter((l) => l.startsWith('--'))
@@ -530,7 +537,8 @@ describeDecrypted(MIGRATION, 'recheck_pass1_page cursor and the migration text p
     expect(header).not.toContain(
       "transaction's only lock on skills, since no other statement names skills"
     )
-    // Lock profile: the only lock on skills is ACCESS SHARE from the LANGUAGE sql bodies (measured on staging).
+    // Lock profile where the index exists: the only lock on skills is ACCESS SHARE from the LANGUAGE sql
+    // bodies (measured on staging). The missing-index branch adds SHARE, pinned above.
     expect(header).toContain('ACCESS SHARE')
     expect(header).toContain('Measured on staging 2026-12-04')
     expect(header).not.toContain('Nothing in this transaction locks public.skills')
