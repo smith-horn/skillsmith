@@ -172,6 +172,10 @@ describe('dispatchable workflow holds no issue write (SMI-7298)', () => {
     }
   })
 
+  it('references no secrets, so no credential can reach branch code', () => {
+    expect(workflowSrc).not.toMatch(/\$\{\{\s*secrets\./)
+  })
+
   it('checks out without persisting credentials', () => {
     const checkout = Object.values(wf.jobs)
       .flatMap((j) => j.steps ?? [])
@@ -207,11 +211,15 @@ describe('post-merge-verify-report.yml reports only failed pushes to main (SMI-7
     const cond = report.jobs.report.if ?? ''
     expect(cond, 'an OR could bypass the guard').not.toContain('||')
     const clauses = cond.split('&&').map((c) => c.trim())
-    expect(clauses).toContain("github.event.workflow_run.conclusion == 'failure'")
-    expect(clauses).toContain("github.event.workflow_run.event == 'push'")
-    expect(clauses).toContain("github.event.workflow_run.head_branch == 'main'")
-    expect(clauses).toContain(
-      'github.event.workflow_run.head_repository.full_name == github.repository'
+    // Exact set: an extra conjunct (say, run_attempt == 1) would silently
+    // drop reports, so nothing beyond these four is allowed.
+    expect([...clauses].sort()).toEqual(
+      [
+        `contains(fromJSON('["failure","timed_out"]'), github.event.workflow_run.conclusion)`,
+        "github.event.workflow_run.event == 'push'",
+        "github.event.workflow_run.head_branch == 'main'",
+        'github.event.workflow_run.head_repository.full_name == github.repository',
+      ].sort()
     )
   })
 
@@ -229,6 +237,33 @@ describe('post-merge-verify-report.yml reports only failed pushes to main (SMI-7
   it('never interpolates event data into a script', () => {
     for (const step of report.jobs.report.steps ?? []) {
       expect(step.run ?? '', `step "${step.name}"`).not.toMatch(/\$\{\{\s*github\.event/)
+    }
+  })
+
+  it('can write issues, and every gh step gets the token and the repository', () => {
+    expect(grantsIssueWrite(report.permissions), 'workflow-level issues: write').toBe(true)
+    const ghSteps = (report.jobs.report.steps ?? []).filter((s) => /\bgh\s/.test(s.run ?? ''))
+    expect(ghSteps.length).toBeGreaterThan(0)
+    for (const step of ghSteps) {
+      const env = (step as WfStep & { env?: Record<string, string> }).env ?? {}
+      expect(env.GH_TOKEN, `step "${step.name}" GH_TOKEN`).toBe('${{ secrets.GITHUB_TOKEN }}')
+      expect(env.GH_REPO, `step "${step.name}" GH_REPO`).toBe('${{ github.repository }}')
+    }
+  })
+
+  it('env values come only from an allowlist of expressions', () => {
+    const allowed = new Set([
+      '${{ secrets.GITHUB_TOKEN }}',
+      '${{ github.repository }}',
+      '${{ github.event.workflow_run.html_url }}',
+      '${{ github.event.workflow_run.head_sha }}',
+      '${{ github.event.workflow_run.actor.login }}',
+    ])
+    for (const step of report.jobs.report.steps ?? []) {
+      const env = (step as WfStep & { env?: Record<string, string> }).env ?? {}
+      for (const [k, v] of Object.entries(env)) {
+        expect(allowed.has(String(v)), `step "${step.name}" env ${k}=${v}`).toBe(true)
+      }
     }
   })
 
