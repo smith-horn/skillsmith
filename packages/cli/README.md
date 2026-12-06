@@ -8,7 +8,7 @@ Part of Skillsmith: a registry for sharing, scanning, and tracking agent skills 
 
 ## Contents
 
-- [What's New](#whats-new-in-v0817)
+- [What's New](#whats-new-in-v0818)
 - [Installation](#installation)
 - [Commands](#commands)
   - [inventory](#inventory)
@@ -16,7 +16,7 @@ Part of Skillsmith: a registry for sharing, scanning, and tracking agent skills 
 - [Examples](#examples)
 - [Privacy & Data Handling](#privacy--data-handling)
 
-## What's New in v0.8.17
+## What's New in v0.8.18
 
 - **The CLI ships the native SQLite driver:** `better-sqlite3` 13.0.3, prebuilt for darwin, linux, linuxmusl and win32 on x64 and arm64. Before, every CLI install ran on the WASM driver, whose saves could lose the MCP server's writes and corrupt the shared database (SMI-7260).
 - **A read-only fallback that names the right fix:** where the native driver still can't load (optional dependencies skipped, an unsupported platform, Linux with glibc older than 2.34, or a damaged binary), the CLI reads your skills but can't save, and says what fixes your install.

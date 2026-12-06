@@ -4,6 +4,10 @@ All notable changes to `@skillsmith/cli` are documented here.
 
 ## [Unreleased]
 
+## v0.8.18
+
+- **Chore**: SMI-7315 -- @inquirer/prompts 8.7.4 for the CLI (Phase 3, 2 of 2) (#3324)
+
 ## v0.8.17
 
 - **Fixed**: SMI-7271 -- (#3290 retro) the read-only notice and the write refusal on the WASM
