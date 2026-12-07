@@ -177,10 +177,13 @@ const TIER_PATTERNS: Record<Tier, string[]> = {
 // Files that always require full CI regardless of tier.
 // post-merge-verify.yml is included so edits to it force the `code` tier and
 // run the required `Test (root)` job, which exercises the workflow's own
-// native-module-rebuild guard test (SMI-5547).
+// native-module-rebuild guard test (SMI-5547). post-merge-verify-report.yml is
+// included for the same reason: the structural tests that pin its issue-write
+// boundary live in that same `Test (root)` job (SMI-7298).
 const ALWAYS_FULL_CI: string[] = [
   '.github/workflows/ci.yml',
   '.github/workflows/post-merge-verify.yml',
+  '.github/workflows/post-merge-verify-report.yml',
   'Dockerfile',
   'package-lock.json',
 ]

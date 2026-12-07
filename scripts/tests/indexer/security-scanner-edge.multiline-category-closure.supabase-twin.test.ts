@@ -18,7 +18,6 @@
  * @module scripts/tests/indexer/security-scanner-edge.multiline-category-closure.supabase-twin
  */
 
-import { readFileSync } from 'node:fs'
 import { describe, it, expect } from 'vitest'
 import {
   SCANNER_SRC,
@@ -36,6 +35,7 @@ import {
   supabasePatternsEncrypted,
   supabaseMultilineEncrypted,
 } from './security-scanner-edge.multiline-category-closure.fixtures.ts'
+import { readUnlocked } from '../lib/git-crypt-lock.ts'
 
 describe('Finding 2 closure — the deployed Supabase twin is directly inspected, not merely cited', () => {
   it.skipIf(
@@ -49,7 +49,7 @@ describe('Finding 2 closure — the deployed Supabase twin is directly inspected
     () => {
       const supabaseSites = extractMultilineCallSites(
         SUPABASE_SCANNER_PATH,
-        readFileSync(SUPABASE_SCANNER_PATH, 'utf-8')
+        readUnlocked(SUPABASE_SCANNER_PATH)
       )
       const nodeSites = extractMultilineCallSites('security-scanner-edge.ts', SCANNER_SRC)
       const strip = (sites: typeof supabaseSites) =>
@@ -71,7 +71,7 @@ describe('Finding 2 closure — the deployed Supabase twin is directly inspected
       // own doc comment) is parity.test.ts's job, not re-litigated here —
       // this just confirms the function this whole closure proof is about
       // is genuinely present on the deployed side, not only the Node mirror.
-      const src = readFileSync(SUPABASE_MULTILINE_PATH, 'utf-8')
+      const src = readUnlocked(SUPABASE_MULTILINE_PATH)
       expect(src).toContain('export function scanPatternsWithMultilineSupport')
     }
   )
@@ -79,9 +79,7 @@ describe('Finding 2 closure — the deployed Supabase twin is directly inspected
   it.skipIf(supabaseScannerEncrypted)(
     "safeRegexTest() census over the DEPLOYED Supabase security-scanner-edge.ts matches the Node mirror's exactly (and every arg is per-line-scoped)",
     () => {
-      const supabaseArgs = extractSafeRegexTestSecondArgs(
-        readFileSync(SUPABASE_SCANNER_PATH, 'utf-8')
-      )
+      const supabaseArgs = extractSafeRegexTestSecondArgs(readUnlocked(SUPABASE_SCANNER_PATH))
       const nodeArgs = extractSafeRegexTestSecondArgs(SCANNER_SRC)
       expect(
         supabaseArgs,
@@ -99,7 +97,7 @@ describe('Finding 2 closure — the deployed Supabase twin is directly inspected
   it.skipIf(supabaseExecEncrypted)(
     "safeRegexTest() census over the DEPLOYED Supabase security-scanner-edge.exec.ts matches the Node mirror's exactly (and every arg is per-line-scoped)",
     () => {
-      const supabaseArgs = extractSafeRegexTestSecondArgs(readFileSync(SUPABASE_EXEC_PATH, 'utf-8'))
+      const supabaseArgs = extractSafeRegexTestSecondArgs(readUnlocked(SUPABASE_EXEC_PATH))
       const nodeArgs = extractSafeRegexTestSecondArgs(EXEC_SRC)
       expect(
         supabaseArgs,
@@ -117,9 +115,7 @@ describe('Finding 2 closure — the deployed Supabase twin is directly inspected
   it.skipIf(supabaseMultilineEncrypted)(
     "safeRegexTest() census over the DEPLOYED Supabase security-scanner-edge.multiline.ts matches the Node mirror's exactly (and every arg is per-line-scoped)",
     () => {
-      const supabaseArgs = extractSafeRegexTestSecondArgs(
-        readFileSync(SUPABASE_MULTILINE_PATH, 'utf-8')
-      )
+      const supabaseArgs = extractSafeRegexTestSecondArgs(readUnlocked(SUPABASE_MULTILINE_PATH))
       const nodeArgs = extractSafeRegexTestSecondArgs(MULTILINE_SRC)
       expect(
         supabaseArgs,

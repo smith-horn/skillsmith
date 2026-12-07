@@ -19,10 +19,10 @@
  *      pre-existing `url`:medium finding.
  */
 import { describe, it, expect } from 'vitest'
-import { readFileSync } from 'node:fs'
 import { resolve, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { normalizeWs, isGitCryptEncrypted } from './parity-utils.ts'
+import { readUnlocked } from '../lib/git-crypt-lock.ts'
 
 const __filename = fileURLToPath(import.meta.url)
 const __dirname = dirname(__filename)
@@ -51,8 +51,8 @@ describe('Deno <-> Node twin byte-identity (SMI-6033 Wave 2, Gap 4)', () => {
   it.skipIf(denoPasteHostEncrypted)(
     'security-scanner-edge.paste-host.ts twins are byte-identical modulo the @module header line',
     () => {
-      const node = normalizeWs(readFileSync(NODE_SCANNER_PASTE_HOST, 'utf-8'))
-      const deno = readFileSync(DENO_SCANNER_PASTE_HOST, 'utf-8').replace(
+      const node = normalizeWs(readUnlocked(NODE_SCANNER_PASTE_HOST))
+      const deno = readUnlocked(DENO_SCANNER_PASTE_HOST).replace(
         '@module _shared/security-scanner-edge.paste-host',
         '@module scripts/indexer/_shared/security-scanner-edge.paste-host (Node port)'
       )

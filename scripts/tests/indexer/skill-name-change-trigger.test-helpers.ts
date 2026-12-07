@@ -37,7 +37,6 @@
  */
 
 import { randomUUID } from 'node:crypto'
-import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import {
   runPsql,
@@ -46,6 +45,7 @@ import {
   testConnParamsFromEnv,
   type PgConnParams,
 } from '../../indexer/smi5879-census.pg.ts'
+import { readUnlocked } from '../lib/git-crypt-lock.ts'
 
 const MIGRATION_PATH = join(
   process.cwd(),
@@ -162,7 +162,7 @@ export async function resetSchema(conn: PgConnParams, schemaName: string): Promi
   )
   const scoped: PgConnParams = { ...conn, searchPath: `${schemaName},public` }
   await runPsql(scoped, CREATE_FIXTURES_SQL)
-  const migrationSql = readFileSync(MIGRATION_PATH, 'utf8').replace(/\bpublic\b/g, schemaName)
+  const migrationSql = readUnlocked(MIGRATION_PATH).replace(/\bpublic\b/g, schemaName)
   await runPsql(scoped, migrationSql)
   return scoped
 }

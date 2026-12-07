@@ -10,8 +10,7 @@
  * (`scripts/indexer/`) twins.
  */
 
-import { readFileSync } from 'node:fs'
-import { lockedSkipReason } from '../lib/git-crypt-lock.ts'
+import { lockedSkipReason, readUnlocked } from '../lib/git-crypt-lock.ts'
 
 /** Collapse all runs of whitespace to a single space and trim. */
 export function normalizeWs(s: string): string {
@@ -27,7 +26,7 @@ export function normalizeWs(s: string): string {
  * return-type object), or an identifier letter (a named type) — not `:`.
  */
 export function extractBody(filePath: string, fnName: string): string {
-  const source = readFileSync(filePath, 'utf-8')
+  const source = readUnlocked(filePath)
   const fnIdx = source.indexOf(`export function ${fnName}`)
   if (fnIdx < 0) throw new Error(`Function ${fnName} not found in ${filePath}`)
 
@@ -92,7 +91,7 @@ export function extractBody(filePath: string, fnName: string): string {
  * mis-matched (a silent always-pass).
  */
 export function extractArrayBody(filePath: string, constName: string): string {
-  const source = readFileSync(filePath, 'utf-8')
+  const source = readUnlocked(filePath)
   const declIdx = source.indexOf(`export const ${constName}`)
   if (declIdx < 0) throw new Error(`const ${constName} not found in ${filePath}`)
 
@@ -151,7 +150,7 @@ export function extractArrayBody(filePath: string, constName: string): string {
  * close.
  */
 export function extractInterface(filePath: string, ifaceName: string): string {
-  const source = readFileSync(filePath, 'utf-8')
+  const source = readUnlocked(filePath)
   const declIdx = source.indexOf(`export interface ${ifaceName}`)
   if (declIdx < 0) throw new Error(`interface ${ifaceName} not found in ${filePath}`)
 
@@ -181,7 +180,7 @@ export function extractInterface(filePath: string, ifaceName: string): string {
  * quarantine gate.
  */
 export function extractScannerBody(filePath: string): string {
-  const source = readFileSync(filePath, 'utf-8')
+  const source = readUnlocked(filePath)
   const markerIdx = source.indexOf('// ===')
   if (markerIdx < 0) throw new Error(`'// ===' section marker not found in ${filePath}`)
   return source.slice(markerIdx)
@@ -200,7 +199,7 @@ export function extractScannerBody(filePath: string): string {
  * `===`, not normalizeWs.
  */
 export function extractGeneratedPayload(filePath: string): string {
-  const source = readFileSync(filePath, 'utf-8')
+  const source = readUnlocked(filePath)
   const markerIdx = source.indexOf('@generated')
   if (markerIdx < 0) throw new Error(`'@generated' banner marker not found in ${filePath}`)
   return source.slice(markerIdx)

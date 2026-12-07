@@ -30,7 +30,6 @@
  */
 
 import { describe, it, expect } from 'vitest'
-import { readFileSync } from 'node:fs'
 import { resolve, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { normalizeWs, isGitCryptEncrypted } from './parity-utils.ts'
@@ -44,6 +43,7 @@ import {
   CLAWHAVOC_ISOLATED_SIGNALS,
   LEGITIMATE_VENDOR_FIXTURE,
 } from '../../../packages/core/tests/security/clawhavoc-e2e.fixtures.ts'
+import { readUnlocked } from '../lib/git-crypt-lock.ts'
 
 const __filename = fileURLToPath(import.meta.url)
 const __dirname = dirname(__filename)
@@ -109,11 +109,8 @@ describe('Deno <-> Node twin byte-identity — exec + patterns (SMI-6033 Wave 4)
     it.skipIf(denoEncrypted)(
       `${twin.label} twins are byte-identical modulo the @module header line`,
       () => {
-        const node = normalizeWs(readFileSync(twin.node, 'utf-8'))
-        const deno = readFileSync(twin.deno, 'utf-8').replace(
-          twin.denoModuleLine,
-          twin.nodeModuleLine
-        )
+        const node = normalizeWs(readUnlocked(twin.node))
+        const deno = readUnlocked(twin.deno).replace(twin.denoModuleLine, twin.nodeModuleLine)
         expect(
           node,
           `${twin.label} drift between supabase/functions/_shared/ and scripts/indexer/_shared/ twins (beyond the permitted @module line)`

@@ -16,7 +16,6 @@
  */
 
 import { describe, it, expect, vi, afterEach } from 'vitest'
-import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { dirname, resolve } from 'node:path'
 import type { SupabaseClient } from '@supabase/supabase-js'
@@ -120,6 +119,7 @@ import {
   classifyMaintenanceResult,
 } from '../../indexer/maintenance-helpers.ts'
 import { buildGitHubHeaders } from '../../indexer/_shared/github-auth.ts'
+import { readUnlocked } from '../lib/git-crypt-lock.ts'
 
 const mockBuildHeaders = vi.mocked(buildGitHubHeaders)
 
@@ -683,7 +683,7 @@ describe('SMI-5551 twin alignment — Deno sources carry the same three items', 
   it.skipIf(isGitCryptEncrypted(denoStale))(
     'Deno stale-reconciliation has the brake, verification, and canonical resolver',
     () => {
-      const src = readFileSync(denoStale, 'utf8')
+      const src = readUnlocked(denoStale)
       expect(src).toContain('STALE_QUARANTINE_DISABLE')
       expect(src).toContain('fetchSkillMd(')
       expect(src).toContain("fetched.kind === 'transient'")
@@ -706,7 +706,7 @@ describe('SMI-5551 twin alignment — Deno sources carry the same three items', 
   it.skipIf(isGitCryptEncrypted(denoFetch))(
     'Deno skill-md-fetch twin exists with the transient/not-found split',
     () => {
-      const src = readFileSync(denoFetch, 'utf8')
+      const src = readUnlocked(denoFetch)
       expect(src).toContain('export function parseSkillMdUrl')
       expect(src).toContain("kind: 'transient'")
       expect(src).toContain("kind: 'not-found'")
@@ -718,7 +718,7 @@ describe('SMI-5551 twin alignment — Deno sources carry the same three items', 
   it.skipIf(isGitCryptEncrypted(denoMaint))(
     'Deno maintenance-helpers delegates to the canonical resolver',
     () => {
-      const src = readFileSync(denoMaint, 'utf8')
+      const src = readUnlocked(denoMaint)
       expect(src).toContain('resolveStaleThresholdDays(')
       expect(src).toContain('MAINTENANCE_STALE_DEFAULT_DAYS')
     }
@@ -727,16 +727,15 @@ describe('SMI-5551 twin alignment — Deno sources carry the same three items', 
   it.skipIf(isGitCryptEncrypted(denoDisc))(
     'Deno discovery-orchestrator delegates to the canonical resolver',
     () => {
-      const src = readFileSync(denoDisc, 'utf8')
+      const src = readUnlocked(denoDisc)
       expect(src).toContain('resolveStaleThresholdDays(')
       expect(src).toContain('DISCOVERY_STALE_DEFAULT_DAYS')
     }
   )
 
   it('Node phase-split delegates to the canonical resolver (runs in every lane)', () => {
-    const src = readFileSync(
-      resolve(REPO_ROOT, 'scripts/indexer/discovery-orchestrator.phase-split.ts'),
-      'utf8'
+    const src = readUnlocked(
+      resolve(REPO_ROOT, 'scripts/indexer/discovery-orchestrator.phase-split.ts')
     )
     expect(src).toContain('resolveStaleThresholdDays(')
     expect(src).toContain('DISCOVERY_STALE_DEFAULT_DAYS')

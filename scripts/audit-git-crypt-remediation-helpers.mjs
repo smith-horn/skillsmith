@@ -106,6 +106,18 @@ const SELF_EXEMPT_FILES = new Set([
   'docs/internal/index.md',
 ])
 
+const SUPPRESSIBLE_READ_ERRORS = new Set(['ENOENT', 'ENOTDIR', 'EISDIR', 'EACCES'])
+
+/** True for an fs error that means "this path cannot be read as a text file" and nothing else. */
+export function isSuppressibleReadError(err) {
+  return (
+    err !== null &&
+    typeof err === 'object' &&
+    typeof err.code === 'string' &&
+    SUPPRESSIBLE_READ_ERRORS.has(err.code)
+  )
+}
+
 const UNSET_RE = /--unset/
 const FILTER_GIT_CRYPT_RE = /filter\.git-crypt/
 
@@ -154,9 +166,15 @@ function walk(dir, out) {
  * paths documented in this file's header.
  *
  * @param {string} repoRoot
+ * @param {{readText?: (fullPath: string) => string}} [opts] `readText` reads one file as text
+ *   (default: a plain utf8 read). Under vitest the caller passes a reader that routes files in the
+ *   git-crypt trees through scripts/tests/lib/git-crypt-lock.ts; this module has no knowledge of
+ *   the runtime tripwire and has no read channel of its own (SMI-7298).
  * @returns {Array<{file: string, line: number, text: string}>}
  */
-export function findGitCryptUnsetRemediations(repoRoot) {
+export function findGitCryptUnsetRemediations(repoRoot, opts = {}) {
+  const injected = typeof opts.readText === 'function'
+  const readText = injected ? opts.readText : (full) => readFileSync(full, 'utf8')
   const files = []
   walk(repoRoot, files)
 
@@ -168,9 +186,13 @@ export function findGitCryptUnsetRemediations(repoRoot) {
 
     let content
     try {
-      content = readFileSync(full, 'utf8')
-    } catch {
-      continue // binary/unreadable -- can't contain a matching text line
+      content = readText(full)
+    } catch (err) {
+      // Only the DEFAULT reader's own "not readable as a file" errors are skipped (nothing in an
+      // unreadable file can be a remediation line). Anything an injected reader throws, a guard
+      // refusal included, always reaches the caller.
+      if (!injected && isSuppressibleReadError(err)) continue
+      throw err
     }
     if (!FILTER_GIT_CRYPT_RE.test(content) || !UNSET_RE.test(content)) continue
 

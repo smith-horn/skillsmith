@@ -10,7 +10,7 @@
  *
  * A file that is missing, unreadable, or not a regular file is none of those: it throws. "Could not
  * read" is never an answer about encryption (same rule as `scripts/ci/git-crypt-tree-state.mjs`,
- * whose open/read discipline this mirrors: one open, no symlink following, read to end of file).
+ * whose open/read discipline this mirrors: one open, the final path component never followed, read to end of file).
  *
  * Do not re-implement any of this in a test. Read through `readDecrypted`, wrap suites in
  * `describeDecrypted`, and import encrypted modules through `importDecrypted` (a static import of
@@ -27,12 +27,33 @@ import { describe, it } from 'vitest'
 // also checks the trailing NUL, which only differs for a synthetic fixture.
 const HEADER = Buffer.from([0x00, 0x47, 0x49, 0x54, 0x43, 0x52, 0x59, 0x50, 0x54])
 const EXPECT_LOCKED_ENV_VAR = 'SKILLSMITH_GIT_CRYPT_EXPECTED_LOCKED'
-// No symlink following (ELOOP), never blocking on a FIFO.
+// The final path component is never followed (ELOOP); a symlink in a parent directory is. Never
+// blocking on a FIFO.
 const FLAGS = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK
 
 export type EncryptedState = 'cipher' | 'plain' | 'empty'
 
+// SMI-7298 Wave 3: under vitest the runtime tripwire (vitest.encrypted-read-tripwire.ts) makes every
+// raw read of the encrypted trees throw, so this module cannot read them itself. It asks the
+// tripwire for ONE closed operation instead: `readProtected(path): Buffer` (O_NOFOLLOW open, final component only, regular
+// file check, read to the end, close; no callback, no descriptor, no stream). That channel does not
+// check the lock: THIS module does, on the bytes it gets back (readDecrypted and everything built
+// on it). Nothing here is exported, and there is no allowance to open: a test that calls the
+// tripwire's channel directly bypasses the lock check on purpose (ADR-186 section 4, out of scope).
+// With no tripwire (a script outside vitest) the same read runs inline.
+interface Tripwire {
+  readProtected(path: string): Buffer
+}
+function tripwire(): Tripwire | undefined {
+  return (globalThis as unknown as Record<symbol, Tripwire | undefined>)[
+    Symbol.for('skillsmith.encryptedReadTripwire')
+  ]
+}
+
+/** Opens, classifies and closes in one call: no descriptor or stream leaves this function. */
 function readWhole(path: string): Buffer {
+  const t = tripwire()
+  if (t) return t.readProtected(path)
   const fd = openSync(path, FLAGS)
   try {
     if (!fstatSync(fd).isFile()) throw new Error(`not a regular file: ${path}`)
@@ -91,6 +112,30 @@ export function readDecrypted(path: string): string | null {
     return null
   }
   return body.toString('utf8')
+}
+
+/**
+ * Text of a file that the CALLER has already decided to read: the suite is skipped on a declared
+ * lock (`describeDecrypted`, `it.skipIf(lockedSkipReason(...) !== null)`), or it never runs when the
+ * tree is locked (supabase/functions tests are excluded by the root configs). Ciphertext throws
+ * here even when the lock was declared, because reaching a read of a locked file means a skip is
+ * missing; an undeclared lock throws with the unlock remediation. This is the conversion target for
+ * a raw `readFileSync(path, 'utf8')` of an encrypted path.
+ */
+export function readUnlocked(path: string): string {
+  const text = readDecrypted(path)
+  if (text === null) {
+    throw new Error(
+      `${path} is git-crypt-locked (declared) but a read of it ran: skip the suite first, with ` +
+        'describeDecrypted or it.skipIf(lockedSkipReason(path) !== null).'
+    )
+  }
+  return text
+}
+
+/** `readUnlocked` for call sites that were `await readFile(path, 'utf8')`. */
+export async function readUnlockedAsync(path: string): Promise<string> {
+  return readUnlocked(path)
 }
 
 /**

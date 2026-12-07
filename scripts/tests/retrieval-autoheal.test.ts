@@ -29,6 +29,7 @@ import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import { makeFixtureEnv, makeFixtureTempDir } from './_lib/git-fixture-env.js'
+import { BASE_TOOLS, sealedToolDir } from './_lib/sealed-path.js'
 import {
   ATTEMPT_CAP,
   resolveMainRepoKey,
@@ -497,11 +498,14 @@ describe('heal path', () => {
     // test to the "pgrep specifically missing" cause.
     writeFileSync(join(binDir, 'ps'), '#!/bin/sh\nexit 1\n', 'utf8')
     chmodSync(join(binDir, 'ps'), 0o755)
+    // SMI-7298: a sealed PATH tail instead of the real PATH, so a host that
+    // ships procps (ubuntu-latest) cannot supply a real pgrep.
+    const sealed = sealedToolDir(home, BASE_TOOLS, { omit: ['pgrep'] })
 
     const { log } = runHeal(home, {
       SKILLSMITH_AUTOHEAL_PROBE_CMD: 'false',
       SKILLSMITH_AUTOHEAL_REPAIR_CMD: `touch ${ranFile}`,
-      PATH: `${binDir}:${process.env['PATH'] ?? '/usr/local/bin:/usr/bin:/bin'}`,
+      PATH: `${binDir}:${sealed}`,
     })
     expect(log).toContain('defer: concurrent npm install/build detected')
     expect(log).toMatch(/cannot verify regen-lockfile\.sh isn't running/)
@@ -523,11 +527,13 @@ describe('heal path', () => {
       'utf8'
     )
     chmodSync(join(binDir, 'pgrep'), 0o755)
+    // SMI-7298: sealed PATH tail, so a real host ps cannot stand in.
+    const sealed = sealedToolDir(home, BASE_TOOLS, { omit: ['ps'] })
 
     const { log } = runHeal(home, {
       SKILLSMITH_AUTOHEAL_PROBE_CMD: 'false',
       SKILLSMITH_AUTOHEAL_REPAIR_CMD: `touch ${ranFile}`,
-      PATH: `${binDir}:${process.env['PATH'] ?? '/usr/local/bin:/usr/bin:/bin'}`,
+      PATH: `${binDir}:${sealed}`,
     })
     expect(log).toContain('defer: concurrent npm install/build detected')
     expect(log).toMatch(/cannot verify regen-lockfile\.sh isn't running/)

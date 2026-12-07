@@ -7,12 +7,15 @@ import { describe, it, expect, afterAll } from 'vitest'
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import * as guard from './git-crypt-lock.ts'
 import {
   describeDecrypted,
   encryptedState,
   importDecrypted,
   lockedSkipReason,
   readDecrypted,
+  readUnlocked,
+  readUnlockedAsync,
 } from './git-crypt-lock.ts'
 
 const ENV_VAR = 'SKILLSMITH_GIT_CRYPT_EXPECTED_LOCKED'
@@ -169,5 +172,45 @@ describe('multi-path and loader failures', () => {
         })
       )
     ).rejects.toBe(boom)
+  })
+})
+
+describe('readUnlocked / readUnlockedAsync: the conversion target for a raw utf8 read', () => {
+  it('returns the text verbatim, sync and async', async () => {
+    expect(withDeclared(undefined, () => readUnlocked(plain))).toBe('export const x = 1\n')
+    expect(await withDeclared(undefined, () => readUnlockedAsync(plain))).toBe(
+      'export const x = 1\n'
+    )
+  })
+
+  it('ciphertext throws whether or not the lock was declared: a read ran that a skip should have prevented', () => {
+    expect(() => withDeclared(undefined, () => readUnlocked(cipher))).toThrow(/not set/)
+    expect(() => withDeclared('1', () => readUnlocked(cipher))).toThrow(/skip the suite first/)
+  })
+
+  it('the async form rejects rather than returning null', async () => {
+    await expect(withDeclared('1', () => readUnlockedAsync(cipher))).rejects.toThrow(
+      /skip the suite first/
+    )
+    await expect(readUnlockedAsync(join(dir, 'missing.ts'))).rejects.toThrow(/ENOENT/)
+  })
+})
+
+describe('the guard exports no generic way to read an encrypted path', () => {
+  it('its runtime exports are exactly the lock-checking entry points', () => {
+    // A generic `withEncryptedReads(paths, fn)` would let any test wrap a raw read that never checks
+    // the lock (ciphertext would come back as source on a locked tree). The read channel stays private.
+    expect(Object.keys(guard).sort()).toEqual([
+      'describeDecrypted',
+      'encryptedState',
+      'importDecrypted',
+      'lockDeclared',
+      'lockedSkipReason',
+      'lockedTitle',
+      'readDecrypted',
+      'readUnlocked',
+      'readUnlockedAsync',
+      'registerLockedSkip',
+    ])
   })
 })

@@ -76,6 +76,7 @@ import {
   evaluateExportSurfaceShadowGate,
 } from './audit-export-surface-consumer-helpers.mjs'
 import { findGitCryptUnsetRemediations } from './audit-git-crypt-remediation-helpers.mjs'
+import { runCheck80 } from './lib/audit-check80-encrypted-imports.mjs'
 import {
   evaluateAbsoluteSeparateGitDirWriters,
   gitDirWriterReportLines,
@@ -171,6 +172,9 @@ const CHECK_REGISTRY = new Map([
   // SMI-7164: Check 78 (PR merge-base resolves). The full audit's Check 78 block calls
   // this same entry, so `--only pr-merge-base` subprocess tests exercise what CI runs.
   ['pr-merge-base', async () => runCheck78FromEnv({ pass, fail, warn })],
+  // SMI-7298: Check 80 (no test-side static import of supabase/functions or supabase/migrations). `--paths` is the repo
+  // root to scan, so the subprocess tests can point it at a fixture tree.
+  ['encrypted-imports', async ({ paths }) => runCheck80({ root: paths ?? '.', pass, fail })],
 ])
 
 const cliArgs = parseArgs({
@@ -6520,6 +6524,15 @@ console.log(
     fail(`Check 79 could not run: ${err instanceof Error ? err.message : String(err)}`)
   }
 }
+
+// Check 80: no test-side STATIC import that resolves into supabase/functions or supabase/migrations (SMI-7298, ADR-186
+// section 5). The runtime tripwire cannot see the module loader's own reads. No baseline, no
+// opt-out. Logic in scripts/lib/audit-check80-encrypted-imports.mjs; test
+// scripts/tests/audit-standards-check80.test.ts.
+console.log(
+  `\n${BOLD}Check 80: no test-side static import of supabase/functions or supabase/migrations (SMI-7298)${RESET}`
+)
+await CHECK_REGISTRY.get('encrypted-imports')({ paths: null })
 
 // Summary
 console.log('\n' + '━'.repeat(50))

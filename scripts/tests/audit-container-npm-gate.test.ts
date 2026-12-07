@@ -23,6 +23,7 @@
 import { afterAll, describe, expect, it } from 'vitest'
 import { execFileSync } from 'node:child_process'
 import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { readDecrypted } from './lib/git-crypt-lock.ts'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 // @ts-expect-error - .mjs helper has no typings
@@ -1183,6 +1184,39 @@ describe('evaluateContainerNpmGate + containerNpmGateReportLines', () => {
     )
   })
 
+  it('an injected reader is used, and its errors are never swallowed', () => {
+    const root = makeRepo({ 'a.md': 'nothing\n', 'b.md': 'nothing\n' })
+    const seen: string[] = []
+    const v = evaluateContainerNpmGate(root, {
+      now: SHADOW,
+      readFile: (full: string) => {
+        seen.push(full)
+        return Buffer.from('nothing\n')
+      },
+    })
+    expect(v.counts).toMatchObject({ scanned: 2, unreadable: 0 })
+    expect(seen.map((p) => p.slice(root.length + 1)).sort()).toEqual(['a.md', 'b.md'])
+    for (const err of [
+      Object.assign(new Error('enoent'), { code: 'ENOENT' }),
+      new Error('refused'),
+    ]) {
+      expect(() =>
+        evaluateContainerNpmGate(root, {
+          now: SHADOW,
+          readFile: () => {
+            throw err
+          },
+        })
+      ).toThrow(err.message)
+    }
+  })
+
+  it('the default reader still counts an unreadable file instead of throwing', () => {
+    const root = makeRepo({ 'a.md': 'nothing\n' })
+    rmSync(join(root, 'a.md'))
+    expect(evaluateContainerNpmGate(root, { now: SHADOW }).counts).toMatchObject({ unreadable: 1 })
+  })
+
   it('counts a gitlink as excluded, not scanned', () => {
     const root = makeRepo({ 'ok.md': 'nothing here\n' })
     execFileSync(
@@ -1349,12 +1383,45 @@ function gitState(): { gitIsDirectory: boolean; gitfileTargetMissing: boolean } 
   }
 }
 
+// The live scan reads every tracked file, the git-crypt trees included. Files there go through the
+// guard. A declared lock reads as ONE NUL BYTE: the gate already counts any file containing a NUL as
+// binary and does not scan it, which is exactly what real ciphertext (it starts with a NUL) gets, so
+// the counts and the verdict mean the same thing as a raw read of the ciphertext. An undeclared lock
+// makes readDecrypted throw, and the gate lets an injected reader's error propagate.
+const ENCRYPTED_TREES = ['supabase/functions/', 'supabase/migrations/'].map((t) =>
+  resolve(REPO_ROOT, t)
+)
+function readTracked(full: string): Buffer | null {
+  if (!ENCRYPTED_TREES.some((t) => full.startsWith(t))) {
+    try {
+      return readFileSync(full)
+    } catch (err) {
+      // A tracked path with no file on disk: "unreadable", as the default reader counts it. The
+      // guard's own errors (below) are never turned into this.
+      if (
+        ['ENOENT', 'ENOTDIR', 'EISDIR', 'EACCES'].includes(
+          (err as NodeJS.ErrnoException).code ?? ''
+        )
+      ) {
+        return null
+      }
+      throw err
+    }
+  }
+  const text = readDecrypted(full)
+  return text === null ? Buffer.from([0]) : Buffer.from(text, 'utf8')
+}
+
 describe('live repo scan (F-4)', () => {
   it(
     'finds zero Check 72 findings repo-wide, having scanned more than 2000 files',
     (ctx) => {
       const isCI = Boolean(process.env.CI)
-      const verdict = evaluateContainerNpmGate(REPO_ROOT, { isCI, now: new Date() })
+      const verdict = evaluateContainerNpmGate(REPO_ROOT, {
+        isCI,
+        now: new Date(),
+        readFile: readTracked,
+      })
       const disposition = liveScanDisposition({
         isCI,
         inDocker: existsSync('/.dockerenv'),

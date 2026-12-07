@@ -47,7 +47,18 @@ lane declared (`SKILLSMITH_GIT_CRYPT_EXPECTED_LOCKED=1`, written only by
 `scripts/ci/declare-git-crypt-lane.sh` and
 `scripts/ci/declare-git-crypt-locked-by-design.sh`) makes config load throw, as
 does a mixed or unreadable tree. Tests that read encrypted files go through
-`scripts/tests/lib/git-crypt-lock.ts`.
+`scripts/tests/lib/git-crypt-lock.ts`. Every vitest config loads
+`vitest.encrypted-read-tripwire.ts` first (SMI-7298 Wave 3): a raw read of
+`supabase/functions` or `supabase/migrations` throws at the call and fails its
+test file in `afterAll` even if the caller swallowed it; the guard reads through
+one closed channel the tripwire publishes (no callback, no descriptor, and the
+lock check stays in the guard; the final path component is never followed, a
+parent-directory symlink is). It has no allowance, mode, baseline or disable
+variable. It does not see child processes, worker threads, hard links,
+`process.binding('fs')`, functions captured before it installed, or the module
+loader, so `audit:standards` Check 80 also fails a test-side static import
+into `supabase/functions` or `supabase/migrations` (use `importDecrypted`). Proof and limits:
+`scripts/tests/ci/encrypted-read-tripwire.test.ts`.
 
 | Workflow            | Unlocks git-crypt | Vitest config                     | Encrypted tests run? |
 |---------------------|-------------------|-----------------------------------|----------------------|
@@ -591,4 +602,4 @@ If you still conclude an admin merge is warranted, that is a **named bypass requ
 
 ## Docker-First CI Carve-out (SMI-4647)
 
-One pure-JS job runs on the host runner via `actions/setup-node@v6` + `npm ci --ignore-scripts` + direct execution: `quality-checks` (Quality Checks — bundles ESLint, Prettier, `tsc`, `audit-standards.mjs` since SMI-4908, run through `ci-code-review.sh` for the `audit-report` artifact since SMI-7174, which retired the second carved-out job, `code-review`). It is exempt because its import closure contains zero native bindings. The carve-out lets this job start at T+0 instead of waiting ~5 min on `Build Docker Image`. All other jobs (`test`, `test-root`, `security`, `build`, `website-build`, `fresh-install-test`) remain Docker-bound. New jobs default to Docker; opting into the carve-out requires a `# audit:carveout-pure-js` marker comment, which `audit:standards` Check 38 enforces. Plan: [smi-4647-pure-js-carveout-and-drift-check.md](../../docs/internal/implementation/smi-4647-pure-js-carveout-and-drift-check.md).
+One pure-JS job runs on the host runner via `actions/setup-node@v7.1.0` + `npm ci --ignore-scripts` + direct execution: `quality-checks` (Quality Checks — bundles ESLint, Prettier, `tsc`, `audit-standards.mjs` since SMI-4908, run through `ci-code-review.sh` for the `audit-report` artifact since SMI-7174, which retired the second carved-out job, `code-review`). It is exempt because its import closure contains zero native bindings. The carve-out lets this job start at T+0 instead of waiting ~5 min on `Build Docker Image`. All other jobs (`test`, `test-root`, `security`, `build`, `website-build`, `fresh-install-test`) remain Docker-bound. New jobs default to Docker; opting into the carve-out requires a `# audit:carveout-pure-js` marker comment, which `audit:standards` Check 38 enforces. Plan: [smi-4647-pure-js-carveout-and-drift-check.md](../../docs/internal/implementation/smi-4647-pure-js-carveout-and-drift-check.md).

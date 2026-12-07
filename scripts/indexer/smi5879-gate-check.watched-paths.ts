@@ -118,6 +118,9 @@ export const CLOSURE_WATCHED_SOURCE_PATHS = [
   'scripts/tests/lib/git-crypt-lock.ts',
   'vitest.preset.ts',
   'vitest.setup.ts',
+  // SMI-7298 Wave 3: the first setup file of every config; a dirty tripwire changes what every
+  // closure test is allowed to read.
+  'vitest.encrypted-read-tripwire.ts',
   // SMI-5879 Wave 1: everything the fixture-corpus corroboration tests read
   // or import — corroboration spec doc §6, point 2. Sourced from
   // `smi5879-corroboration.types.ts`'s own curated list (its own doc comment

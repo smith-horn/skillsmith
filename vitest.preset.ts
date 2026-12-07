@@ -29,11 +29,18 @@ import { fileURLToPath } from 'node:url'
 // packages/<pkg>/vitest.setup.ts and silently fail to sandbox anything.
 const VITEST_SETUP_FILE = fileURLToPath(new URL('./vitest.setup.ts', import.meta.url))
 
+// SMI-7298 Wave 3: the encrypted-read tripwire. FIRST in setupFiles so it is installed before any
+// other setup file or test module runs; it is also named explicitly by the one config that does not
+// spread this preset (the zod capture config).
+export const ENCRYPTED_READ_TRIPWIRE_FILE = fileURLToPath(
+  new URL('./vitest.encrypted-read-tripwire.ts', import.meta.url)
+)
+
 export const sharedTestConfig = {
   environment: 'node' as const,
   // Cast keeps the outer `as const` from narrowing this to a readonly tuple,
   // which Vitest's `setupFiles?: string | string[]` would reject.
-  setupFiles: [VITEST_SETUP_FILE] as string[],
+  setupFiles: [ENCRYPTED_READ_TRIPWIRE_FILE, VITEST_SETUP_FILE] as string[],
   testTimeout: 15_000,
   hookTimeout: 15_000,
   // SMI-5548: retry ONLY infra/timing errors (matched against the error
