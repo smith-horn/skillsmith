@@ -314,6 +314,8 @@ async function runRecheckBranch(
     cap: env.RECHECK_MAX_CANDIDATES,
     batch: env.RECHECK_BATCH,
     telemetry,
+    stuckRowMode: env.RECHECK_STUCK_ROW_MODE,
+    stuckRowModeInvalid: env.RECHECK_STUCK_ROW_MODE_INVALID,
   })
 }
 

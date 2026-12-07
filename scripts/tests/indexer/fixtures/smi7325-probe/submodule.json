@@ -1,0 +1,8 @@
+{
+  "type": "submodule",
+  "submodule_git_url": "https://example.invalid/org/vendored.git",
+  "name": "vendored",
+  "path": "skills/vendored",
+  "size": 0,
+  "sha": "0000000000000000000000000000000000000002"
+}

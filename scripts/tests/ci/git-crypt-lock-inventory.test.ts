@@ -8,6 +8,7 @@
  */
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
+import * as ts from 'typescript'
 import { describe, expect, it } from 'vitest'
 import { REPO_ROOT } from './git-crypt-lane.helpers'
 
@@ -23,7 +24,12 @@ const CONVERTED: Array<[string, number]> = [
   ['scripts/tests/indexer/compatibility-map.test.ts', 0],
   ['scripts/tests/indexer/parity-utils.ts', 5],
   ['scripts/tests/indexer/parity.test.ts', 17],
+  ['scripts/tests/indexer/discovery-stale-errors-partial.test.ts', 0],
+  ['scripts/tests/indexer/quarantine-returning-twin-parity.test.ts', 0],
+  ['scripts/tests/indexer/quarantine.returning.test.ts', 0],
+  ['scripts/tests/indexer/recheck.deferrals.test.ts', 0],
   ['scripts/tests/indexer/skill-processor.security.typosquat-exemption.test.ts', 0],
+  ['scripts/tests/indexer/smi7325-prod-plan-check.test.ts', 0],
   ['scripts/tests/indexer/smi5879-census.heartbeat.test.ts', 0],
   ['scripts/tests/indexer/stale-reconciliation-boundary.test.ts', 0],
   ['scripts/tests/indexer/typosquat-reference.paging.test.ts', 0],
@@ -59,9 +65,69 @@ const ALIASED =
 // the read count, and silently drops every encrypted-content test on a decrypted tree.
 const MUST_CALL: Array<[string, RegExp]> = [
   ['scripts/tests/recheck-live-last-seen-index-migration.test.ts', /\bdescribeDecrypted\(\s*MIG,/],
+  [
+    'scripts/tests/indexer/recheck.deferrals.test.ts',
+    /\bdescribeDecrypted\(\s*MIGRATION,\s*'recheck_pass1_page cursor and the migration text pins'/,
+  ],
+  [
+    'scripts/tests/indexer/recheck.deferrals.test.ts',
+    /\bdescribeDecrypted\(\s*MIGRATION,\s*'the migration implements that transition'/,
+  ],
+  [
+    'scripts/tests/indexer/smi7325-prod-plan-check.test.ts',
+    /\bdescribeDecrypted\(\s*MIGRATION,\s*'prod plan check: planned bodies equal the migration function bodies'/,
+  ],
+  [
+    'scripts/tests/indexer/quarantine.returning.test.ts',
+    /\bdescribeDecrypted\(\s*MIGRATION,\s*'quarantine_skills_returning migration text/,
+  ],
+  [
+    'scripts/tests/indexer/quarantine-returning-twin-parity.test.ts',
+    /\bdescribeDecrypted\(\s*\[DENO, NODE\],/,
+  ],
+  [
+    'scripts/tests/indexer/discovery-stale-errors-partial.test.ts',
+    /\bdescribeDecrypted\(\s*DENO_DISCOVERY,/,
+  ],
 ]
 
+// Only the suites that read an encrypted path may be guarded. A plaintext pin put under describeDecrypted
+// silently stops running on a lane that is locked by design, so the number of guarded suites per file is exact.
+// Adding a LEGITIMATE guarded suite turns this red by design: raise that file's number here and add a MUST_CALL
+// row for the new suite. Calls are counted from the syntax tree. Limit: moving a plaintext `it` INTO an existing
+// guarded suite leaves the count unchanged; the per-suite MUST_CALL titles are the backstop for that.
+const GUARDED_SUITES: Array<[string, number]> = [
+  ['scripts/tests/indexer/recheck.deferrals.test.ts', 2],
+  ['scripts/tests/indexer/smi7325-prod-plan-check.test.ts', 1],
+  ['scripts/tests/indexer/discovery-stale-errors-partial.test.ts', 1],
+]
+
+// Counted from the syntax tree, not the text: comments and string literals can't add or hide a call (a text
+// comment-stripper ate a real call after a string holding `//` or `/*`; governance on 8499d86a0).
+const guardedCalls = (src: string): number => {
+  const sf = ts.createSourceFile('x.ts', src, ts.ScriptTarget.Latest, true)
+  let n = 0
+  const visit = (node: ts.Node): void => {
+    if (
+      ts.isCallExpression(node) &&
+      ts.isIdentifier(node.expression) &&
+      node.expression.text === 'describeDecrypted'
+    )
+      n++
+    ts.forEachChild(node, visit)
+  }
+  visit(sf)
+  return n
+}
+
 describe('converted git-crypt readers', () => {
+  it.each(GUARDED_SUITES)(
+    '%s guards exactly %i suite(s), the ones that read encrypted paths',
+    (file, n) => {
+      expect(guardedCalls(readFileSync(join(REPO_ROOT, file), 'utf8'))).toBe(n)
+    }
+  )
+
   it.each(CONVERTED)('%s imports the guard and adds no raw read', (file, ceiling) => {
     const text = readFileSync(join(REPO_ROOT, file), 'utf8')
     expect(GUARD.test(text)).toBe(true)

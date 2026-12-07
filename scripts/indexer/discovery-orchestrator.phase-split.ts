@@ -223,7 +223,11 @@ export async function writeDiscoveryAuditLog(
     tree_hash_cache_misses: input.treeHashCacheMisses,
     discovery_phase: input.discoveryPhase,
   }
-  await writeIndexerAuditLog(supabase, input.failed === 0 ? 'success' : 'partial', {
+  // SMI-7325: partial when any upsert failed OR the stale phase reported errors (a missing
+  // quarantine_skills_returning, a failed candidate query): a run that could not do its stale work is not 'success'.
+  const auditResult =
+    input.failed === 0 && input.staleVerification.errors === 0 ? 'success' : 'partial'
+  await writeIndexerAuditLog(supabase, auditResult, {
     requestId: input.requestId,
     topics: input.topics,
     runType: 'discovery',
@@ -281,7 +285,8 @@ export async function runStaleReconciliationPhase(
   supabase: SupabaseClient,
   staleThresholdDays: number | undefined,
   dryRun: boolean,
-  backfillMode: boolean
+  backfillMode: boolean,
+  requestId?: string
 ): Promise<{ stale: number; staleVerification: StaleVerificationCounters; errors: string[] }> {
   if (backfillMode) {
     console.log('[Backfill] SMI-5286: skipping Phase 6 stale reconciliation (backfill mode)')
@@ -291,7 +296,7 @@ export async function runStaleReconciliationPhase(
   // maintenance passes MAINTENANCE_STALE_DEFAULT_DAYS (7), discovery passes
   // DISCOVERY_STALE_DEFAULT_DAYS (30) — instead of two inline clamps.
   const threshold = resolveStaleThresholdDays(staleThresholdDays, DISCOVERY_STALE_DEFAULT_DAYS)
-  const staleResult = await reconcileStaleSkills(supabase, threshold)
+  const staleResult = await reconcileStaleSkills(supabase, threshold, requestId)
   // SMI-3347: Notify if any author had >= 3 skills quarantined in this run.
   if (staleResult.quarantinedIds.length > 0 && !dryRun) {
     await notifyBulkQuarantine(supabase, staleResult.quarantinedIds)

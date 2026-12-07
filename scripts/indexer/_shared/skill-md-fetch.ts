@@ -78,18 +78,81 @@ export function parseSkillMdUrl(
 }
 
 /**
+ * Why a 200/403 answer is a file Skillsmith cannot read as SKILL.md content.
+ * These are DETERMINISTIC properties of what the repo holds at that path, not
+ * rate-limit blips, so they are never `transient` (SMI-7325). `unreadable` is
+ * not proof the skill is gone either: callers defer it, they never quarantine.
+ */
+export type SkillMdUnreadableReason = 'symlink' | 'submodule' | 'dir' | 'not-a-file' | 'too-large'
+
+/**
  * Outcome of a SKILL.md fetch. Callers MUST distinguish `not-found` (a genuine
  * 404 — the file is gone) from `transient` (403 secondary-rate-limit, 429, 5xx,
  * network error, or an unexpected 200 body). A `transient` result must NEVER be
  * treated as "repo gone": doing so would let a rate-limit blip re-tag a live
  * skill as deleted and feed it to the destructive purge (SMI-5165 review).
+ *
+ * SMI-7325 adds two deterministic kinds, both returned on the FIRST attempt:
+ *  - `unreadable`: GitHub answered, but the path is a symlink, submodule,
+ *    directory, other non-file entry, or a file over the Contents API's 1 MB
+ *    limit (`encoding: "none"` on a 200, or a 403 whose `errors[].code` is
+ *    `too_large`).
+ *  - `unavailable`: HTTP 451 (blocked for legal reasons). Not a rate limit, so
+ *    it is not retried; not proof of deletion either.
  */
 export type SkillMdFetch =
   | { kind: 'content'; content: string }
   | { kind: 'not-found' }
   | { kind: 'transient'; status: number }
+  | { kind: 'unreadable'; reason: SkillMdUnreadableReason; status: 200 | 403; detail?: string }
+  | { kind: 'unavailable'; status: 451 }
 
 const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms))
+
+/** Map a non-`file` Contents API `type` (or an array body) to its unreadable reason. */
+function unreadableReason(type: string): SkillMdUnreadableReason {
+  return type === 'symlink' || type === 'submodule' || type === 'dir' ? type : 'not-a-file'
+}
+
+/** True when a 403 body is GitHub's "file too large" error rather than a rate limit. */
+function isTooLarge403(body: unknown): boolean {
+  const errors = (body as { errors?: unknown } | null)?.errors
+  return (
+    Array.isArray(errors) &&
+    errors.some((e) => (e as { code?: unknown } | null)?.code === 'too_large')
+  )
+}
+
+/**
+ * Classify a 200 body that is NOT a base64 file: array → directory listing;
+ * `type !== 'file'` → unreadable/<type> (with `target` / `submodule_git_url` as
+ * detail); `type: 'file'` + `encoding: 'none'` → too large. Returns null when
+ * the body is a base64 file (or an unrecognised shape, which the caller treats
+ * as transient).
+ */
+function classifyNonContent200(body: unknown): SkillMdFetch | null {
+  if (Array.isArray(body)) return { kind: 'unreadable', reason: 'dir', status: 200 }
+  if (body === null || typeof body !== 'object') return null
+  const b = body as {
+    type?: unknown
+    encoding?: unknown
+    target?: unknown
+    submodule_git_url?: unknown
+  }
+  if (typeof b.type === 'string' && b.type !== 'file') {
+    const detail =
+      b.type === 'symlink' && typeof b.target === 'string'
+        ? b.target
+        : b.type === 'submodule' && typeof b.submodule_git_url === 'string'
+          ? b.submodule_git_url
+          : undefined
+    return { kind: 'unreadable', reason: unreadableReason(b.type), status: 200, detail }
+  }
+  if (b.type === 'file' && b.encoding === 'none') {
+    return { kind: 'unreadable', reason: 'too-large', status: 200 }
+  }
+  return null
+}
 
 /**
  * Fetch and decode a skill's SKILL.md via the GitHub Contents API, classifying
@@ -97,8 +160,12 @@ const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms
  *
  * - `200` + valid base64 body → `content`.
  * - `404` → `not-found` (genuinely gone).
- * - `403`/`429`/`5xx`/network error/unexpected body → `transient`, retried up to
- *   `retries` times with backoff (honoring `Retry-After` when present).
+ * - `200` + non-file entry or `encoding: "none"` → `unreadable` (SMI-7325), 1 attempt.
+ * - `403` with `errors[].code === 'too_large'` → `unreadable/too-large`, 1 attempt.
+ * - `451` → `unavailable` (SMI-7325), 1 attempt.
+ * - other `403`/`429`/`5xx`/network error → `transient`, retried up to `retries`
+ *   times with backoff (honoring `Retry-After` when present). An unexpected 200
+ *   body shape is `transient` on the FIRST attempt (never retried).
  *
  * GitHub's secondary rate limit returns `403` *without* consuming core quota, so
  * a large sweep can see many `403`s even with quota remaining — hence the
@@ -123,8 +190,15 @@ export async function fetchSkillMd(
 
     if (res.status === 404) return { kind: 'not-found' }
 
+    // SMI-7325: 451 is neither a rate limit nor a deletion. Checked before the
+    // retry branch so it is not retried (3 attempts per row, every run).
+    if (res.status === 451) return { kind: 'unavailable', status: 451 }
+
     if (res.status === 200) {
-      const body = (await res.json()) as { content?: string; encoding?: string }
+      const raw: unknown = await res.json()
+      const deterministic = classifyNonContent200(raw)
+      if (deterministic) return deterministic
+      const body = (raw ?? {}) as { content?: string; encoding?: string }
       if (typeof body.content !== 'string' || body.encoding !== 'base64') {
         // Unexpected 200 shape — treat as transient (never a false "gone").
         return { kind: 'transient', status: 200 }
@@ -133,6 +207,19 @@ export async function fetchSkillMd(
       return {
         kind: 'content',
         content: Buffer.from(body.content.replace(/\n/g, ''), 'base64').toString('utf-8'),
+      }
+    }
+
+    // SMI-7325: a 403 whose body says `too_large` is the Contents API refusing a
+    // file over 1 MB — deterministic, so not retried. Every other 403 is a rate
+    // limit. The body read is best-effort: a non-JSON or body-less 403 is a rate limit.
+    if (res.status === 403) {
+      try {
+        if (isTooLarge403(await res.json())) {
+          return { kind: 'unreadable', reason: 'too-large', status: 403 }
+        }
+      } catch {
+        // not JSON — fall through to the transient/retry path
       }
     }
 

@@ -214,7 +214,7 @@ export async function runMaintenanceReconciliation(params: {
   const staleThresholdDays = resolveMaintenanceStaleThreshold(body)
 
   const startedAt = Date.now()
-  const staleResult = await reconcileStaleSkills(supabase, staleThresholdDays)
+  const staleResult = await reconcileStaleSkills(supabase, staleThresholdDays, requestId)
   const elapsedMs = Date.now() - startedAt
 
   // Timing guards: soft warn at 5min, hard error + downgrade to partial at

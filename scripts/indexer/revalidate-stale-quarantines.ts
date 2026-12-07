@@ -40,6 +40,7 @@ import {
   parseIdSelection,
   reportIdSelectionIfPresent,
   reportSweepSummary,
+  tallySweepOutcome,
   type RowResult,
   type SweepCounts,
 } from './revalidate-stale-quarantines.cli.ts'
@@ -87,6 +88,8 @@ export { retagUnreachable }
  * SMI-6033 Wave 1 (Gap 7): `typosquatReferenceNames` is the run-scoped reference set, built
  * ONCE per sweep by the caller (a DB query, never per-row); it feeds the sibling rescan's
  * merged score so recovery is judged on the same evidence as the quarantine that caused it.
+ *
+ * SMI-7325: `skipLiveRetag` (recheck shadow/apply) suppresses the always-no-op retag UPDATE for a live row.
  */
 export async function processRow(
   row: StaleQuarantinedRow,
@@ -95,13 +98,17 @@ export async function processRow(
   db: SupabaseClient,
   telemetry: RateLimitTelemetry = newRateLimitTelemetry(),
   clearBudget?: { remaining: number },
-  typosquatReferenceNames?: ReadonlySet<string>
+  typosquatReferenceNames?: ReadonlySet<string>,
+  skipLiveRetag = false
 ): Promise<RowResult> {
+  // SMI-7325: `retagUnreachable` is CAS-gated on quarantined=true, so for a LIVE row it can only
+  // ever be a no-op UPDATE (~900 per recheck run). Recheck's shadow/apply modes skip it; `off` keeps it.
+  const retag = apply && !(skipLiveRetag && row.quarantined === false)
   // Step 1: parse the repo URL into a GitHub Contents API URL.
   const parsed = parseSkillMdUrl(row.repo_url, row.skill_path)
   if (!parsed) {
     const reason = `Repository deleted or not found: ${row.repo_url ?? '(no url)'}`
-    if (apply) await retagUnreachable(row, reason, 'quarantine:repo_gone', db)
+    if (retag) await retagUnreachable(row, reason, 'quarantine:repo_gone', db)
     return { row, outcome: 'parse-failed' }
   }
 
@@ -111,12 +118,26 @@ export async function processRow(
     // Rate-limited / network / 5xx — NEVER re-tag as gone. A false "repo-gone"
     // here would feed a live skill into the destructive purge. Leave the row
     // untouched; a later re-run retries it.
-    return { row, outcome: 'fetch-error' }
+    return { row, outcome: 'fetch-error', httpStatus: fetched.status }
+  }
+  // SMI-7325: deterministic answers that are neither content nor a deletion. No write,
+  // and not 'fetch-error' (a symlink would otherwise inflate fetch_error_rate every run).
+  if (fetched.kind === 'unreadable') {
+    return {
+      row,
+      outcome: 'unreadable',
+      httpStatus: fetched.status,
+      reason: fetched.reason,
+      detail: fetched.detail,
+    }
+  }
+  if (fetched.kind === 'unavailable') {
+    return { row, outcome: 'unavailable', httpStatus: fetched.status }
   }
   if (fetched.kind === 'not-found') {
     const reason = `Repository deleted or not found: ${row.repo_url ?? '(no url)'}`
-    if (apply) await retagUnreachable(row, reason, 'quarantine:repo_gone', db)
-    return { row, outcome: 'repo-gone' }
+    if (retag) await retagUnreachable(row, reason, 'quarantine:repo_gone', db)
+    return { row, outcome: 'repo-gone', httpStatus: 404 }
   }
 
   // Step 3: run the fixed edge scanner.
@@ -336,6 +357,8 @@ export async function runSweep(
     casSkipped: 0,
     errors: 0,
     scanIncomplete: 0,
+    unreadable: 0,
+    unavailable: 0,
   }
   const keptRows: RowResult[] = []
   const goneRows: RowResult[] = []
@@ -353,58 +376,7 @@ export async function runSweep(
         processRow(r, headers, opts.apply, db, undefined, undefined, typosquatReferenceNames)
       )
     )
-    for (const r of results) {
-      const tag = `${r.row.author}/${r.row.name}`
-      switch (r.outcome) {
-        case 'cleared':
-          counts.cleared++
-          console.log(`  CLEAR  ${tag} (score ${r.score})`)
-          break
-        case 'sibling-recovered': // SMI-5437 W2: sibling rescan clean
-          counts.cleared++
-          console.log(`  CLEAR  ${tag} [sibling-clean] (score ${r.score})`)
-          break
-        case 'sibling-requarantined': // SMI-5437 W2: sibling still/newly malicious
-          keptRows.push(r)
-          console.warn(`  KEEP   ${tag} — sibling malicious`)
-          break
-        case 'live-touched':
-          counts.liveTouched++
-          break
-        case 'kept-security':
-          counts.keptSecurity++
-          keptRows.push(r)
-          break
-        case 'repo-gone':
-          counts.repoGone++
-          goneRows.push(r)
-          break
-        case 'parse-failed':
-          counts.parseFailed++
-          goneRows.push(r)
-          break
-        case 'fetch-error':
-          counts.fetchErrors++
-          break
-        case 'cas-skipped':
-          counts.casSkipped++
-          break
-        case 'scan-incomplete':
-          // SMI-6020: root or sibling scan hit the multiline iteration ceiling —
-          // counted separately, never folded into fetchErrors (see MAX_FETCH_ERROR_RATE).
-          counts.scanIncomplete++
-          console.warn(`  WARN   ${tag} — scan incomplete (multiline iteration ceiling)`)
-          break
-        case 'error':
-          counts.errors++
-          console.error(`  ERROR  ${tag} — left quarantined (DB update failed)`)
-          break
-        default:
-          // 'requarantined' can't arise here (loadCandidates filters quarantined=true);
-          // guard so a future filter change can never silently drop an outcome.
-          console.warn(`  WARN   ${tag} — unhandled outcome ${r.outcome}`)
-      }
-    }
+    for (const r of results) tallySweepOutcome(counts, keptRows, goneRows, r)
   }
 
   reportSweepSummary(counts, keptRows, goneRows, opts.apply)

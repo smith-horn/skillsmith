@@ -444,7 +444,8 @@ export async function runDiscovery(params: RunDiscoveryParams): Promise<IndexerR
         supabase,
         body.staleThresholdDays,
         dryRun,
-        backfillMode
+        backfillMode,
+        requestId
       )
       result.stale = staleResult.stale
       result.staleVerification = staleResult.staleVerification

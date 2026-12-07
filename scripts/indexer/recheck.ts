@@ -57,6 +57,15 @@
  * fetch-health signal is `recheck.fetch_error_rate` — recheck does not thread
  * rate-limit telemetry through `fetchSkillMd` in v1, so the `metadata.meta`
  * rate-limit fields are zero.
+ *
+ * STUCK ROWS (SMI-7325)
+ * ---------------------
+ * A live row whose SKILL.md cannot be refreshed (symlink, 451, 404, ...) used to be
+ * re-selected at the head of the oldest-first queue every run. `RECHECK_STUCK_ROW_MODE`
+ * (off | shadow | apply, unset = off) gates the fix: pass 1 pages by a (last_seen_at, id)
+ * keyset that skips rows with an active deferral, every stuck row is logged as a
+ * `recheck_row` line, and in `apply` the deferrals are written once, from a `finally`.
+ * Nothing here quarantines a row: a deferral only stops re-fetching it.
  */
 
 import type { SupabaseClient } from '@supabase/supabase-js'
@@ -73,6 +82,8 @@ import { fetchTyposquatReferenceSetSafe } from './typosquat-reference.ts'
 import {
   getRecheckMaxSiblingClears,
   loadPass3Candidates,
+  loadPass1Keyset,
+  countDeferredExcludedSafe,
   buildRecheckResult,
   zeroCounters,
   recheckAuditZeroFills,
@@ -80,6 +91,9 @@ import {
   isSiblingQuarantineRow,
   type RecheckResult,
 } from './recheck.helpers.ts'
+import { newTally, tallyRecheckOutcome, deferralFor, recheckRowLog } from './recheck.outcomes.ts'
+import { DeferralBuffer } from './recheck.deferrals.ts'
+import type { RecheckStuckRowMode } from './parse-env.ts'
 // Re-export so existing callers (run.ts) importing from recheck.ts still resolve.
 export type { RecheckResult }
 
@@ -128,17 +142,39 @@ const clamp = (n: number, lo: number, hi: number): number =>
  *
  * Both PASS 1+2 order by `last_seen_at` ASC — oldest rows are closest to the
  * 7-day gate (pass 1) or quarantined longest (pass 2), so most urgent first.
+ *
+ * SMI-7325: `keyset: true` loads PASS 1 through `recheck_pass1_page` (keyset cursor, skips
+ * rows with an active deferral) instead of OFFSET paging; `stats.dupRows` reports its
+ * de-dup canary. PASS 2 and 3 are unchanged (starved, out of scope).
  */
 export async function loadRecheckCandidates(
   db: SupabaseClient,
-  opts: { thresholdDays: number; cap: number }
+  opts: {
+    thresholdDays: number
+    cap: number
+    keyset?: boolean
+    stats?: { dupRows: number; stalled?: boolean }
+  }
 ): Promise<StaleQuarantinedRow[]> {
   const cutoff = new Date(Date.now() - opts.thresholdDays * 86_400_000).toISOString()
 
   // PASS 1 — prevention (live, aging, not yet quarantined).
-  const pass1 = await pageCandidates(db, 'pass1-prevention', opts.cap, (q) =>
-    q.eq('quarantined', false).lt('last_seen_at', cutoff).ilike('repo_url', 'https://github.com/%')
-  )
+  let pass1: StaleQuarantinedRow[]
+  if (opts.keyset) {
+    const loaded = await loadPass1Keyset(db, cutoff, opts.cap)
+    pass1 = loaded.rows
+    if (opts.stats) {
+      opts.stats.dupRows = loaded.dupRows
+      opts.stats.stalled = loaded.stalled
+    }
+  } else {
+    pass1 = await pageCandidates(db, 'pass1-prevention', opts.cap, (q) =>
+      q
+        .eq('quarantined', false)
+        .lt('last_seen_at', cutoff)
+        .ilike('repo_url', 'https://github.com/%')
+    )
+  }
 
   // PASS 2 — self-heal, only if cap remains after prevention.
   const remaining2 = opts.cap - pass1.length
@@ -206,8 +242,20 @@ export async function runRecheck(opts: {
   cap: number
   batch: number
   telemetry?: RateLimitTelemetry
+  /** SMI-7325: unset means `off` here, as in the env parser (shadow and apply are explicit). */
+  stuckRowMode?: RecheckStuckRowMode
+  /** SMI-7325: an unrecognised RECHECK_STUCK_ROW_MODE that was coerced to `off`. */
+  stuckRowModeInvalid?: string | null
 }): Promise<RecheckResult> {
   const { supabase, requestId, apply } = opts
+  const mode: RecheckStuckRowMode = opts.stuckRowMode ?? 'off'
+  // Deferrals are written only in `apply` AND when the run itself is live (RECHECK_DRY_RUN=false).
+  const writeDeferrals = mode === 'apply' && apply
+  if (opts.stuckRowModeInvalid != null) {
+    console.warn(
+      `[recheck] unrecognised RECHECK_STUCK_ROW_MODE ${JSON.stringify(opts.stuckRowModeInvalid)} — treating as off`
+    )
+  }
 
   // (a) KILLSWITCH — write one audit row, log, and bail before any fetch.
   if (!recheckEnabled()) {
@@ -246,7 +294,13 @@ export async function runRecheck(opts: {
 
   // (c) Build GitHub headers; (d) load candidates (three-pass preventive priority).
   const headers = await buildGitHubHeaders()
-  const rows = await loadRecheckCandidates(supabase, { thresholdDays, cap })
+  const loadStats: { dupRows: number; stalled?: boolean } = { dupRows: 0 }
+  const rows = await loadRecheckCandidates(supabase, {
+    thresholdDays,
+    cap,
+    keyset: mode !== 'off',
+    stats: loadStats,
+  })
 
   // SMI-6033 Wave 1 (Gap 7): ONE reference-set query for the whole recheck run
   // (it is a DB query — never per row), threaded into processRow so the sibling
@@ -272,157 +326,95 @@ export async function runRecheck(opts: {
   // Operators should investigate unusual auto-clear bursts.
   const siblingClearSpikeThreshold = Math.max(1, Math.floor(maxSiblingClears / 2))
 
-  // (e) Tally per-row outcomes in batches (polite GitHub concurrency).
-  let cleared = 0
-  let liveTouched = 0
-  let keptSecurity = 0
-  let requarantined = 0
-  let repoGone = 0
-  let parseFailed = 0
-  let fetchErrors = 0
-  let casSkipped = 0
-  let errors = 0
+  // SMI-5445 C2: mutable clear budget threaded into processRow so the cap is
+  // enforced BEFORE the DB write, not post-hoc. processRow checks-then-decrements
+  // synchronously before any DB await, which is race-free in Node.js even under Promise.all.
+  const clearBudget = { remaining: maxSiblingClears }
   // SMI-5436 Wave 2: sibling gate counter preserved for audit log schema compatibility.
   // Always 0 post-SMI-5437 (gate removed — sibling re-scan now runs inside processRow).
   const siblingGateSkipped = 0
-  // SMI-5437 Wave 2: sibling re-scan outcome counters.
-  let siblingRequarantined = 0
-  let siblingRecovered = 0
-  // SMI-5445 C2: deferred-cap tally (rows processRow returned 'deferred-cap' for).
-  let deferredCap = 0
-  // SMI-5445 M3: PASS-3 sibling-recovered sub-counter.
-  let pass3SiblingRecovered = 0
-  // SMI-6020 (design §3.3.6): scan-incomplete tally. NEVER folded into
-  // fetchErrors — see MAX_FETCH_ERROR_RATE's throttle guard below.
-  let scanIncomplete = 0
+  const tally = newTally()
+  if (loadStats.stalled) tally.errors++ // a stalled keyset cursor truncated the candidate list: partial run
+  const buffer = new DeferralBuffer()
+  let processed = 0
+  let flushStats = { written: 0, persistent: 0, skippedThrottled: 0, cleared: 0, errors: 0 }
+  const excluded =
+    mode === 'off'
+      ? { count: 0, failed: false }
+      : await countDeferredExcludedSafe(supabase, thresholdDays)
+  if (excluded.failed) tally.errors++ // visible as a partial run: the RPC is missing or failing
 
-  // SMI-5445 C2: mutable clear budget threaded into processRow so the cap is
-  // enforced BEFORE the DB write, not post-hoc in the switch below. processRow
-  // checks-then-decrements synchronously before any DB await, which is race-free
-  // in Node.js even under Promise.all: all budget checks complete in the current
-  // tick before any I/O resumes in microtask queue callbacks.
-  const clearBudget = { remaining: maxSiblingClears }
-
-  for (let i = 0; i < rows.length; i += batch) {
-    const slice = rows.slice(i, i + batch)
-    // SMI-5437: sibling gate removed. All rows now pass to processRow, which runs
-    // sibling re-scan internally on quarantined=true rows with clean SKILL.md.
-    // SMI-5445 C2: clearBudget is shared across all rows so processRow can gate
-    // the write before it happens — the cap is enforced at the source, not post-hoc.
-    const results = await Promise.all(
-      slice.map((r) =>
-        processRow(
-          r,
-          headers,
-          apply,
-          supabase,
-          opts.telemetry ?? newRateLimitTelemetry(),
-          clearBudget,
-          typosquatReferenceNames
+  // (e) Tally per-row outcomes in batches (polite GitHub concurrency). The deferral buffer is
+  // flushed in `finally` so a throw (or a Wave 2 budget/deadline stop) still records what the
+  // run learned (SMI-7325 R3-16).
+  try {
+    for (let i = 0; i < rows.length; i += batch) {
+      const slice = rows.slice(i, i + batch)
+      // SMI-5437: all rows pass to processRow (sibling re-scan runs inside it); SMI-5445 C2:
+      // clearBudget is shared so the cap is enforced at the source.
+      const results = await Promise.all(
+        slice.map((r) =>
+          processRow(
+            r,
+            headers,
+            apply,
+            supabase,
+            opts.telemetry ?? newRateLimitTelemetry(),
+            clearBudget,
+            typosquatReferenceNames,
+            mode !== 'off' // SMI-7325: no no-op retag UPDATE for live rows
+          )
         )
       )
-    )
-    for (const r of results) {
-      switch (r.outcome) {
-        case 'cleared':
-          cleared++
-          break
-        // SMI-5437 Wave 2: sibling-recovered is additive — increments both
-        // cleared AND sibling_recovered (the skill was unquarantined after sibling
-        // rescan confirmed all siblings clean).
-        // SMI-5445 C2: the cap was enforced inside processRow before the DB write;
-        // a 'sibling-recovered' outcome here means the clear already happened.
-        case 'sibling-recovered':
-          cleared++
-          siblingRecovered++
-          // SMI-5445 M3: track whether this was a PASS-3 sibling-quarantine row.
-          // Keyed on the SAME canonical predicate as pass3Count above so the two
-          // counters stay consistent (SMI-5445 C2-low reconciliation).
-          if (isSiblingQuarantineRow(r.row)) {
-            pass3SiblingRecovered++
-          }
-          break
-        case 'live-touched':
-          liveTouched++
-          break
-        case 'kept-security':
-          keptSecurity++
-          break
-        case 'requarantined':
-          requarantined++
-          break
-        // SMI-5437 Wave 2: sibling-requarantined is additive — increments both
-        // requarantined AND sibling_requarantined (sibling still/newly malicious).
-        case 'sibling-requarantined':
-          requarantined++
-          siblingRequarantined++
-          break
-        case 'repo-gone':
-          repoGone++
-          break
-        case 'parse-failed':
-          parseFailed++
-          break
-        case 'fetch-error':
-          fetchErrors++
-          break
-        case 'cas-skipped':
-          casSkipped++
-          break
-        // SMI-6020 (design §3.3.6): a scan hit the multiline iteration ceiling —
-        // a scan-integrity gap, not a fetch failure. Counted separately so it can
-        // never inflate fetchErrorRate / trip the throttle guard below.
-        case 'scan-incomplete':
-          scanIncomplete++
-          break
-        case 'error':
-          errors++
-          break
-        // SMI-5445 C2: 'deferred-cap' is now emitted directly by processRow when
-        // the clearBudget is exhausted before the DB write. The row stays
-        // quarantined=true; no DB write or audit row was issued.
-        case 'deferred-cap':
-          deferredCap++
-          break
-        default:
-          // Defense-in-depth (mirrors runSweep's guard): a future outcome added
-          // without a case here would otherwise be silently dropped from the run
-          // counters — the exact invisible-success class SMI-5377 fixed.
-          console.warn(`recheck: unhandled processRow outcome ${r.outcome} — not counted`)
+      for (const r of results) {
+        processed++
+        tallyRecheckOutcome(tally, r)
+        if (mode === 'off') continue
+        const line = recheckRowLog(r, writeDeferrals)
+        if (line) console.log(JSON.stringify(line))
+        const deferral = deferralFor(r)
+        if (deferral) buffer.add(deferral)
+        else if (r.outcome === 'live-touched' && r.row.quarantined === false) buffer.touch(r.row.id)
       }
+    }
+  } finally {
+    if (writeDeferrals) {
+      const rate = processed > 0 ? tally.fetchErrors / processed : 0
+      flushStats = await buffer.flush(supabase, { throttled: rate > MAX_FETCH_ERROR_RATE })
     }
   }
 
   // SMI-5445 C2: spike alert — an abnormal auto-clear wave should be investigated.
-  if (siblingRecovered > siblingClearSpikeThreshold) {
+  if (tally.siblingRecovered > siblingClearSpikeThreshold) {
     console.warn(
-      `[recheck] SPIKE ALERT: ${siblingRecovered} sibling-quarantine clears in a single run ` +
+      `[recheck] SPIKE ALERT: ${tally.siblingRecovered} sibling-quarantine clears in a single run ` +
         `(threshold ${siblingClearSpikeThreshold}). Investigate for evidence-scrubbing or ` +
-        `unusual fixture state. Run: sibling_recovered=${siblingRecovered}, deferredCap=${deferredCap}`
+        `unusual fixture state. Run: sibling_recovered=${tally.siblingRecovered}, ` +
+        `deferredCap=${tally.deferredCap}`
     )
   }
 
   // (f) Derive run-level signals.
   const total = rows.length
-  const fetchErrorRate = total > 0 ? fetchErrors / total : 0
+  const fetchErrorRate = total > 0 ? tally.fetchErrors / total : 0
   const capSaturated = rows.length >= cap
 
   // (g) Assemble the recheck counters (killswitch off on a live run).
   const counters: RecheckAuditCounters = {
     candidate_count: total,
-    live_touched: liveTouched,
-    cleared,
-    kept_security: keptSecurity,
-    requarantined,
-    repo_gone: repoGone,
-    parse_failed: parseFailed,
-    fetch_error: fetchErrors,
-    cas_skipped: casSkipped,
-    errors,
+    live_touched: tally.liveTouched,
+    cleared: tally.cleared,
+    kept_security: tally.keptSecurity,
+    requarantined: tally.requarantined,
+    repo_gone: tally.repoGone,
+    parse_failed: tally.parseFailed,
+    fetch_error: tally.fetchErrors,
+    cas_skipped: tally.casSkipped,
+    errors: tally.errors,
     sibling_gate_skipped: siblingGateSkipped,
     // SMI-5437 Wave 2: sibling re-scan outcome counters. Additive with cleared/requarantined.
-    sibling_requarantined: siblingRequarantined,
-    sibling_recovered: siblingRecovered,
+    sibling_requarantined: tally.siblingRequarantined,
+    sibling_recovered: tally.siblingRecovered,
     fetch_error_rate: fetchErrorRate,
     cap_saturated: capSaturated,
     killswitch_engaged: false,
@@ -430,19 +422,32 @@ export async function runRecheck(opts: {
     pass1_count: pass1Count,
     pass2_count: pass2Count,
     pass3_count: pass3Count,
-    pass3_sibling_recovered: pass3SiblingRecovered,
+    pass3_sibling_recovered: tally.pass3SiblingRecovered,
     // SMI-5445 C2: deferred-cap count (rows that hit the per-run sibling-clear cap).
-    deferred_cap: deferredCap,
+    deferred_cap: tally.deferredCap,
     // SMI-6020 (design §3.3.6): rows whose scan hit the multiline iteration ceiling.
-    scan_incomplete: scanIncomplete,
+    scan_incomplete: tally.scanIncomplete,
+    // SMI-7325: stuck-row classification (counted in every mode) and deferral bookkeeping.
+    unreadable: tally.unreadable,
+    unavailable: tally.unavailable,
+    not_found_live: tally.notFoundLive,
+    unparseable_live: tally.unparseableLive,
+    deferred_written: flushStats.written,
+    deferred_excluded: excluded.count,
+    deferral_writes_skipped_throttled: flushStats.skippedThrottled,
+    deferral_flush_errors: flushStats.errors,
+    dup_rows: loadStats.dupRows,
+    stuck_mode: mode,
   }
 
   // (h) Classify the audit result; a throttled recheck is a prevention OUTAGE.
   const throttled = fetchErrorRate > MAX_FETCH_ERROR_RATE
-  const eventResult: 'success' | 'partial' = errors > 0 || throttled ? 'partial' : 'success'
+  // A failed deferral write is a partial run: the rows will be re-fetched next run, and nothing else says so.
+  const eventResult: 'success' | 'partial' =
+    tally.errors > 0 || flushStats.errors > 0 || throttled ? 'partial' : 'success'
   if (throttled) {
     console.warn(
-      `[recheck] ${fetchErrors}/${total} rows hit transient fetch errors ` +
+      `[recheck] ${tally.fetchErrors}/${total} rows hit transient fetch errors ` +
         `(> ${MAX_FETCH_ERROR_RATE * 100}%). This is a PREVENTION OUTAGE: the ` +
         `last_seen_at touches are unreliable, materially different from a quiet ` +
         `0-cleared run. Re-run when GitHub is not rate-limiting.`
