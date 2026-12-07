@@ -4,8 +4,14 @@
  */
 
 import { describe, it, expect } from 'vitest'
-import { type SkillSearchResult, type SearchResult, type Skill } from '@skillsmith/core'
 import {
+  type SkillSearchResult,
+  type SearchResult,
+  type Skill,
+  type ApiSearchResult,
+} from '@skillsmith/core'
+import {
+  mapApiSkillToSearchResult,
   compatibilityWantedSlugs,
   computeCompatRank,
   sortByCompatRank,
@@ -353,5 +359,57 @@ describe('computeLocalCompatFetchLimit (SMI-5929 code-review finding)', () => {
   it('caps the widened fetch at 100', () => {
     expect(computeLocalCompatFetchLimit(50, true)).toBe(100)
     expect(computeLocalCompatFetchLimit(100, true)).toBe(100)
+  })
+})
+
+// SMI-7284 (GitHub #3254): API results must show the registry category the
+// server filtered on, not a category guessed from tags. Each fixture's tags
+// map to no category, so a tag-only mapper returns 'other' for all of them.
+describe('mapApiSkillToSearchResult category (SMI-7284)', () => {
+  function apiRow(categories: string[] | undefined, tags: string[] = []): ApiSearchResult {
+    return {
+      id: 'acme/skill',
+      name: 'skill',
+      description: null,
+      author: 'acme',
+      quality_score: 0.5,
+      trust_tier: 'community',
+      tags,
+      ...(categories !== undefined ? { categories } : {}),
+    }
+  }
+
+  it('uses the registry category when tags map to nothing', () => {
+    expect(mapApiSkillToSearchResult(apiRow(['testing'])).category).toBe('testing')
+    expect(mapApiSkillToSearchResult(apiRow(['testing'], ['random'])).category).toBe('testing')
+  })
+
+  it('normalises registry display names to the enum', () => {
+    expect(mapApiSkillToSearchResult(apiRow(['AI/ML'])).category).toBe('ai-ml')
+    expect(mapApiSkillToSearchResult(apiRow(['Database'])).category).toBe('database')
+    expect(mapApiSkillToSearchResult(apiRow(['integrations'])).category).toBe('integration')
+    expect(mapApiSkillToSearchResult(apiRow(['Science'])).category).toBe('science')
+  })
+
+  it('prefers the requested category when a skill has several', () => {
+    const row = apiRow(['devops', 'testing'])
+    expect(mapApiSkillToSearchResult(row, 'testing').category).toBe('testing')
+    expect(mapApiSkillToSearchResult(row, 'devops').category).toBe('devops')
+  })
+
+  it('skips registry names outside the enum', () => {
+    // 'product' exists in prod's categories table but not in SkillCategory.
+    expect(mapApiSkillToSearchResult(apiRow(['product', 'testing'])).category).toBe('testing')
+  })
+
+  it('takes the first mappable category when no filter was requested', () => {
+    expect(mapApiSkillToSearchResult(apiRow(['devops', 'testing'])).category).toBe('devops')
+  })
+
+  it('falls back to tags when the registry category is missing or unmappable', () => {
+    expect(mapApiSkillToSearchResult(apiRow(undefined, ['jest'])).category).toBe('testing')
+    expect(mapApiSkillToSearchResult(apiRow([], ['jest'])).category).toBe('testing')
+    expect(mapApiSkillToSearchResult(apiRow(['product'], ['jest'])).category).toBe('testing')
+    expect(mapApiSkillToSearchResult(apiRow(undefined, [])).category).toBe('other')
   })
 })
