@@ -6,9 +6,9 @@
  * Identical from the first exported constant to EOF (pinned by
  * quarantine-returning-twin-parity.test.ts); only this header and the import differ.
  *
- * `quarantineSkillsBatch` (quarantine.ts) stays for its other callers: it counts
- * rows, so a caller that needs the actual ids cannot use it, and it falls back to
- * direct updates on an RPC error. The stale sweep needs neither behaviour.
+ * This is the stale sweep's only batch quarantine path: it returns the actual ids
+ * of the rows it quarantined and fails closed (no direct-update fallback) when the
+ * RPC is missing or errors.
  */
 import type { SupabaseClient } from '@supabase/supabase-js'
 
