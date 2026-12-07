@@ -21,28 +21,8 @@ import {
 import {
   extractCategoryFromTags,
   mapTrustTierFromDb,
-  normalizeApiCategory,
+  pickRegistryCategory,
 } from '../utils/validation.js'
-
-/**
- * SMI-7284: pick the category to show for an API result from its registry
- * categories (skill_categories, hydrated by skills-search). The server filters
- * on these, so showing them keeps the label consistent with the filter.
- * Prefers the category the caller asked for, because a skill can belong to
- * several and the API does not order them. Names outside the enum are skipped.
- * Returns null when nothing maps, so the caller can fall back to tags.
- */
-export function pickRegistryCategory(
-  names: readonly string[] | undefined,
-  requested?: SkillCategory
-): SkillCategory | null {
-  if (!names) return null
-  const mapped = names
-    .map((name) => normalizeApiCategory(name))
-    .filter((c): c is SkillCategory => c !== null)
-  if (requested !== undefined && mapped.includes(requested)) return requested
-  return mapped[0] ?? null
-}
 
 /**
  * SMI-5896: Default/bound for the MCP search tool's `limit` parameter.
@@ -266,7 +246,7 @@ export function resolveDefaultCompatibility(
  * SMI-2760: compatibility tags (read via cast — see inline comment below).
  * SMI-5327: SPDX license.
  * SMI-5563: security summary via the shared deriveSecuritySummaryFromApiSkill helper.
- * SMI-7284: category comes from the registry (see pickRegistryCategory), with
+ * SMI-7284: category comes from the registry (utils/validation.ts pickRegistryCategory), with
  * tag inference only as a fallback. Pass the requested filter category so a
  * multi-category skill shows the one it matched on. Don't pass this function
  * straight to Array.map: map's index argument would land in `requestedCategory`.

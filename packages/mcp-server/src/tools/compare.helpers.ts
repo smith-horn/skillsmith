@@ -7,7 +7,7 @@ import type { MCPTrustTier as TrustTier, ApiSearchResult } from '@skillsmith/cor
 import {
   mapTrustTierFromDb,
   extractCategoryFromTags,
-  normalizeApiCategory,
+  pickRegistryCategory,
 } from '../utils/validation.js'
 import type {
   ExtendedSkill,
@@ -287,9 +287,9 @@ export function dbSkillToExtended(dbSkill: DbSkillRecord): ExtendedSkill {
  * local-DB one — resolveSkillApiFirst (packages/core) now tries the registry
  * API first, so compare needs an API-shape converter it previously never had.
  *
- * Category resolution mirrors get-skill.ts's API-path preference (the API's
- * `categories[0]`, falling back to tag inference) rather than inventing a
- * third category-resolution strategy for this one call site.
+ * Category resolution uses the same pickRegistryCategory as get_skill and
+ * search (SMI-7284), falling back to tag inference, so the three tools agree
+ * about the same skill.
  *
  * Note: the registry API does not return per-skill dependency data for
  * compare's purposes — always `[]` here too, mirroring dbSkillToExtended's
@@ -304,7 +304,7 @@ export function apiSkillToExtended(apiSkill: ApiSearchResult): ExtendedSkill {
     author: apiSkill.author || 'unknown',
     repository: apiSkill.repo_url || undefined,
     version: undefined,
-    category: normalizeApiCategory(apiSkill.categories?.[0]) ?? extractCategoryFromTags(tags),
+    category: pickRegistryCategory(apiSkill.categories) ?? extractCategoryFromTags(tags),
     trustTier: mapTrustTierFromDb(apiSkill.trust_tier as TrustTier),
     score: Math.round((apiSkill.quality_score ?? 0) * 100),
     scoreBreakdown: undefined,

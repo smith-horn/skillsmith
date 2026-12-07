@@ -41,7 +41,7 @@ import {
   isValidSkillId,
   mapTrustTierFromDb,
   extractCategoryFromTags,
-  normalizeApiCategory,
+  pickRegistryCategory,
 } from '../utils/validation.js'
 
 /**
@@ -278,11 +278,10 @@ async function executeGetSkillImpl(
       version: undefined,
       // SMI-4240: Prefer the category joined from skill_categories by the API
       // (populated by the indexer's classifier) over tag-based inference.
-      // normalizeApiCategory handles case/slash/pluralization drift between
-      // the DB categories table and the SkillCategory enum; null falls back
-      // to tag inference for skills where the API didn't return a category.
-      category:
-        normalizeApiCategory(apiSkill.categories?.[0]) ?? extractCategoryFromTags(apiSkill.tags),
+      // pickRegistryCategory (SMI-7284) is shared with search and skill_compare
+      // so all three agree; it normalises case/slash/plural drift and skips
+      // names outside the enum. null falls back to tag inference.
+      category: pickRegistryCategory(apiSkill.categories) ?? extractCategoryFromTags(apiSkill.tags),
       trustTier: mapTrustTierFromDb(apiSkill.trust_tier as import('@skillsmith/core').TrustTier),
       score: Math.round((apiSkill.quality_score ?? 0) * 100),
       scoreBreakdown: undefined,

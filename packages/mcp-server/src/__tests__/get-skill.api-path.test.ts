@@ -94,6 +94,23 @@ describe('executeGetSkill (API path)', () => {
       const result = await executeGetSkill({ id: 'x/y' }, context)
       expect(result.skill.category).toBe('testing')
     })
+
+    // SMI-7284: an unmappable first name must not hide a valid second one,
+    // or get_skill and search disagree about the same skill.
+    it('skips a first registry name outside the enum (SMI-7284)', async () => {
+      context = await createApiMockContext({
+        apiSkill: {
+          id: 'x/y',
+          name: 'y',
+          trust_tier: 'community',
+          tags: ['random'],
+        },
+        categories: ['product', 'testing'],
+      })
+
+      const result = await executeGetSkill({ id: 'x/y' }, context)
+      expect(result.skill.category).toBe('testing')
+    })
   })
 
   describe('security summary derivation', () => {
