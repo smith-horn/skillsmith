@@ -24,7 +24,9 @@
 -- WHAT IT ASSERTS (properties, not index names; the reasons are in the rehearsal's S5 header):
 --   * bounded reads from skills on the first page and on a page ~5,000 rows deep (cursor applied as an index
 --     condition, not a Filter that reads everything before the cursor);
---   * no Sort or Incremental Sort node (ORDER BY last_seen_at, id served by index order);
+--   * no Sort over skills: only an Incremental Sort presorted on last_seen_at (it re-sorts one tie group by id)
+--     or a Sort with no skills scan beneath it (the deferrals side of a merge join), with the largest
+--     last_seen_at tie group under the slack (owner decision 2026-12-07);
 --   * the excluded count does not sequentially scan skills;
 --   * each function call finishes inside 8 s.
 -- There is deliberately NO requirement for an Anti join node: how the planner executes the deferral exclusion
@@ -32,10 +34,11 @@
 -- skills is read is. The plans are printed as NOTICEs for a human to read. Before the first `apply` run prod has
 -- no deferral rows, so the bounded-read and no-Sort checks are what the run can prove. The first-page bound is
 -- limit + the rows the anti-join hides under the page predicate (public.recheck_excluded_count: each is read
--- once and skipped) + slack; the deep-page bound stays limit + slack because its cursor skips every earlier row,
--- deferred or not.
--- It also prints (NOTICE only, never a failure) how many old live rows are NOT github.com rows: recheck never
--- refreshes them, so they sit at the oldest end of the order and inflate first-page reads.
+-- once and skipped) + old live non-github rows + slack. The deep-page bound is limit + the rows deferrals hide
+-- PAST its cursor + the old non-github count as an upper bound (rows past the cursor are a subset) + slack: its
+-- cursor skips every earlier row. A deep bound too wide to tell a Filter cursor from an index condition FAILS.
+-- Old live rows that are NOT github.com rows are counted and printed: recheck never refreshes them, so they sit
+-- at the oldest end of the order and inflate first-page reads.
 -- ============================================================================
 
 \set ON_ERROR_STOP on
@@ -119,15 +122,15 @@ $pc$;
 -- Its own TOP-LEVEL statement with its own timeout: Postgres arms statement_timeout once per top-level
 -- statement, so a SET LOCAL inside a DO block does not re-arm it (measured on staging, 2026-12-04: an in-block
 -- 1 s timeout did not cancel pg_sleep(3); a top-level one did). Capped at 5,001 rows.
+-- ONE scan: LIMIT 5001 bounds the work only when matches are common, so with few or no non-github rows this
+-- count reads every old live row (measured on prod 2026-12-07: 430,171 old live rows, 0 non-github, 4.5 s).
+-- The deep page's non-github allowance reuses this count as an UPPER BOUND instead of scanning again: rows
+-- past the cursor are a subset of these (same cutoff, same predicate, plus the cursor condition). A second
+-- past-cursor scan took another 4.8 s and, with this one, overran the 10 s cap (plan check run 1, 2026-12-07).
 SET LOCAL statement_timeout = '10s';
 DO $pn$
 DECLARE
   v_nonurl bigint;
-  v_cutts  timestamptz := now() - interval '5 days';
-  v_cs     timestamptz := current_setting('smi7325.cur_seen')::timestamptz;
-  v_ci     text := current_setting('smi7325.cur_id');
-  v_dnon   bigint;
-  v_dhid   bigint;
 BEGIN
   SELECT count(*) INTO v_nonurl FROM (
     SELECT 1 FROM public.skills s
@@ -135,38 +138,61 @@ BEGIN
        AND s.repo_url NOT ILIKE 'https://github.com/%'
      LIMIT 5001) capped;
   RAISE NOTICE 'P1 old live non-github rows (capped at 5001): %', v_nonurl;
-  -- Carried into the next DO block (a separate block cannot see this one's variables) through a
-  -- transaction-local setting; set_config is not a write, so it is allowed in READ ONLY.
+  -- Carried into later DO blocks (a separate block cannot see this one's variables) through
+  -- transaction-local settings; set_config is not a write, so it is allowed in READ ONLY.
   PERFORM set_config('smi7325.nonurl', v_nonurl::text, true);
+  PERFORM set_config('smi7325.deep_nonurl', v_nonurl::text, true);
+EXCEPTION WHEN query_canceled THEN
+  -- Unknown: assume the cap. The first page stays generous; the deep-page discrimination check below then
+  -- FAILS CLOSED (a bound this wide cannot tell a Filter cursor from an index condition), loudly.
+  PERFORM set_config('smi7325.nonurl', '5001', true);
+  PERFORM set_config('smi7325.deep_nonurl', '5001', true);
+  RAISE NOTICE 'P1 old live non-github row count skipped: it exceeded 10 s (assuming the 5001 cap)';
+END
+$pn$;
 
-  -- The deep-page allowances, counted PAST the cursor only, under the page's cutoff and predicate: a page that
-  -- starts at the cursor can only read rows after it, so allowing for rows before it would make the deep bound
-  -- so wide that a cursor applied as a Filter (which reads everything before the cursor) would pass.
-  -- Bounded in time here, at the top-level 10 s: the non-github count is LIMIT-capped (and a range scan of the
-  -- live partial index past the cursor); the hidden-row count drives from the small deferrals table.
-  SELECT count(*) INTO v_dnon FROM (
-    SELECT 1 FROM public.skills s
-     WHERE NOT s.quarantined AND s.last_seen_at < v_cutts AND s.repo_url NOT ILIKE 'https://github.com/%'
-       AND (s.last_seen_at, s.id) > (v_cs, v_ci)
-     LIMIT 5001) capped;
+-- The deep page's other allowance: rows hidden by active deferrals PAST the cursor, under the page's cutoff and
+-- predicate (a page that starts at the cursor reads only rows after it). It drives from the small deferrals
+-- table. Its own top-level statement and 10 s cap, so it cannot share a budget with the scan above.
+SET LOCAL statement_timeout = '10s';
+DO $ph$
+DECLARE
+  v_cutts timestamptz := now() - interval '5 days';
+  v_cs    timestamptz := current_setting('smi7325.cur_seen')::timestamptz;
+  v_ci    text := current_setting('smi7325.cur_id');
+  v_dhid  bigint;
+BEGIN
   SELECT count(*) INTO v_dhid
     FROM public.recheck_deferrals d
     JOIN public.skills s ON s.id = d.skill_id
    WHERE NOT s.quarantined AND s.last_seen_at < v_cutts AND s.repo_url ILIKE 'https://github.com/%'
      AND d.seen_at = s.last_seen_at AND d.deferred_until > now()
      AND (s.last_seen_at, s.id) > (v_cs, v_ci);
-  RAISE NOTICE 'P1 past the deep-page cursor: non-github rows (capped at 5001): %; rows hidden by active deferrals: %', v_dnon, v_dhid;
-  PERFORM set_config('smi7325.deep_nonurl', v_dnon::text, true);
+  RAISE NOTICE 'P1 past the deep-page cursor: rows hidden by active deferrals: %', v_dhid;
   PERFORM set_config('smi7325.deep_hidden', v_dhid::text, true);
 EXCEPTION WHEN query_canceled THEN
-  -- Unknown: assume the cap. The first page stays generous; the deep-page discrimination check below then
-  -- FAILS CLOSED (a bound this wide cannot tell a Filter cursor from an index condition), loudly.
-  PERFORM set_config('smi7325.nonurl', '5001', true);
-  PERFORM set_config('smi7325.deep_nonurl', '5001', true);
   PERFORM set_config('smi7325.deep_hidden', '5001', true);
-  RAISE NOTICE 'P1 old live non-github / deferral allowance counts skipped: they exceeded 10 s (assuming the 5001 cap)';
+  RAISE NOTICE 'P1 deferral-hidden row count skipped: it exceeded 10 s (assuming the 5001 cap)';
 END
-$pn$;
+$ph$;
+
+-- The largest last_seen_at tie group among old live rows. An allowed Incremental Sort (below) re-sorts ties by
+-- id, and a keyset cursor reads the rest of its own tie group, so each page's extra reads are one tie group:
+-- it must stay under the slack. Measured on prod 2026-12-07: largest group 100 (rows touched in 100-row
+-- batches), 8.1 s. Its own top-level statement with a 30 s cap; NOT caught, so a timeout fails the check.
+SET LOCAL statement_timeout = '30s';
+DO $pt$
+DECLARE
+  v_tie bigint;
+BEGIN
+  SELECT coalesce(max(n), 0) INTO v_tie FROM (
+    SELECT count(*) AS n FROM public.skills s
+     WHERE NOT s.quarantined AND s.last_seen_at < now() - interval '5 days'
+     GROUP BY s.last_seen_at) g;
+  RAISE NOTICE 'P1 largest last_seen_at tie group among old live rows: %', v_tie;
+  PERFORM set_config('smi7325.max_tie', v_tie::text, true);
+END
+$pt$;
 SET LOCAL statement_timeout = '60s';
 
 DO $p1$
@@ -188,20 +214,25 @@ DECLARE
   v_seen   timestamptz;
   v_id     text;
   v_plan   jsonb;
+  v_sort   jsonb;
+  v_tie    bigint;
   v_reads  numeric;
   v_label  text;
   v_sql    text;
   t0       timestamptz;
   t1       timestamptz;
 BEGIN
-  -- Everything carried from the earlier blocks must be there. Both $pn$ paths always set the values, so a
+  -- Everything carried from the earlier blocks must be there. Every path of $pn$ and $ph$ sets its values, so a
   -- missing one means the carry broke; assuming a default would silently widen the bounds, so fail instead.
   IF nullif(current_setting('smi7325.nonurl', true), '') IS NULL THEN
     RAISE EXCEPTION 'P1 FAIL: the non-github count was not carried from $pn$';
   END IF;
   IF nullif(current_setting('smi7325.deep_nonurl', true), '') IS NULL
      OR nullif(current_setting('smi7325.deep_hidden', true), '') IS NULL THEN
-    RAISE EXCEPTION 'P1 FAIL: the deep-page allowances were not carried from $pn$';
+    RAISE EXCEPTION 'P1 FAIL: the deep-page allowances were not carried from $pn$ and $ph$';
+  END IF;
+  IF nullif(current_setting('smi7325.max_tie', true), '') IS NULL THEN
+    RAISE EXCEPTION 'P1 FAIL: the tie-group size was not carried from $pt$';
   END IF;
   IF nullif(current_setting('smi7325.cur_seen', true), '') IS NULL
      OR nullif(current_setting('smi7325.cur_id', true), '') IS NULL THEN
@@ -212,6 +243,10 @@ BEGIN
   v_dhid := current_setting('smi7325.deep_hidden')::bigint;
   v_seen := current_setting('smi7325.cur_seen')::timestamptz;
   v_id := current_setting('smi7325.cur_id');
+  v_tie := current_setting('smi7325.max_tie')::bigint;
+  IF v_tie >= v_slack THEN
+    RAISE EXCEPTION 'P1 FAIL: a last_seen_at tie group of % rows reaches the slack %, so an Incremental Sort or a cursor tie could exceed the bound', v_tie, v_slack;
+  END IF;
 
   -- First-page bound: the page, plus the EXACT rows the anti-join hides under the page predicate (each is read
   -- once and skipped: that is what public.recheck_excluded_count counts), plus slack. A deferral whose row has
@@ -227,13 +262,15 @@ BEGIN
   -- Old live NON-github rows are never refreshed by recheck, sit at the oldest end of the order, and are
   -- read once and filtered out by repo_url on every page that starts before them: they are allowance too.
   -- The FIRST page starts at the beginning and gets every allowance. The DEEP page starts at the cursor, so it
-  -- gets only what lies PAST the cursor (counted above): that is what keeps its bound narrow enough to catch a
-  -- cursor applied as a Filter, which reads everything BEFORE the cursor.
+  -- gets only what lies PAST the cursor: the hidden rows counted past it in $ph$, and for non-github rows the
+  -- whole old non-github count as an upper bound (rows past the cursor are a subset). That keeps its bound narrow
+  -- enough to catch a cursor applied as a Filter, which reads everything BEFORE the cursor, while the non-github
+  -- count is small; when it is not, the check below fails closed.
   v_first := v_limit + v_excl + v_nonurl + v_slack;
   v_deep := v_limit + v_dhid + v_dnon + v_slack;
   RAISE NOTICE 'P1 active deferrals: %; rows the anti-join hides (recheck_excluded_count): %; old non-github rows (capped): %; first-page bound: %',
     v_defer, v_excl, v_nonurl, v_first;
-  RAISE NOTICE 'P1 past the cursor: hidden rows: %; non-github rows (capped): %; deep-page bound: % (limit % + hidden + non-github + slack %)',
+  RAISE NOTICE 'P1 past the cursor: hidden rows: %; non-github rows (upper bound: all old non-github, capped): %; deep-page bound: % (limit % + hidden + non-github + slack %)',
     v_dhid, v_dnon, v_deep, v_limit, v_slack;
   -- The cursor sits 4,999 rows in. A deep bound that reaches limit + 4,999 would admit a cursor applied as a
   -- Filter (it reads those 4,999 earlier rows plus the page), so the page proves nothing: fail instead of passing.
@@ -268,9 +305,26 @@ BEGIN
     IF v_reads > v_bound THEN
       RAISE EXCEPTION 'P1 FAIL: the % plan read % rows from skills (bound %)', v_label, v_reads, v_bound;
     END IF;
-    IF jsonb_path_exists(v_plan, 'strict $.** ? (@."Node Type" like_regex "Sort$")') THEN
-      RAISE EXCEPTION 'P1 FAIL: the % plan contains a Sort: ORDER BY is not served by index order', v_label;
-    END IF;
+    -- Sorts (owner decision 2026-12-07, after run 2 on prod): bounded reads are the property, so two sorts are
+    -- allowed and every other one FAILS.
+    --   * An Incremental Sort whose presorted key is last_seen_at: the rows arrive in index order and only ties
+    --     are re-sorted by id, so its extra reads are one tie group (checked against the slack in $pt$).
+    --   * A plain Sort with no skills scan beneath it: the deferrals side of a merge join (a small table).
+    -- A plain Sort over skills reads the whole candidate range before returning a row.
+    FOR v_sort IN
+      SELECT n FROM jsonb_path_query(v_plan, 'strict $.** ? (@."Node Type" like_regex "Sort$")') AS n
+    LOOP
+      IF v_sort->>'Node Type' = 'Incremental Sort'
+         AND v_sort->'Presorted Key'->>0 IN ('s.last_seen_at', 'last_seen_at') THEN
+        CONTINUE;
+      END IF;
+      IF v_sort->>'Node Type' = 'Sort'
+         AND NOT jsonb_path_exists(v_sort, 'strict $.** ? (@."Relation Name" == "skills")') THEN
+        CONTINUE;
+      END IF;
+      RAISE EXCEPTION 'P1 FAIL: the % plan contains a % that is not allowed (presorted key %): ORDER BY is not served by index order',
+        v_label, v_sort->>'Node Type', coalesce(v_sort->>'Presorted Key', 'none');
+    END LOOP;
     RAISE NOTICE 'P1 % PASS: % rows read from skills', v_label, v_reads;
   END LOOP;
 
@@ -292,7 +346,7 @@ BEGIN
   PERFORM public.recheck_excluded_count(v_cutts);
   t1 := clock_timestamp();
   IF t1 - t0 > interval '8 seconds' THEN RAISE EXCEPTION 'P1 FAIL: recheck_excluded_count took %', t1 - t0; END IF;
-  RAISE NOTICE 'P1 PASS: bounded reads, no Sort, no Seq Scan in the count; count in %', t1 - t0;
+  RAISE NOTICE 'P1 PASS: bounded reads, only allowed sorts, tie groups under the slack, no Seq Scan in the count; count in %', t1 - t0;
 END
 $p1$;
 

@@ -15,6 +15,7 @@
 
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { readFileSync } from 'node:fs'
+import * as ts from 'typescript'
 import { resolve, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { SupabaseClient } from '@supabase/supabase-js'
@@ -68,21 +69,38 @@ const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..', '
 const DENO_MAINTENANCE = resolve(REPO_ROOT, 'supabase/functions/indexer/maintenance-helpers.ts')
 const DENO_DISCOVERY = resolve(REPO_ROOT, 'supabase/functions/indexer/discovery-orchestrator.ts')
 const NODE_DISCOVERY = resolve(REPO_ROOT, 'scripts/indexer/discovery-orchestrator.phase-split.ts')
-// Any threshold identifier (Deno names it staleThresholdDays, Node discovery names it threshold).
-const SWEEP_CALL = /reconcileStaleSkills\(\s*supabase\s*,\s*\w+\s*,\s*requestId\s*\)/g
+// Source pins read the SYNTAX TREE, not the text: comments, strings, template literals and regex literals
+// are not calls, so none of them can satisfy or hide a pin (PR #3343 gate: a comment-stripping regex was
+// fooled by a `//` in a template string and could eat code after a regex literal).
+function sweepCalls(source: string): ts.CallExpression[] {
+  const sf = ts.createSourceFile('pin.ts', source, ts.ScriptTarget.Latest, true)
+  const calls: ts.CallExpression[] = []
+  const visit = (node: ts.Node): void => {
+    if (
+      ts.isCallExpression(node) &&
+      ts.isIdentifier(node.expression) &&
+      node.expression.text === 'reconcileStaleSkills'
+    ) {
+      calls.push(node)
+    }
+    ts.forEachChild(node, visit)
+  }
+  visit(sf)
+  return calls
+}
 
-// Source pins match CODE only: a commented-out call must not satisfy them (governance on fb654c42f).
-// Block comments first, then line comments that start a line or follow whitespace/code, but not the
-// `//` inside a URL string such as 'https://'.
-function stripComments(source: string): string {
-  return source.replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|[^:'"`])\/\/.*$/gm, '$1')
+/** The third argument of each sweep call, as written (identifier text, or the node kind if it is not one). */
+function thirdArgs(source: string): string[] {
+  return sweepCalls(source).map((c) => {
+    const a = c.arguments[2]
+    if (!a) return '<missing>'
+    return ts.isIdentifier(a) ? a.text : ts.SyntaxKind[a.kind]
+  })
 }
 
 function expectOneSweepCallWithRequestId(source: string): void {
-  const code = stripComments(source)
-  // Presence: the file does call the sweep at all (a read that returned nothing fails here).
-  expect(code.match(/reconcileStaleSkills\(/g) ?? []).toHaveLength(1)
-  expect(code.match(SWEEP_CALL) ?? []).toHaveLength(1)
+  // Exactly one real call (presence: a read that returned nothing fails here), passing requestId third.
+  expect(thirdArgs(source)).toEqual(['requestId'])
 }
 
 describe('Node discovery passes requestId to reconcileStaleSkills (source pin)', () => {
@@ -91,20 +109,22 @@ describe('Node discovery passes requestId to reconcileStaleSkills (source pin)',
   })
 })
 
-describe('the source pin ignores comments', () => {
-  it('a commented-out call does not count, a real one does', () => {
-    const commented = '// await reconcileStaleSkills(supabase, staleThresholdDays, requestId)\n'
-    const blockCommented = '/* reconcileStaleSkills(supabase, threshold, requestId) */\n'
-    const real = 'const r = await reconcileStaleSkills(supabase, threshold, requestId)\n'
-    expect(stripComments(commented).match(SWEEP_CALL)).toBeNull()
-    expect(stripComments(blockCommented).match(SWEEP_CALL)).toBeNull()
-    expect(stripComments(real).match(SWEEP_CALL) ?? []).toHaveLength(1)
-    // A URL in a string keeps the code after it.
-    expect(
-      stripComments("const u = 'https://x'; reconcileStaleSkills(supabase, t, requestId)\n").match(
-        SWEEP_CALL
-      ) ?? []
-    ).toHaveLength(1)
+describe('the source pin reads calls, not text', () => {
+  it.each([
+    ['a line comment', '// await reconcileStaleSkills(supabase, s, requestId)\n', []],
+    ['a block comment', '/* reconcileStaleSkills(supabase, s, requestId) */\n', []],
+    ['a string', "const s = 'reconcileStaleSkills(supabase, s, requestId)'\n", []],
+    ['a template literal', 'const s = `// reconcileStaleSkills(supabase, s, requestId)`\n', []],
+    ['a real call', 'await reconcileStaleSkills(supabase, threshold, requestId)\n', ['requestId']],
+    [
+      'a real call after a regex literal with //',
+      'const r = /\\/\\//; await reconcileStaleSkills(supabase, t, requestId)\n',
+      ['requestId'],
+    ],
+    ['a dropped argument', 'await reconcileStaleSkills(supabase, t)\n', ['<missing>']],
+    ['a different id', 'await reconcileStaleSkills(supabase, t, otherId)\n', ['otherId']],
+  ])('%s', (_name, source, expected) => {
+    expect(thirdArgs(source)).toEqual(expected)
   })
 })
 

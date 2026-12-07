@@ -164,18 +164,20 @@ describe('prod plan check: the property assertions are present', () => {
     expect(sql).not.toContain('v_reads > v_limit + v_slack')
   })
 
-  it('the deep-page allowances are counted PAST the cursor, capped and time-boxed in $pn$; a bound too wide to discriminate FAILS', () => {
-    // Past the cursor, under the page's cutoff and predicate.
-    expect(sql).toContain(
-      "AND s.repo_url NOT ILIKE 'https://github.com/%' AND (s.last_seen_at, s.id) > (v_cs, v_ci) LIMIT 5001) capped;"
-    )
+  it('the deep-page allowances: one non-github scan reused as an upper bound ($pn$), hidden rows past the cursor ($ph$); a bound too wide to discriminate FAILS', () => {
+    // Hidden rows: past the cursor, under the page's cutoff and predicate, in their own top-level block.
     expect(sql).toContain('AND d.deferred_until > now() AND (s.last_seen_at, s.id) > (v_cs, v_ci);')
-    expect(sql).toContain("PERFORM set_config('smi7325.deep_nonurl', v_dnon::text, true);")
     expect(sql).toContain("PERFORM set_config('smi7325.deep_hidden', v_dhid::text, true);")
-    // They are measured inside $pn$ (top-level 10 s), not in the gate block.
     const pn = sql.slice(sql.indexOf('DO $pn$'), sql.indexOf('END $pn$'))
-    expect(pn).toContain('v_dnon')
-    expect(pn).toContain('v_dhid')
+    const ph = sql.slice(sql.indexOf('DO $ph$'), sql.indexOf('END $ph$'))
+    expect(ph).toContain('FROM public.recheck_deferrals d')
+    expect(ph).toContain("PERFORM set_config('smi7325.deep_hidden', '5001', true);")
+    // Non-github rows past the cursor are a subset of the old non-github rows: the SAME count is carried as the
+    // deep allowance, and there is exactly ONE skills scan in $pn$ (a second one overran 10 s on prod, run 1).
+    expect(pn).toContain("PERFORM set_config('smi7325.deep_nonurl', v_nonurl::text, true);")
+    expect(pn.match(/FROM public\.skills s/g) ?? []).toHaveLength(1)
+    expect(sql).not.toContain('v_dnon::text')
+    expect(sql).not.toMatch(/NOT ILIKE 'https:\/\/github\.com\/%' AND \(s\.last_seen_at, s\.id\) >/)
     expect(sql.slice(sql.indexOf('DO $p1$'))).not.toContain(
       'FROM public.skills s WHERE NOT s.quarantined AND s.last_seen_at < v_cutts AND s.repo_url NOT ILIKE'
     )
@@ -189,7 +191,7 @@ describe('prod plan check: the property assertions are present', () => {
     // The cursor is computed once, carried, and checked before use.
     expect(sql).toContain("PERFORM set_config('smi7325.cur_seen', v_seen::text, true);")
     expect(sql).toContain('P1 FAIL: the deep-page cursor was not carried from $pc$')
-    expect(sql).toContain('P1 FAIL: the deep-page allowances were not carried from $pn$')
+    expect(sql).toContain('P1 FAIL: the deep-page allowances were not carried from $pn$ and $ph$')
   })
 
   it('reports the old live non-github row count as a capped, time-boxed NOTICE (never a failure)', () => {
@@ -200,7 +202,10 @@ describe('prod plan check: the property assertions are present', () => {
     // restored before the gate block: Postgres arms statement_timeout once per top-level statement, so a
     // SET LOCAL inside a DO body does not re-arm it (measured on staging 2026-12-04).
     expect(sql).toContain("SET LOCAL statement_timeout = '10s'; DO $pn$")
-    expect(sql).toContain("END $pn$; SET LOCAL statement_timeout = '60s'; DO $p1$")
+    // Each count has its OWN top-level 10 s statement, so one cannot spend the other's budget.
+    expect(sql).toContain("END $pn$; SET LOCAL statement_timeout = '10s'; DO $ph$")
+    expect(sql).toContain("END $ph$; SET LOCAL statement_timeout = '30s'; DO $pt$")
+    expect(sql).toContain("END $pt$; SET LOCAL statement_timeout = '60s'; DO $p1$")
     // No DO body may set statement_timeout (it would be inert and suggest a bound that isn't there).
     // Any DO form (empty $$ tag, DO LANGUAGE plpgsql $x$), any letter case.
     const bodies = [...sql.matchAll(/\bDO\b[^$;]*\$(\w*)\$(.*?)\$\1\$/gi)]
@@ -208,9 +213,29 @@ describe('prod plan check: the property assertions are present', () => {
     for (const b of bodies) expect(b[2]).not.toMatch(/statement_timeout/i)
   })
 
-  it('no Sort and no Seq Scan of skills in the count, and NO Anti-join requirement', () => {
+  it('only bounded sorts, tie groups under the slack, no Seq Scan of skills in the count, and NO Anti-join requirement', () => {
     expect(sql).toContain(`'strict $.** ? (@."Node Type" like_regex "Sort$")'`)
-    expect(sql).toContain('P1 FAIL: the % plan contains a Sort')
+    // Allowed: an Incremental Sort presorted on last_seen_at, or a Sort with no skills scan beneath it.
+    // Anything else fails (owner decision 2026-12-07). The jsonpath logic itself was run in Postgres
+    // against the real prod plan and three mutated plans; see the commit message.
+    expect(sql).toContain(
+      "IF v_sort->>'Node Type' = 'Incremental Sort' AND v_sort->'Presorted Key'->>0 IN ('s.last_seen_at', 'last_seen_at') THEN CONTINUE;"
+    )
+    expect(sql).toContain(
+      `IF v_sort->>'Node Type' = 'Sort' AND NOT jsonb_path_exists(v_sort, 'strict $.** ? (@."Relation Name" == "skills")') THEN CONTINUE;`
+    )
+    expect(sql).toContain(
+      "RAISE EXCEPTION 'P1 FAIL: the % plan contains a % that is not allowed (presorted key %)"
+    )
+    // The tie-group bound: measured in its own top-level block, carried, checked against the slack.
+    expect(sql).toContain("PERFORM set_config('smi7325.max_tie', v_tie::text, true);")
+    expect(sql).toContain("RAISE EXCEPTION 'P1 FAIL: the tie-group size was not carried from $pt$'")
+    expect(sql).toContain(
+      "IF v_tie >= v_slack THEN RAISE EXCEPTION 'P1 FAIL: a last_seen_at tie group of % rows reaches the slack %"
+    )
+    const pt = sql.slice(sql.indexOf('DO $pt$'), sql.indexOf('END $pt$'))
+    expect(pt).toContain('GROUP BY s.last_seen_at')
+    expect(pt).not.toContain('EXCEPTION WHEN') // a timeout here must fail the run, not be swallowed
     expect(sql).not.toContain('"Anti"')
     expect(sql).not.toContain('has no Anti join')
     expect(sql).toContain(
