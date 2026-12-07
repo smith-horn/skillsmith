@@ -13,11 +13,12 @@
  * WHY THIS EXISTS: SMI-4431 added a required `reason` parameter to the Node
  * batch quarantine helper so every stale quarantine records a `quarantine_reason`,
  * but never updated the Deno parent — whose fallback `.update()` omitted
- * `quarantine_reason`. That helper (`quarantineSkillsBatch`) has since been deleted
- * (no production caller); the guards below pin that it stays gone. That silent divergence
- * produced 86 prod rows with `quarantined=true, quarantine_reason=NULL`
- * (ADR-112 Contract 4 violation). SMI-5357 restored parity and added this guard
- * so a future one-sided edit fails the build instead of prod.
+ * `quarantine_reason`. That silent divergence produced 86 prod rows with
+ * `quarantined=true, quarantine_reason=NULL` (ADR-112 Contract 4 violation). SMI-5357
+ * restored parity and added this guard so a future one-sided edit fails the build
+ * instead of prod. The batch helper (`quarantineSkillsBatch`) has since been deleted
+ * (no production caller after SMI-7325); the guards below pin that no second direct
+ * `.update()` writer comes back, under that name or any other.
  *
  * The full-region slice (not per-function extraction) is used deliberately: it is
  * the strongest parity guarantee and avoids the `extractBody` helper's
@@ -94,6 +95,9 @@ describe('quarantine.ts twin parity (SMI-5357)', () => {
         expect(source).toContain('export async function quarantineSkill(')
         expect(source).toContain('export const FINDING_STALE')
         expect(source).not.toContain('quarantineSkillsBatch')
+        // The property, not the name: quarantineSkill's is the ONLY direct write. A copy of the
+        // deleted fallback under another name would add a second `.update(`.
+        expect(sharedRegion(f).match(/\.update\(/g) ?? []).toHaveLength(1)
       }
     }
   )
@@ -109,5 +113,6 @@ describe('quarantine.ts twin parity (SMI-5357)', () => {
     expect(region).not.toContain('reason?: string')
     expect(source).toContain('export async function quarantineSkill(')
     expect(source).not.toContain('quarantineSkillsBatch')
+    expect(region.match(/\.update\(/g) ?? []).toHaveLength(1)
   })
 })

@@ -14,6 +14,7 @@
  */
 
 import { describe, it, expect, vi, beforeEach } from 'vitest'
+import { readFileSync } from 'node:fs'
 import { resolve, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { SupabaseClient } from '@supabase/supabase-js'
@@ -66,7 +67,46 @@ describe('Node runMaintenanceReconciliation request id', () => {
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..', '..')
 const DENO_MAINTENANCE = resolve(REPO_ROOT, 'supabase/functions/indexer/maintenance-helpers.ts')
 const DENO_DISCOVERY = resolve(REPO_ROOT, 'supabase/functions/indexer/discovery-orchestrator.ts')
-const SWEEP_CALL = /reconcileStaleSkills\(\s*supabase,\s*staleThresholdDays,\s*requestId\s*\)/g
+const NODE_DISCOVERY = resolve(REPO_ROOT, 'scripts/indexer/discovery-orchestrator.phase-split.ts')
+// Any threshold identifier (Deno names it staleThresholdDays, Node discovery names it threshold).
+const SWEEP_CALL = /reconcileStaleSkills\(\s*supabase\s*,\s*\w+\s*,\s*requestId\s*\)/g
+
+// Source pins match CODE only: a commented-out call must not satisfy them (governance on fb654c42f).
+// Block comments first, then line comments that start a line or follow whitespace/code, but not the
+// `//` inside a URL string such as 'https://'.
+function stripComments(source: string): string {
+  return source.replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|[^:'"`])\/\/.*$/gm, '$1')
+}
+
+function expectOneSweepCallWithRequestId(source: string): void {
+  const code = stripComments(source)
+  // Presence: the file does call the sweep at all (a read that returned nothing fails here).
+  expect(code.match(/reconcileStaleSkills\(/g) ?? []).toHaveLength(1)
+  expect(code.match(SWEEP_CALL) ?? []).toHaveLength(1)
+}
+
+describe('Node discovery passes requestId to reconcileStaleSkills (source pin)', () => {
+  it('discovery-orchestrator.phase-split.ts calls the sweep with requestId as its third argument', () => {
+    expectOneSweepCallWithRequestId(readFileSync(NODE_DISCOVERY, 'utf8'))
+  })
+})
+
+describe('the source pin ignores comments', () => {
+  it('a commented-out call does not count, a real one does', () => {
+    const commented = '// await reconcileStaleSkills(supabase, staleThresholdDays, requestId)\n'
+    const blockCommented = '/* reconcileStaleSkills(supabase, threshold, requestId) */\n'
+    const real = 'const r = await reconcileStaleSkills(supabase, threshold, requestId)\n'
+    expect(stripComments(commented).match(SWEEP_CALL)).toBeNull()
+    expect(stripComments(blockCommented).match(SWEEP_CALL)).toBeNull()
+    expect(stripComments(real).match(SWEEP_CALL) ?? []).toHaveLength(1)
+    // A URL in a string keeps the code after it.
+    expect(
+      stripComments("const u = 'https://x'; reconcileStaleSkills(supabase, t, requestId)\n").match(
+        SWEEP_CALL
+      ) ?? []
+    ).toHaveLength(1)
+  })
+})
 
 describeDecrypted(
   [DENO_MAINTENANCE, DENO_DISCOVERY],
@@ -76,10 +116,7 @@ describeDecrypted(
       ['maintenance-helpers.ts', DENO_MAINTENANCE],
       ['discovery-orchestrator.ts', DENO_DISCOVERY],
     ])('%s calls the sweep with requestId as its third argument', (_name, path) => {
-      const source = readUnlocked(path)
-      // Presence: the file does call the sweep at all (a read that returned nothing fails here).
-      expect(source.match(/reconcileStaleSkills\(/g) ?? []).toHaveLength(1)
-      expect(source.match(SWEEP_CALL) ?? []).toHaveLength(1)
+      expectOneSweepCallWithRequestId(readUnlocked(path))
     })
   }
 )

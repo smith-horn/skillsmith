@@ -76,7 +76,7 @@
 --   * skills.repo_url            TEXT UNIQUE                      (001)
 --
 -- Grounded stale-finding shape (supabase/functions/_shared/quarantine.ts,
--- FINDING_STALE — appended verbatim by quarantineSkillsBatch):
+-- FINDING_STALE — appended verbatim by the stale sweep at the time; today quarantine_skills_returning):
 --     {
 --       "type": "stale",
 --       "severity": "info",

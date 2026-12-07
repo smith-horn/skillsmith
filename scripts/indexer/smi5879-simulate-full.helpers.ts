@@ -99,8 +99,9 @@ export class PrimaryFetchAuthError extends GitHubAuthError {
  * Adapt `fetchSkillMd`'s `{kind:'content'|'not-found'|'transient'|'unreadable'|
  * 'unavailable'}` shape to `RetryableFetchResult` (`{content}|{removed:true}|null`)
  * so the SAME tier-1 wrapper drives both the primary and sibling fetch paths.
- * `content` and `not-found` map to `{content}` / `{removed:true}`; every other
- * kind (`transient`, and SMI-7325's `unreadable` and `unavailable`) falls
+ * `content` and `not-found` map to `{content}` / `{removed:true}`; a `transient`
+ * 401 throws `PrimaryFetchAuthError` (below); every other kind (`transient`,
+ * and SMI-7325's `unreadable` and `unavailable`) falls
  * through to `null` with its status captured, so `withFetchRetry` retries it and
  * ends `{exhausted:true}` if it persists (an unreadable/unavailable row is thus
  * retried like a transient, never classified as removed). `retries=0`
