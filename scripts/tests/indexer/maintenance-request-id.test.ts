@@ -72,35 +72,79 @@ const NODE_DISCOVERY = resolve(REPO_ROOT, 'scripts/indexer/discovery-orchestrato
 // Source pins read the SYNTAX TREE, not the text: comments, strings, template literals and regex literals
 // are not calls, so none of them can satisfy or hide a pin (PR #3343 gate: a comment-stripping regex was
 // fooled by a `//` in a template string and could eat code after a regex literal).
-function sweepCalls(source: string): ts.CallExpression[] {
+const SWEEP = 'reconcileStaleSkills'
+
+/** `reconcileStaleSkills` or `<anything>.reconcileStaleSkills` (a namespace or member call). */
+function isSweepRef(e: ts.Expression): e is ts.Identifier | ts.PropertyAccessExpression {
+  return (
+    (ts.isIdentifier(e) && e.text === SWEEP) ||
+    (ts.isPropertyAccessExpression(e) && e.name.text === SWEEP)
+  )
+}
+
+interface SweepScan {
+  /** The third sweep argument of each call, as written; '<missing>' or '<apply>' when not readable. */
+  thirdArgs: string[]
+  /** Uses of the name that are not a recognised call: an alias, a renamed import, a value passed around. */
+  strayRefs: number
+}
+
+function scanSweep(source: string): SweepScan {
   const sf = ts.createSourceFile('pin.ts', source, ts.ScriptTarget.Latest, true)
-  const calls: ts.CallExpression[] = []
+  const thirdArgs: string[] = []
+  const calleeNames = new Set<ts.Node>() // the identifier nodes that ARE the recognised callees
+  let strayRefs = 0
+  const argText = (a: ts.Expression | undefined): string =>
+    !a ? '<missing>' : ts.isIdentifier(a) ? a.text : ts.SyntaxKind[a.kind]
+  const nameNode = (e: ts.Identifier | ts.PropertyAccessExpression): ts.Node =>
+    ts.isIdentifier(e) ? e : e.name
   const visit = (node: ts.Node): void => {
-    if (
-      ts.isCallExpression(node) &&
-      ts.isIdentifier(node.expression) &&
-      node.expression.text === 'reconcileStaleSkills'
-    ) {
-      calls.push(node)
+    if (ts.isCallExpression(node)) {
+      const callee = node.expression
+      if (isSweepRef(callee)) {
+        // direct, optional (`?.()`), or member call
+        thirdArgs.push(argText(node.arguments[2]))
+        calleeNames.add(nameNode(callee))
+      } else if (
+        ts.isPropertyAccessExpression(callee) &&
+        (callee.name.text === 'call' || callee.name.text === 'apply') &&
+        isSweepRef(callee.expression)
+      ) {
+        // fn.call(thisArg, supabase, threshold, requestId); fn.apply cannot be read statically
+        thirdArgs.push(callee.name.text === 'call' ? argText(node.arguments[3]) : '<apply>')
+        calleeNames.add(nameNode(callee.expression))
+      }
+    }
+    if (ts.isImportSpecifier(node)) {
+      // `import { reconcileStaleSkills }` is fine; `import { reconcileStaleSkills as x }` hides every call.
+      if (node.propertyName?.text === SWEEP && node.name.text !== SWEEP) strayRefs++
+      return
+    }
+    if (ts.isIdentifier(node) && node.text === SWEEP && !calleeNames.has(node)) {
+      // Visited after its call (pre-order), so a callee is already recorded; anything else is stray,
+      // except a function's own declaration name.
+      const p = node.parent
+      const isDeclName =
+        (ts.isFunctionDeclaration(p) || ts.isVariableDeclaration(p)) && p.name === node
+      if (!isDeclName) strayRefs++
     }
     ts.forEachChild(node, visit)
   }
   visit(sf)
-  return calls
+  return { thirdArgs, strayRefs }
 }
 
-/** The third argument of each sweep call, as written (identifier text, or the node kind if it is not one). */
+/** The third argument of each sweep call, as written. */
 function thirdArgs(source: string): string[] {
-  return sweepCalls(source).map((c) => {
-    const a = c.arguments[2]
-    if (!a) return '<missing>'
-    return ts.isIdentifier(a) ? a.text : ts.SyntaxKind[a.kind]
-  })
+  return scanSweep(source).thirdArgs
 }
 
 function expectOneSweepCallWithRequestId(source: string): void {
-  // Exactly one real call (presence: a read that returned nothing fails here), passing requestId third.
-  expect(thirdArgs(source)).toEqual(['requestId'])
+  const scan = scanSweep(source)
+  // Exactly one real call (presence: a read that returned nothing fails here), passing requestId third,
+  // and no other use of the name that could hide a second call.
+  expect(scan.thirdArgs).toEqual(['requestId'])
+  expect(scan.strayRefs).toBe(0)
 }
 
 describe('Node discovery passes requestId to reconcileStaleSkills (source pin)', () => {
@@ -123,8 +167,37 @@ describe('the source pin reads calls, not text', () => {
     ],
     ['a dropped argument', 'await reconcileStaleSkills(supabase, t)\n', ['<missing>']],
     ['a different id', 'await reconcileStaleSkills(supabase, t, otherId)\n', ['otherId']],
+    ['an optional call', 'await reconcileStaleSkills?.(supabase, t, requestId)\n', ['requestId']],
+    ['a member call', 'await mod.reconcileStaleSkills(supabase, t)\n', ['<missing>']],
+    ['a .call', 'await reconcileStaleSkills.call(null, supabase, t, requestId)\n', ['requestId']],
+    ['an .apply', 'await reconcileStaleSkills.apply(null, args)\n', ['<apply>']],
   ])('%s', (_name, source, expected) => {
     expect(thirdArgs(source)).toEqual(expected)
+  })
+
+  it.each([
+    [
+      'a real call plus a member call that drops the id',
+      'await reconcileStaleSkills(supabase, t, requestId)\nawait mod.reconcileStaleSkills(supabase, t)\n',
+    ],
+    [
+      'a real call plus a local alias',
+      'await reconcileStaleSkills(supabase, t, requestId)\nconst sweep = reconcileStaleSkills\nawait sweep(supabase, t)\n',
+    ],
+    [
+      'a renamed import next to a real call',
+      "import { reconcileStaleSkills as rss } from './s.ts'\nimport { reconcileStaleSkills } from './s.ts'\nawait reconcileStaleSkills(supabase, t, requestId)\nawait rss(supabase, t)\n",
+    ],
+  ])('%s fails the pin', (_name, source) => {
+    expect(() => expectOneSweepCallWithRequestId(source)).toThrow()
+  })
+
+  it('an unrenamed import plus one real call passes the pin', () => {
+    expect(() =>
+      expectOneSweepCallWithRequestId(
+        "import { reconcileStaleSkills } from './s.ts'\nawait reconcileStaleSkills(supabase, t, requestId)\n"
+      )
+    ).not.toThrow()
   })
 })
 

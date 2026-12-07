@@ -18,8 +18,9 @@
 -- RECHECK_STUCK_ROW_MODE=off (gh variable set RECHECK_STUCK_ROW_MODE --body off --repo smith-horn/skillsmith).
 --
 -- SAFETY: one transaction, BEGIN READ ONLY ... ROLLBACK. EXPLAIN ANALYZE executes only the two SELECT bodies; it
--- writes nothing (the transaction is read-only, so any write would raise). statement_timeout 60 s for the block,
--- and each real function call is held to PostgREST's 8 s.
+-- writes nothing (the transaction is read-only, so any write would raise). Each block has its own top-level
+-- statement_timeout (10 s for each count, 30 s for the tie-group size, 60 s otherwise), and each real function
+-- call is held to PostgREST's 8 s.
 --
 -- WHAT IT ASSERTS (properties, not index names; the reasons are in the rehearsal's S5 header):
 --   * bounded reads from skills on the first page and on a page ~5,000 rows deep (cursor applied as an index
@@ -32,7 +33,7 @@
 -- There is deliberately NO requirement for an Anti join node: how the planner executes the deferral exclusion
 -- (Anti join of any algorithm, hashed subplan, ...) is not the property that protects the 8 s limit; how much of
 -- skills is read is. The plans are printed as NOTICEs for a human to read. Before the first `apply` run prod has
--- no deferral rows, so the bounded-read and no-Sort checks are what the run can prove. The first-page bound is
+-- no deferral rows, so the bounded-read, allowed-sort and tie-group checks are what the run can prove. The first-page bound is
 -- limit + the rows the anti-join hides under the page predicate (public.recheck_excluded_count: each is read
 -- once and skipped) + old live non-github rows + slack. The deep-page bound is limit + the rows deferrals hide
 -- PAST its cursor + the old non-github count as an upper bound (rows past the cursor are a subset) + slack: its
@@ -96,7 +97,7 @@ PREPARE ph_count (timestamptz) AS
     AND d.deferred_until > now();
 
 -- The deep-page cursor: the 5,000th pass-1 candidate (5 pages in, the current per-run cap) on recheck's own
--- cutoff, computed ONCE here because the deep-page allowances below are counted PAST it. Index-ordered OFFSET
+-- cutoff, computed ONCE here because the deferral-hidden allowance below ($ph$) is counted PAST it. Index-ordered OFFSET
 -- (SMI-7308 measured OFFSET 4000 fast); a slow or missing cursor is itself a FAIL, so it is not swallowed.
 -- It runs under the file-wide 60 s timeout and is carried to later blocks through transaction-local settings.
 DO $pc$
@@ -117,8 +118,9 @@ BEGIN
 END
 $pc$;
 
--- Diagnostic only (never a failure): old live rows that are NOT github.com rows. Recheck never refreshes them,
--- so they pile up at the oldest end of the (last_seen_at, id) order and inflate first-page reads.
+-- Old live rows that are NOT github.com rows. Recheck never refreshes them, so they pile up at the oldest end
+-- of the (last_seen_at, id) order and inflate first-page reads. This count is an ALLOWANCE in both bounds, so it
+-- can fail the run: a large count widens the deep-page bound until the discrimination check below FAILS.
 -- Its own TOP-LEVEL statement with its own timeout: Postgres arms statement_timeout once per top-level
 -- statement, so a SET LOCAL inside a DO block does not re-arm it (measured on staging, 2026-12-04: an in-block
 -- 1 s timeout did not cancel pg_sleep(3); a top-level one did). Capped at 5,001 rows.
@@ -177,8 +179,9 @@ END
 $ph$;
 
 -- The largest last_seen_at tie group among old live rows. An allowed Incremental Sort (below) re-sorts ties by
--- id, and a keyset cursor reads the rest of its own tie group, so each page's extra reads are one tie group:
--- it must stay under the slack. Measured on prod 2026-12-07: largest group 100 (rows touched in 100-row
+-- id, and a keyset cursor can read the rest of its own tie group, so a page's extra reads are at most two tie
+-- groups. The largest group must stay under the slack; the bounded-reads check is the backstop, so a page whose
+-- two groups together exceed the slack FAILS there (a false FAIL, never a false PASS). Measured on prod 2026-12-07: largest group 100 (rows touched in 100-row
 -- batches), 8.1 s. Its own top-level statement with a 30 s cap; NOT caught, so a timeout fails the check.
 SET LOCAL statement_timeout = '30s';
 DO $pt$
@@ -308,7 +311,8 @@ BEGIN
     -- Sorts (owner decision 2026-12-07, after run 2 on prod): bounded reads are the property, so two sorts are
     -- allowed and every other one FAILS.
     --   * An Incremental Sort whose presorted key is last_seen_at: the rows arrive in index order and only ties
-    --     are re-sorted by id, so its extra reads are one tie group (checked against the slack in $pt$).
+    --     are re-sorted by id, so its extra reads are bounded by tie-group size (checked in $pt$; the bounded-reads
+--     check above is the backstop).
     --   * A plain Sort with no skills scan beneath it: the deferrals side of a merge join (a small table).
     -- A plain Sort over skills reads the whole candidate range before returning a row.
     FOR v_sort IN
