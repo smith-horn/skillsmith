@@ -4,6 +4,12 @@ All notable changes to `@skillsmith/mcp-server` are documented here.
 
 ## [Unreleased]
 
+- **Fixed**: SMI-7284 -- `search` labels each result with its registry category instead of a
+  guess from its tags, so a search filtered on `testing` no longer shows its results as `other`.
+  When a skill has several categories, a filtered search shows the one you filtered on.
+  `get_skill` and `skill_compare` now skip a first category outside the known set (such as
+  `product`) and use the next valid one, instead of falling back to tags.
+
 - **Fixed**: SMI-7282 -- the server no longer writes log lines into the MCP protocol stream.
   Installing a `verified` skill used to print `[install] Trust tier "verified" accepted ...` to
   stdout, where a strict client reads it as a broken JSON-RPC message; LLM-failover and
