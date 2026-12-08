@@ -5,18 +5,20 @@
  * The Deno parent `supabase/functions/_shared/quarantine.ts` and the Node port
  * `scripts/indexer/_shared/quarantine.ts` must stay byte-identical (after
  * whitespace normalization) from the shared `export interface QuarantineFinding`
- * to EOF — the interface, both write-path helpers (`quarantineSkill`,
- * `quarantineSkillsBatch`), and the `FINDING_*` constants. The two files differ
+ * to EOF — the interface, the write-path helper (`quarantineSkill`), and the
+ * `FINDING_*` constants. The two files differ
  * ONLY in their leading module-doc header + the one import line (Deno esm.sh URL
  * vs Node `@supabase/supabase-js`), which precede the interface.
  *
  * WHY THIS EXISTS: SMI-4431 added a required `reason` parameter to the Node
- * `quarantineSkillsBatch` + the `quarantine_stale_skills` RPC so every stale
- * quarantine records a `quarantine_reason`, but never updated the Deno parent —
- * whose fallback `.update()` omitted `quarantine_reason`. That silent divergence
- * produced 86 prod rows with `quarantined=true, quarantine_reason=NULL`
- * (ADR-112 Contract 4 violation). SMI-5357 restored parity and added this guard
- * so a future one-sided edit fails the build instead of prod.
+ * batch quarantine helper so every stale quarantine records a `quarantine_reason`,
+ * but never updated the Deno parent — whose fallback `.update()` omitted
+ * `quarantine_reason`. That silent divergence produced 86 prod rows with
+ * `quarantined=true, quarantine_reason=NULL` (ADR-112 Contract 4 violation). SMI-5357
+ * restored parity and added this guard so a future one-sided edit fails the build
+ * instead of prod. The batch helper (`quarantineSkillsBatch`) has since been deleted
+ * (no production caller after SMI-7325); the guards below pin that no second direct
+ * `.update()` writer comes back, under that name or any other.
  *
  * The full-region slice (not per-function extraction) is used deliberately: it is
  * the strongest parity guarantee and avoids the `extractBody` helper's
@@ -62,40 +64,55 @@ describe('quarantine.ts twin parity (SMI-5357)', () => {
   )
 
   it.skipIf(denoEncrypted)(
-    'quarantine_reason: reason appears exactly twice per twin (the SMI-5357 defect)',
+    'quarantine_reason: reason appears exactly once per twin, in quarantineSkill (the SMI-5357 defect)',
     () => {
-      // The exact regression: the fallback direct-update must set quarantine_reason.
-      // A plain `toContain` would false-green if it were dropped from ONLY the batch
-      // fallback (the single-skill helper still has it). Assert the literal appears
-      // EXACTLY twice per twin — quarantineSkill's updateData + quarantineSkillsBatch's
-      // fallback `.update()` — so dropping it from either helper fails the test.
+      // quarantineSkill's updateData must set quarantine_reason. Assert the literal
+      // appears EXACTLY once per twin so dropping it (or re-adding a second writer
+      // that copies it) fails the test.
       for (const f of [DENO_QUARANTINE, NODE_QUARANTINE]) {
         const count = (sharedRegion(f).match(/quarantine_reason: reason/g) || []).length
-        expect(count).toBe(2)
+        expect(count).toBe(1)
       }
     }
   )
+
+  it.skipIf(denoEncrypted)('quarantineSkill requires a non-optional reason in both twins', () => {
+    // Guards against re-introducing the optional `reason?` that let stale
+    // quarantines skip recording a reason.
+    for (const f of [DENO_QUARANTINE, NODE_QUARANTINE]) {
+      const region = sharedRegion(f)
+      expect(region).toContain('reason: string')
+      expect(region).not.toContain('reason?: string')
+    }
+  })
 
   it.skipIf(denoEncrypted)(
-    'quarantineSkillsBatch requires a non-optional reason in both twins',
+    'neither twin exports quarantineSkillsBatch any more (it had no production caller)',
     () => {
-      // Guards against re-introducing the optional `reason?` that let stale
-      // quarantines skip recording a reason.
       for (const f of [DENO_QUARANTINE, NODE_QUARANTINE]) {
-        const region = sharedRegion(f)
-        expect(region).toContain('finding: QuarantineFinding,\n  reason: string,')
-        expect(region).not.toContain('reason?: string')
+        const source = readUnlocked(f)
+        // Presence from the SAME read: a read that returned nothing cannot pass.
+        expect(source).toContain('export async function quarantineSkill(')
+        expect(source).toContain('export const FINDING_STALE')
+        expect(source).not.toContain('quarantineSkillsBatch')
+        // The property, not the name: quarantineSkill's is the ONLY direct write. A copy of the
+        // deleted fallback under another name would add a second `.update(`.
+        expect(sharedRegion(f).match(/\.update\(/g) ?? []).toHaveLength(1)
       }
     }
   )
 
-  // The three tests above `skipIf` when the Deno twin is git-crypt-encrypted (a CI
+  // The tests above `skipIf` when the Deno twin is git-crypt-encrypted (a CI
   // lane without the key). The Node twin is NEVER encrypted (only supabase/functions
   // + migrations are), so this unconditional guard catches the regression in EVERY
   // lane — the always-on backstop for the actual defect.
-  it('Node twin writes quarantine_reason in both helpers (runs in every CI lane)', () => {
+  it('Node twin writes quarantine_reason once and exports no batch helper (runs in every CI lane)', () => {
+    const source = readUnlocked(NODE_QUARANTINE)
     const region = sharedRegion(NODE_QUARANTINE)
-    expect((region.match(/quarantine_reason: reason/g) || []).length).toBe(2)
+    expect((region.match(/quarantine_reason: reason/g) || []).length).toBe(1)
     expect(region).not.toContain('reason?: string')
+    expect(source).toContain('export async function quarantineSkill(')
+    expect(source).not.toContain('quarantineSkillsBatch')
+    expect(region.match(/\.update\(/g) ?? []).toHaveLength(1)
   })
 })

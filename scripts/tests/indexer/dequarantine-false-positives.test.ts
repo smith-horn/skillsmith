@@ -233,6 +233,36 @@ describe('processRow — not-found vs transient split (SMI-5357)', () => {
     expect(result.outcome).toBe('fetch-failed')
     expect(retagMock).not.toHaveBeenCalled()
   })
+
+  // SMI-7325: symlink/submodule/dir/too-large/451 are neither content nor a deletion — the same
+  // no-write skip a transient takes. A db double that records every call proves "no write" for
+  // both the retag path (mocked) and any direct db use (from/rpc).
+  it.each(['unreadable', 'unavailable'] as const)(
+    '%s + apply => outcome fetch-failed, no retag and no db call at all',
+    async (kind) => {
+      fetchSkillMdMock.mockResolvedValue({ kind })
+      const dbCalls: string[] = []
+      const recordingDb = {
+        from: (table: string) => {
+          dbCalls.push(`from:${table}`)
+          throw new Error(`unexpected db.from(${table})`)
+        },
+        rpc: (fn: string) => {
+          dbCalls.push(`rpc:${fn}`)
+          throw new Error(`unexpected db.rpc(${fn})`)
+        },
+      } as unknown as SupabaseClient
+
+      const result = await processRow(baseRow, headers, true, recordingDb)
+
+      // Presence: the mocked fetch was actually reached, so a short-circuit earlier
+      // (e.g. parse-failed) cannot make the absences below pass vacuously.
+      expect(fetchSkillMdMock).toHaveBeenCalledTimes(1)
+      expect(result.outcome).toBe('fetch-failed')
+      expect(retagMock).not.toHaveBeenCalled()
+      expect(dbCalls).toEqual([])
+    }
+  )
 })
 
 // ---------------------------------------------------------------------------
