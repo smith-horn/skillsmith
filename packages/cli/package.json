@@ -1,6 +1,6 @@
 {
   "name": "@skillsmith/cli",
-  "version": "0.8.17",
+  "version": "0.8.18",
   "description": "A registry for sharing, scanning, and tracking agent skills across teams.",
   "type": "module",
   "bin": {
@@ -41,14 +41,14 @@
     "better-sqlite3": "13.0.3"
   },
   "devDependencies": {
-    "@skillsmith/core": "^0.15.0",
-    "@skillsmith/mcp-server": "^0.8.1",
+    "@skillsmith/core": "^0.15.1",
+    "@skillsmith/mcp-server": "^0.8.2",
     "@types/node": "^25.9.3",
     "esbuild": "0.28.1",
     "vitest": "4.1.11"
   },
   "peerDependencies": {
-    "@smith-horn/enterprise": "^0.3.12"
+    "@smith-horn/enterprise": "^0.3.13"
   },
   "peerDependenciesMeta": {
     "@smith-horn/enterprise": {

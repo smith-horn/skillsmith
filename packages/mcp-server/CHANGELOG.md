@@ -4,6 +4,12 @@ All notable changes to `@skillsmith/mcp-server` are documented here.
 
 ## [Unreleased]
 
+## v0.8.2
+
+- **Fix**: SMI-7298 -- tests pass on the non-root host runner (Wave 2) (#3338)
+- **Feature**: SMI-7298 -- a runtime tripwire fails raw reads of encrypted files (Wave 3) (#3327)
+- **Fix**: SMI-7315 -- clear the production advisories and replace the expiring postcss acceptance (Phase 3, 1 of 2) (#3323)
+- **Feature**: SMI-7298 -- one guard for encrypted reads; CI refuses an undeclared lock (Wave 2) (#3320)
 - **Fixed**: SMI-7282 -- the server no longer writes log lines into the MCP protocol stream.
   Installing a `verified` skill used to print `[install] Trust tier "verified" accepted ...` to
   stdout, where a strict client reads it as a broken JSON-RPC message; LLM-failover and

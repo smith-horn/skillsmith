@@ -4,6 +4,8 @@ All notable changes to `@skillsmith/core` are documented here.
 
 ## [Unreleased]
 
+## v0.15.1
+
 - **Added**: SMI-7282 -- `@skillsmith/core/stdio` exports `installStdoutGuard()`, which points
   every console method Node writes to stdout (`log`, `info`, `debug`, `dir`, `table`, `count`,
   `group`, `time`, ...) at stderr, so a stdio MCP server's stdout carries only JSON-RPC.
