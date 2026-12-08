@@ -180,6 +180,35 @@ describe('Search Tool - Online API Path (SMI-2755)', () => {
     expect(commitResult?.installHint).toBe('anthropic/commit')
   })
 
+  // SMI-7284 (GitHub #3254): the server filters on the registry category, so
+  // each result must show that category, not one guessed from its tags.
+  it('labels API results with the requested registry category (SMI-7284)', async () => {
+    vi.spyOn(onlineContext.apiClient, 'isOffline').mockReturnValue(false)
+    vi.spyOn(onlineContext.apiClient, 'search').mockResolvedValue({
+      data: [
+        {
+          id: 'acme/code-testing-agent',
+          name: 'code-testing-agent',
+          description: 'Writes tests',
+          author: 'acme',
+          tags: [],
+          categories: ['devops', 'testing'],
+          trust_tier: 'curated',
+          quality_score: 0.8,
+          repo_url: 'https://github.com/acme/code-testing-agent',
+        },
+      ],
+      meta: { total: 1 },
+    })
+
+    const result = await executeSearch({ query: 'testing', category: 'testing' }, onlineContext)
+
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const found = result.results.find((r: any) => r.name === 'code-testing-agent')
+    expect(found).toBeDefined()
+    expect(found?.category).toBe('testing')
+  })
+
   // SMI-5563: search's own API path previously silently dropped `security`
   // even though skills-search already hydrates security_score/last_scanned_at/
   // security_findings/quarantined server-side (SMI-4251).

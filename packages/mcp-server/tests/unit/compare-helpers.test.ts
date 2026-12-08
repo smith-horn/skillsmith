@@ -12,7 +12,9 @@ import {
   generateRecommendation,
   formatScoreBar,
   padEnd,
+  apiSkillToExtended,
 } from '../../src/tools/compare.helpers.js'
+import type { ApiSearchResult } from '@skillsmith/core'
 import type { ExtendedSkill } from '../../src/tools/compare.types.js'
 
 // Test fixtures
@@ -274,5 +276,33 @@ describe('compare.helpers', () => {
     it('handles empty string', () => {
       expect(padEnd('', 5)).toBe('     ')
     })
+  })
+})
+
+// SMI-7284: skill_compare must show the same registry category as search and
+// get_skill. The tags here map to no category, so tag inference gives 'other'.
+describe('apiSkillToExtended category (SMI-7284)', () => {
+  const apiSkill = (categories: string[] | undefined): ApiSearchResult => ({
+    id: 'acme/skill',
+    name: 'skill',
+    description: null,
+    author: 'acme',
+    quality_score: 0.5,
+    trust_tier: 'community',
+    tags: ['random'],
+    ...(categories !== undefined ? { categories } : {}),
+  })
+
+  it('normalises the registry category', () => {
+    expect(apiSkillToExtended(apiSkill(['Database'])).category).toBe('database')
+  })
+
+  it('skips a first registry name outside the enum', () => {
+    expect(apiSkillToExtended(apiSkill(['product', 'testing'])).category).toBe('testing')
+  })
+
+  it('falls back to tags when nothing maps', () => {
+    expect(apiSkillToExtended(apiSkill(['product'])).category).toBe('other')
+    expect(apiSkillToExtended(apiSkill(undefined)).category).toBe('other')
   })
 })

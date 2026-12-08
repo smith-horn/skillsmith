@@ -44,8 +44,9 @@ export class ApiClientError extends Error {
  * Search result from API
  * SMI-1577: Made repo_url, created_at, updated_at optional to match schema
  * SMI-4240: Added categories, security_score, last_scanned_at, security_findings
- *   to match the full `...skill` spread returned by skills-get (present on
- *   get-skill responses, omitted on skills-search responses).
+ *   to match the full `...skill` spread returned by skills-get. skills-search
+ *   now hydrates them too (SMI-4251); `categories` is what the MCP search tool
+ *   shows as each result's category (SMI-7284).
  */
 export interface ApiSearchResult {
   id: string

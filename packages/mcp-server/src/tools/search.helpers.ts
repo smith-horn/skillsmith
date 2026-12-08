@@ -16,8 +16,13 @@ import {
   type SearchResult,
   deriveSecuritySummaryFromApiSkill,
   deriveSecuritySummaryFromSkillRow,
+  type SkillCategory,
 } from '@skillsmith/core'
-import { extractCategoryFromTags, mapTrustTierFromDb } from '../utils/validation.js'
+import {
+  extractCategoryFromTags,
+  mapTrustTierFromDb,
+  pickRegistryCategory,
+} from '../utils/validation.js'
 
 /**
  * SMI-5896: Default/bound for the MCP search tool's `limit` parameter.
@@ -241,14 +246,23 @@ export function resolveDefaultCompatibility(
  * SMI-2760: compatibility tags (read via cast — see inline comment below).
  * SMI-5327: SPDX license.
  * SMI-5563: security summary via the shared deriveSecuritySummaryFromApiSkill helper.
+ * SMI-7284: category comes from the registry (utils/validation.ts pickRegistryCategory), with
+ * tag inference only as a fallback. Pass the requested filter category so a
+ * multi-category skill shows the one it matched on. Don't pass this function
+ * straight to Array.map: map's index argument would land in `requestedCategory`.
  */
-export function mapApiSkillToSearchResult(item: ApiSearchResult): SkillSearchResult {
+export function mapApiSkillToSearchResult(
+  item: ApiSearchResult,
+  requestedCategory?: SkillCategory
+): SkillSearchResult {
   return {
     id: item.id,
     name: item.name,
     description: item.description || '',
     author: item.author || 'unknown',
-    category: extractCategoryFromTags(item.tags),
+    category:
+      pickRegistryCategory(item.categories, requestedCategory) ??
+      extractCategoryFromTags(item.tags),
     trustTier: mapTrustTierFromDb(item.trust_tier),
     score: Math.round((item.quality_score ?? 0) * 100),
     repository: item.repo_url || undefined,

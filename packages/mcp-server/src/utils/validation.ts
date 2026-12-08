@@ -273,6 +273,33 @@ export function normalizeApiCategory(name: string | undefined | null): SkillCate
 }
 
 /**
+ * SMI-7284: pick the category to show for an API skill from its registry
+ * categories (`skill_categories`, returned by skills-search and skills-get).
+ * The one implementation for search, get_skill and skill_compare, so the three
+ * tools normalise and fall back the same way. Only search passes `requested`,
+ * so for a multi-category skill a filtered search can show a different (also
+ * valid) category than get_skill does.
+ *
+ * - Names outside the enum (e.g. `product`) are skipped, so an unmappable
+ *   first name doesn't hide a valid second one.
+ * - When `requested` is among the mapped names it wins: a skill can belong to
+ *   several categories, the API doesn't order them, and a filtered search
+ *   should show the category it matched on.
+ * - Returns null when nothing maps, so the caller falls back to tags.
+ */
+export function pickRegistryCategory(
+  names: readonly string[] | undefined | null,
+  requested?: SkillCategory
+): SkillCategory | null {
+  if (!names) return null
+  const mapped = names
+    .map((name) => normalizeApiCategory(name))
+    .filter((c): c is SkillCategory => c !== null)
+  if (requested !== undefined && mapped.includes(requested)) return requested
+  return mapped[0] ?? null
+}
+
+/**
  * Get trust badge string for display.
  *
  * Returns a formatted badge string for terminal/CLI display
