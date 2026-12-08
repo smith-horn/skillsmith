@@ -288,8 +288,8 @@ export function dbSkillToExtended(dbSkill: DbSkillRecord): ExtendedSkill {
  * API first, so compare needs an API-shape converter it previously never had.
  *
  * Category resolution uses the same pickRegistryCategory as get_skill and
- * search (SMI-7284), falling back to tag inference, so the three tools agree
- * about the same skill.
+ * search (SMI-7284), falling back to tag inference, so the three tools
+ * normalise registry names the same way.
  *
  * Note: the registry API does not return per-skill dependency data for
  * compare's purposes — always `[]` here too, mirroring dbSkillToExtended's

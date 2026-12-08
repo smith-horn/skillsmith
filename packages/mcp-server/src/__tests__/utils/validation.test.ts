@@ -12,6 +12,7 @@ import {
   mapTrustTierFromDb,
   extractCategoryFromTags,
   normalizeApiCategory,
+  pickRegistryCategory,
   DB_TO_MCP_TRUST_TIER,
 } from '../../utils/validation.js'
 
@@ -168,6 +169,20 @@ describe('Validation Utilities', () => {
       // If someone adds e.g. "docs" to the enum, this test ensures a direct match wins over stripping.
       const result = normalizeApiCategory('development')
       expect(result).toBe('development')
+    })
+  })
+
+  describe('pickRegistryCategory (SMI-7284)', () => {
+    it('matches the requested category against normalised names, not raw ones', () => {
+      // The raw name 'AI/ML' never equals the enum value 'ai-ml'; only the
+      // normalised list contains it. A raw-name comparison would return 'devops'.
+      expect(pickRegistryCategory(['devops', 'AI/ML'], 'ai-ml')).toBe('ai-ml')
+    })
+
+    it('returns null for a null or empty list so callers fall back to tags', () => {
+      expect(pickRegistryCategory(null)).toBeNull()
+      expect(pickRegistryCategory(undefined)).toBeNull()
+      expect(pickRegistryCategory([])).toBeNull()
     })
   })
 })

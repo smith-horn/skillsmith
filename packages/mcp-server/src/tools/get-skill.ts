@@ -279,8 +279,8 @@ async function executeGetSkillImpl(
       // SMI-4240: Prefer the category joined from skill_categories by the API
       // (populated by the indexer's classifier) over tag-based inference.
       // pickRegistryCategory (SMI-7284) is shared with search and skill_compare
-      // so all three agree; it normalises case/slash/plural drift and skips
-      // names outside the enum. null falls back to tag inference.
+      // so all three normalise the same way; it fixes case/slash/plural drift
+      // and skips names outside the enum. null falls back to tag inference.
       category: pickRegistryCategory(apiSkill.categories) ?? extractCategoryFromTags(apiSkill.tags),
       trustTier: mapTrustTierFromDb(apiSkill.trust_tier as import('@skillsmith/core').TrustTier),
       score: Math.round((apiSkill.quality_score ?? 0) * 100),

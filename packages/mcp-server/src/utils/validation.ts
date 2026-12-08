@@ -276,7 +276,9 @@ export function normalizeApiCategory(name: string | undefined | null): SkillCate
  * SMI-7284: pick the category to show for an API skill from its registry
  * categories (`skill_categories`, returned by skills-search and skills-get).
  * The one implementation for search, get_skill and skill_compare, so the three
- * tools agree about the same skill.
+ * tools normalise and fall back the same way. Only search passes `requested`,
+ * so for a multi-category skill a filtered search can show a different (also
+ * valid) category than get_skill does.
  *
  * - Names outside the enum (e.g. `product`) are skipped, so an unmappable
  *   first name doesn't hide a valid second one.
