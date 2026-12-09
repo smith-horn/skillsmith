@@ -99,6 +99,7 @@ import {
 import {
   normalizeIdent,
   opaqueSpanAt,
+  readIdentAt,
   qualifiedIdent,
   splitStatements,
   stripComments,
@@ -461,6 +462,16 @@ function tokenize(sql: string): SqlToken[] {
       continue
     }
     const span = opaqueSpanAt(sql, i)
+    if (span?.kind === 'quoted-ident') {
+      // readIdentAt, not the span: it also consumes a trailing `UESCAPE '<char>'`, without which
+      // `U&"an!006Fn" UESCAPE '!'` (anon) would not decode (review round 3).
+      const ident = readIdentAt(sql, i)
+      if (ident) {
+        tokens.push({ kind: 'ident', value: normalizeIdent(ident.raw) })
+        i = ident.end
+        continue
+      }
+    }
     if (span) {
       const raw = sql.slice(i, span.end)
       tokens.push(
@@ -531,12 +542,18 @@ function grantReaches(tokens: SqlToken[], start: number): boolean {
       if (isName(tokens[j], 'public')) reachesFunction = true
     }
   } else if (isWord(tokens[j], 'function') || isWord(tokens[j], 'routine')) {
-    // The object list runs to TO. Argument types (`INT`, `TEXT`, ...) never spell the function's
-    // name, so no paren tracking is needed to tell an argument from a function.
-    for (j += 1; j < tokens.length && !isWord(tokens[j], 'to'); j += 1) {
-      if (!isName(tokens[j], FUNCTION_NAME)) continue
-      const qualified = tokens[j - 1]?.kind === 'punct' && tokens[j - 1].value === '.'
-      if (!qualified || isName(tokens[j - 2], 'public')) reachesFunction = true
+    // The object list runs to TO, and only a name OUTSIDE parentheses is a routine name: an
+    // argument NAME (`other(audit_private_registry_skills_change integer)`) or a schema-qualified
+    // argument type can spell the pinned name too (review round 3).
+    let depth = 0
+    for (j += 1; j < tokens.length && !(depth === 0 && isWord(tokens[j], 'to')); j += 1) {
+      const t = tokens[j]
+      if (t.kind === 'punct' && t.value === '(') depth += 1
+      else if (t.kind === 'punct' && t.value === ')') depth -= 1
+      else if (depth === 0 && isName(t, FUNCTION_NAME)) {
+        const qualified = tokens[j - 1]?.kind === 'punct' && tokens[j - 1].value === '.'
+        if (!qualified || isName(tokens[j - 2], 'public')) reachesFunction = true
+      }
     }
   } else {
     return false
@@ -1319,10 +1336,32 @@ const GRANT_CASES: Array<[boolean, string, string]> = [
     'quoted grantee containing GRANT',
     `GRANT EXECUTE ON FUNCTION public.${FUNCTION_NAME}() TO "x GRANT y", anon`,
   ],
+  // Review round 3: a custom UESCAPE character, in each name position; argument names and types
+  // that spell the pinned name are not the routine name.
   [
     true,
-    'quoted grantee containing TO',
-    `GRANT EXECUTE ON FUNCTION public.${FUNCTION_NAME}() TO "x TO y", authenticated`,
+    'UESCAPE grantee',
+    `GRANT EXECUTE ON FUNCTION public.${FUNCTION_NAME}() TO U&"an!006Fn" UESCAPE '!'`,
+  ],
+  [
+    true,
+    'UESCAPE function name',
+    `GRANT EXECUTE ON FUNCTION public.U&"audit_private_registry_skills_chang!0065" UESCAPE '!'() TO anon`,
+  ],
+  [
+    true,
+    'UESCAPE schema',
+    `GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA U&"publi!0063" UESCAPE '!' TO anon`,
+  ],
+  [
+    false,
+    'argument named like the function',
+    `GRANT EXECUTE ON FUNCTION public.other(${FUNCTION_NAME} INTEGER) TO anon`,
+  ],
+  [
+    false,
+    'argument type spelling the name',
+    `GRANT EXECUTE ON FUNCTION public.other(public.${FUNCTION_NAME}) TO anon`,
   ],
   [
     true,
