@@ -82,7 +82,9 @@
 import { describe, expect, it } from 'vitest'
 import { lockedTitle } from './lib/git-crypt-lock.ts'
 import { createHash } from 'node:crypto'
-import { readFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import {
   allMigrationFiles,
   laterMigrationFiles,
@@ -221,9 +223,10 @@ function latestFunctionBody(): string {
   return stripLineComments(latestFunctionDefinition().body)
 }
 
-/** Every private_registry_skills.team_id column the migration history creates: the CREATE TABLE
- * column list, plus ADD COLUMN, minus DROP COLUMN, across all migrations (comments stripped, so the
- * commented-out rollback blocks do not count).
+/** Every private_registry_skills column the migration history creates (all of them, not just
+ * team_id): the CREATE TABLE column list, plus ADD COLUMN, minus DROP COLUMN, across all
+ * migrations. Only `--` line comments are stripped, which is enough for the commented-out rollback
+ * blocks not to count; block comments are not stripped.
  */
 function columnsFromMigrations(): Set<string> {
   const columns = new Set<string>()
@@ -312,6 +315,21 @@ const EXPECTED_TRG_PRS_AUDIT_TRUNCATE =
   '  AFTER TRUNCATE ON private_registry_skills\n' +
   '  FOR EACH STATEMENT EXECUTE FUNCTION audit_private_registry_skills_change();'
 
+/**
+ * Failure message for the function pins (SMI-7304, SMI-6680 F5): names the migration the latest
+ * definition came from, and says a comment- or whitespace-only edit trips the pin by design.
+ */
+const pinChangedMessage = (part: 'header' | 'body', file: string, constant: string): string =>
+  `the function ${part} in ${file} no longer matches ${constant}. The pin hashes the RAW text, so ` +
+  'any byte change trips it, including a comment or whitespace edit. Review the change against ' +
+  `ADR-164, then update ${constant} and say so in the PR.`
+
+/** Failure message for the trigger pins (SMI-7304, SMI-6680 F5): same contract as the hashes. */
+const triggerChangedMessage = (name: string, file: string, constant: string): string =>
+  `the latest CREATE TRIGGER ${name} (in ${file}) no longer matches ${constant}. The pin compares ` +
+  'the RAW statement, so any byte change trips it, including a comment or reformatting. Review ' +
+  `the change against ADR-164, then update ${constant} and say so in the PR.`
+
 function dropTriggerRe(name: string): RegExp {
   return new RegExp(
     String.raw`DROP\s+TRIGGER\s+(?:IF\s+EXISTS\s+)?(?:"?public"?\s*\.\s*)?"?${name}"?\b`,
@@ -350,10 +368,11 @@ function alterTriggerRe(name: string): RegExp {
  * tell code from data within it -- the same trade-off its own doc comment states for the by-name
  * function check above.
  */
-function triggerOrFunctionTamperViolations(): string[] {
-  const offenders: string[] = []
-  for (const file of laterMigrationFiles(MIGRATION_FILE)) {
-    const content = readMigration(file)
+function triggerOrFunctionTamperViolations(dir?: string): string[] {
+  const found: string[] = []
+  for (const file of laterMigrationFiles(MIGRATION_FILE, dir)) {
+    const offenders: string[] = []
+    const content = readMigration(file, dir)
     if (content === null) continue
     const sql = stripComments(content)
     const statements = splitStatements(sql)
@@ -386,32 +405,78 @@ function triggerOrFunctionTamperViolations(): string[] {
     if (statements.some((s) => alterTriggerRe('trg_prs_audit').test(executableText(s)))) {
       offenders.push(`${file}: ALTER TRIGGER trg_prs_audit`)
     }
+    for (const offender of offenders) found.push(`${offender}. ${tamperRemediation}`)
   }
-  return offenders
+  return found
+}
+
+/**
+ * Remediation for the by-name tamper check. Unlike the three exemptable checks below, it has no
+ * exemption list: REVIEWED_LATER_MIGRATIONS does not apply to it.
+ */
+const tamperRemediation =
+  'This check has no exemption list. Dropping or altering the pinned function or triggers ' +
+  'needs a review against ADR-164 and a matching change to this test in the same PR.'
+
+/** Schemas named by `IN SCHEMA a, "b"` up to the next keyword, unquoted and lowercased; null if absent. */
+function inSchemaList(stmt: string): string[] | null {
+  const m = stmt.match(/\bIN\s+SCHEMA\s+([\s\S]+?)\s+(?:GRANT|REVOKE|TO|FROM)\b/i)
+  if (!m) return null
+  return m[1].split(',').map((s) => s.trim().replace(/^"|"$/g, '').toLowerCase())
+}
+
+/**
+ * True when `stmt` grants EXECUTE on the pinned function to anon, authenticated or PUBLIC, in any
+ * of the shapes that reach it (SMI-7304, SMI-6680 F3): `ON FUNCTION`/`ON ROUTINE <name>`,
+ * `ON ALL FUNCTIONS`/`ALL ROUTINES IN SCHEMA public`, or `ALTER DEFAULT PRIVILEGES [IN SCHEMA public]
+ * GRANT ... ON FUNCTIONS|ROUTINES`. The privilege list may be `EXECUTE` or `ALL [PRIVILEGES]`, which
+ * includes it. `REVOKE` never matches: the statement must start with `GRANT`, or be an
+ * `ALTER DEFAULT PRIVILEGES` whose action is `GRANT`.
+ */
+function grantsExecuteToClientRole(stmt: string): boolean {
+  const isGrant = /^\s*GRANT\b/i.test(stmt)
+  const isDefaultPrivGrant = /^\s*ALTER\s+DEFAULT\s+PRIVILEGES\b[\s\S]*?\bGRANT\b/i.test(stmt)
+  if (!isGrant && !isDefaultPrivGrant) return false
+  const privileges = stmt.match(/\bGRANT\s+([\s\S]+?)\s+ON\b/i)?.[1] ?? ''
+  if (!/\b(?:EXECUTE|ALL)\b/i.test(privileges)) return false
+  const toIdx = stmt.search(/\bTO\b/i)
+  if (toIdx === -1 || !/\b(anon|authenticated|PUBLIC)\b/i.test(stmt.slice(toIdx))) return false
+  if (isDefaultPrivGrant) {
+    if (!/\bON\s+(?:FUNCTIONS|ROUTINES)\b/i.test(stmt)) return false
+    const schemas = inSchemaList(stmt)
+    return schemas === null || schemas.includes('public')
+  }
+  if (/\bON\s+(?:FUNCTION|ROUTINE)\b/i.test(stmt)) {
+    return new RegExp(String.raw`\b${FUNCTION_NAME}\b`, 'i').test(stmt)
+  }
+  if (/\bON\s+ALL\s+(?:FUNCTIONS|ROUTINES)\s+IN\s+SCHEMA\b/i.test(stmt)) {
+    return (inSchemaList(stmt) ?? []).includes('public')
+  }
+  return false
 }
 
 /**
  * Every migration strictly after MIGRATION_FILE that GRANTs EXECUTE on the pinned function to
- * anon, authenticated or PUBLIC (SMI-6114 retro F1, revert check (f)). Splits each migration into
- * statements via `splitStatements` (SMI-6690 — a raw `sql.split(';')` has the same quoted-identifier
+ * anon, authenticated or PUBLIC (SMI-6114 retro F1, revert check (f)), in any shape
+ * `grantsExecuteToClientRole` recognises. Splits each migration into statements via
+ * `splitStatements` (SMI-6690 — a raw `sql.split(';')` has the same quoted-identifier
  * delimiter-forgery flaw the by-name tamper matchers were fixed for) so a GRANT on some unrelated
- * function does not false-positive just because the pinned function name appears elsewhere.
+ * function does not false-positive just because the pinned function name appears elsewhere. No
+ * exemption list: REVIEWED_LATER_MIGRATIONS does not apply here.
  */
-function grantExecuteViolations(): string[] {
+function grantExecuteViolations(dir?: string): string[] {
   const offenders: string[] = []
-  const nameRe = new RegExp(String.raw`\b${FUNCTION_NAME}\b`, 'i')
-  for (const file of laterMigrationFiles(MIGRATION_FILE)) {
-    const content = readMigration(file)
+  for (const file of laterMigrationFiles(MIGRATION_FILE, dir)) {
+    const content = readMigration(file, dir)
     if (content === null) continue
     const sql = stripComments(content)
     for (const stmt of splitStatements(sql)) {
-      if (!/\bGRANT\b/i.test(stmt) || !/\bEXECUTE\b/i.test(stmt)) continue
-      if (!/\bON\s+FUNCTION\b/i.test(stmt) || !nameRe.test(stmt)) continue
-      const toIdx = stmt.search(/\bTO\b/i)
-      if (toIdx === -1) continue
-      if (/\b(anon|authenticated|PUBLIC)\b/i.test(stmt.slice(toIdx))) {
-        offenders.push(`${file}: ${stmt.trim().replace(/\s+/g, ' ').slice(0, 160)}`)
-      }
+      if (!grantsExecuteToClientRole(stmt)) continue
+      offenders.push(
+        `${file}: ${stmt.trim().replace(/\s+/g, ' ').slice(0, 160)}. ` +
+          `EXECUTE on ${FUNCTION_NAME} must stay revoked from anon, authenticated and PUBLIC ` +
+          '(ADR-164): remove this grant. This check has no exemption list.'
+      )
     }
   }
   return offenders
@@ -436,7 +501,7 @@ const AUDIT_TRIGGER_TARGET_SRC = String.raw`(?:"?trg_prs_audit_truncate"?|"?trg_
  * including ours, so those match too. Case-insensitive, quoted/schema-qualified, matches across
  * line breaks (`\s` includes `\n`). Exempt only via REVIEWED_LATER_MIGRATIONS.
  */
-function disableTriggerViolations(): string[] {
+function disableTriggerViolations(dir?: string): string[] {
   const offenders: string[] = []
   const disableRe = new RegExp(
     String.raw`ALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:ONLY\s+)?${TABLE_REF_SRC}\s+DISABLE\s+TRIGGER\s+${ANY_TRIGGER_TARGET_SRC}\b`,
@@ -446,9 +511,9 @@ function disableTriggerViolations(): string[] {
     String.raw`ALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:ONLY\s+)?${TABLE_REF_SRC}\s+ENABLE\s+(?:REPLICA|ALWAYS)\s+TRIGGER\s+${AUDIT_TRIGGER_TARGET_SRC}\b`,
     'gi'
   )
-  for (const file of laterMigrationFiles(MIGRATION_FILE)) {
+  for (const file of laterMigrationFiles(MIGRATION_FILE, dir)) {
     if (REVIEWED_LATER_MIGRATIONS.includes(file)) continue
-    const content = readMigration(file)
+    const content = readMigration(file, dir)
     if (content === null) continue
     const sql = stripComments(content)
     for (const m of sql.matchAll(disableRe)) {
@@ -480,16 +545,16 @@ function disableTriggerViolations(): string[] {
  * an unrelated table, or an unrelated function, does not false-positive. Exempt only via
  * REVIEWED_LATER_MIGRATIONS.
  */
-function laterTriggerViolations(): string[] {
+function laterTriggerViolations(dir?: string): string[] {
   const offenders: string[] = []
   const onTableRe = new RegExp(String.raw`\bON\s+(?:ONLY\s+)?${TABLE_REF_SRC}\b`, 'i')
   const overloadRe = new RegExp(
     String.raw`CREATE\s+(?:OR\s+REPLACE\s+)?FUNCTION\s+(?:"?public"?\s*\.\s*)?"?${FUNCTION_NAME}"?\s*\(\s*([^()]+)\)`,
     'gi'
   )
-  for (const file of laterMigrationFiles(MIGRATION_FILE)) {
+  for (const file of laterMigrationFiles(MIGRATION_FILE, dir)) {
     if (REVIEWED_LATER_MIGRATIONS.includes(file)) continue
-    const content = readMigration(file)
+    const content = readMigration(file, dir)
     if (content === null) continue
     const sql = stripComments(content)
     for (const stmt of splitStatements(sql)) {
@@ -531,7 +596,7 @@ function laterTriggerViolations(): string[] {
  * cannot see an RLS policy change, a `REVOKE INSERT`, a retention job, a broader role grant, or
  * dynamic SQL against audit_logs -- see the file-header DOES NOT DETECT list.
  */
-function auditSinkViolations(): string[] {
+function auditSinkViolations(dir?: string): string[] {
   const offenders: string[] = []
   const ruleToAuditLogsRe = new RegExp(String.raw`\bTO\s+${AUDIT_LOGS_REF_SRC}\b`, 'i')
   const triggerOnAuditLogsRe = new RegExp(
@@ -554,9 +619,9 @@ function auditSinkViolations(): string[] {
     /\bALTER\s+COLUMN\s+"?[A-Za-z_][A-Za-z0-9_]*"?\s+(?:SET\s+DATA\s+)?TYPE\b/i
   const setNotNullRe = /\bSET\s+NOT\s+NULL\b/i
   const addConstraintRe = /\bADD\s+(?:CONSTRAINT|CHECK)\b/i
-  for (const file of laterMigrationFiles(MIGRATION_FILE)) {
+  for (const file of laterMigrationFiles(MIGRATION_FILE, dir)) {
     if (REVIEWED_LATER_MIGRATIONS.includes(file)) continue
-    const content = readMigration(file)
+    const content = readMigration(file, dir)
     if (content === null) continue
     const sql = stripComments(content)
     for (const stmt of splitStatements(sql)) {
@@ -658,10 +723,11 @@ describe.skipIf(locked)(
         const defs = allFunctionDefinitions()
         // Denominator first: an empty defs list would make the hash check below vacuous.
         expect(defs.length, 'no parseable definition found in any migration').toBeGreaterThan(0)
-        const header = defs[defs.length - 1].header // RAW: no comment stripping, no normalizing.
+        const latest = defs[defs.length - 1]
+        const header = latest.header // RAW: no comment stripping, no normalizing.
         expect(
           sha256(header),
-          'the function header changed -- review against ADR-164 before updating PINNED_HEADER_SHA256'
+          pinChangedMessage('header', latest.file, 'PINNED_HEADER_SHA256')
         ).toBe(PINNED_HEADER_SHA256)
       }
     )
@@ -669,11 +735,11 @@ describe.skipIf(locked)(
     it('pins the function body against a reviewed hash -- ADR-164 (SMI-6114 retro F1/F2)', () => {
       const defs = allFunctionDefinitions()
       expect(defs.length, 'no parseable definition found in any migration').toBeGreaterThan(0)
-      const body = defs[defs.length - 1].body // RAW: no comment stripping, no normalizing.
-      expect(
-        sha256(body),
-        'the function body changed -- review against ADR-164 before updating PINNED_BODY_SHA256'
-      ).toBe(PINNED_BODY_SHA256)
+      const latest = defs[defs.length - 1]
+      const body = latest.body // RAW: no comment stripping, no normalizing.
+      expect(sha256(body), pinChangedMessage('body', latest.file, 'PINNED_BODY_SHA256')).toBe(
+        PINNED_BODY_SHA256
+      )
     })
 
     it('pins the triggers trg_prs_audit and trg_prs_audit_truncate against reviewed expected text (SMI-6114 retro F1)', () => {
@@ -687,8 +753,20 @@ describe.skipIf(locked)(
         truncateDefs.length,
         'trg_prs_audit_truncate: no CREATE TRIGGER found in any migration'
       ).toBeGreaterThan(0)
-      expect(auditDefs[auditDefs.length - 1].text).toBe(EXPECTED_TRG_PRS_AUDIT)
-      expect(truncateDefs[truncateDefs.length - 1].text).toBe(EXPECTED_TRG_PRS_AUDIT_TRUNCATE)
+      const audit = auditDefs[auditDefs.length - 1]
+      const truncate = truncateDefs[truncateDefs.length - 1]
+      expect(
+        audit.text,
+        triggerChangedMessage('trg_prs_audit', audit.file, 'EXPECTED_TRG_PRS_AUDIT')
+      ).toBe(EXPECTED_TRG_PRS_AUDIT)
+      expect(
+        truncate.text,
+        triggerChangedMessage(
+          'trg_prs_audit_truncate',
+          truncate.file,
+          'EXPECTED_TRG_PRS_AUDIT_TRUNCATE'
+        )
+      ).toBe(EXPECTED_TRG_PRS_AUDIT_TRUNCATE)
     })
 
     it('no later migration drops or alters the pinned function or triggers by name (SMI-6114 retro F1)', () => {
@@ -805,6 +883,229 @@ describe.skipIf(locked)(
 )
 
 /**
+ * Detector fixtures (SMI-7304, SMI-6680 F1). In the committed tree no migration is later than
+ * MIGRATION_FILE, so every detector above scans an empty list and the "no violations" assertions
+ * pass whatever the detector does: emptying any one of them left the suite green. These cases
+ * point each detector at a temp directory holding one later-dated migration, so each branch has a
+ * case that fails if that branch stops firing. Not gated by `locked`: the fixtures are plaintext.
+ */
+type Detector = (dir?: string) => string[]
+const DETECTORS: Record<string, Detector> = {
+  tamper: triggerOrFunctionTamperViolations,
+  grant: grantExecuteViolations,
+  disable: disableTriggerViolations,
+  laterTrigger: laterTriggerViolations,
+  auditSink: auditSinkViolations,
+}
+const LATER_FIXTURE = '20991231000000_fixture.sql'
+const EARLIER_FIXTURE = '20260101000000_fixture.sql'
+
+/** Writes `sql` as migration `name` in a fresh temp directory, runs `run`, then removes it. */
+function withFixture<T>(sql: string, run: (dir: string) => T, name = LATER_FIXTURE): T {
+  const dir = mkdtempSync(join(tmpdir(), 'smi-7304-audit-fixture-'))
+  try {
+    writeFileSync(join(dir, name), sql)
+    return run(dir)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+}
+
+const FN = FUNCTION_NAME
+const DETECTOR_CASES: Array<[keyof typeof DETECTORS, string, string, string]> = [
+  // [detector, label, fixture SQL, substring the offender must contain]
+  [
+    'tamper',
+    'DROP TRIGGER trg_prs_audit',
+    'DROP TRIGGER trg_prs_audit ON private_registry_skills;',
+    'DROP TRIGGER trg_prs_audit',
+  ],
+  [
+    'tamper',
+    'DROP TRIGGER trg_prs_audit_truncate',
+    'DROP TRIGGER IF EXISTS trg_prs_audit_truncate ON private_registry_skills;',
+    'DROP TRIGGER trg_prs_audit_truncate',
+  ],
+  ['tamper', 'DROP FUNCTION', `DROP FUNCTION public.${FN}();`, `DROP FUNCTION ${FN}`],
+  [
+    'tamper',
+    'ALTER FUNCTION',
+    `ALTER FUNCTION public.${FN}() SECURITY INVOKER;`,
+    `ALTER FUNCTION ${FN}`,
+  ],
+  [
+    'tamper',
+    'ALTER TRIGGER trg_prs_audit',
+    'ALTER TRIGGER trg_prs_audit ON private_registry_skills RENAME TO trg_old;',
+    'ALTER TRIGGER trg_prs_audit',
+  ],
+  [
+    'tamper',
+    'ALTER TRIGGER trg_prs_audit_truncate',
+    'ALTER TRIGGER trg_prs_audit_truncate ON private_registry_skills RENAME TO trg_old;',
+    'ALTER TRIGGER trg_prs_audit_truncate',
+  ],
+  [
+    'tamper',
+    'a mention with no recognised verb',
+    `SELECT public.${FN}();`,
+    'without a recognised DROP/ALTER',
+  ],
+  [
+    'grant',
+    'ON FUNCTION <fn>',
+    `GRANT EXECUTE ON FUNCTION public.${FN}() TO authenticated;`,
+    'GRANT EXECUTE ON FUNCTION',
+  ],
+  ['grant', 'ON ROUTINE <fn>', `GRANT EXECUTE ON ROUTINE public.${FN}() TO anon;`, 'ON ROUTINE'],
+  [
+    'grant',
+    'GRANT ALL on <fn>',
+    `GRANT ALL PRIVILEGES ON FUNCTION ${FN}() TO PUBLIC;`,
+    'GRANT ALL PRIVILEGES',
+  ],
+  [
+    'grant',
+    'ALL FUNCTIONS IN SCHEMA public',
+    'GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA public TO authenticated;',
+    'ALL FUNCTIONS IN SCHEMA public',
+  ],
+  [
+    'grant',
+    'ALL ROUTINES IN SCHEMA public',
+    'GRANT EXECUTE ON ALL ROUTINES IN SCHEMA extensions, public TO anon;',
+    'ALL ROUTINES IN SCHEMA',
+  ],
+  [
+    'grant',
+    'ALTER DEFAULT PRIVILEGES',
+    'ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT EXECUTE ON FUNCTIONS TO authenticated;',
+    'ALTER DEFAULT PRIVILEGES',
+  ],
+  [
+    'disable',
+    'DISABLE TRIGGER trg_prs_audit',
+    'ALTER TABLE private_registry_skills DISABLE TRIGGER trg_prs_audit;',
+    'disables a trigger',
+  ],
+  [
+    'disable',
+    'DISABLE TRIGGER ALL',
+    'ALTER TABLE IF EXISTS public.private_registry_skills DISABLE TRIGGER ALL;',
+    'disables a trigger',
+  ],
+  [
+    'disable',
+    'ENABLE REPLICA TRIGGER',
+    'ALTER TABLE private_registry_skills ENABLE REPLICA TRIGGER trg_prs_audit;',
+    'non-default firing mode',
+  ],
+  [
+    'laterTrigger',
+    'a second trigger',
+    'CREATE TRIGGER trg_prs_snapshot AFTER INSERT ON private_registry_skills FOR EACH ROW EXECUTE FUNCTION audit_prs_snapshot();',
+    'unreviewed trigger on private_registry_skills',
+  ],
+  [
+    'laterTrigger',
+    'an overload',
+    `CREATE OR REPLACE FUNCTION public.${FN}(p INT) RETURNS TRIGGER AS $$ BEGIN RETURN NULL; END $$ LANGUAGE plpgsql;`,
+    'unreviewed overload',
+  ],
+  [
+    'auditSink',
+    'CREATE RULE',
+    'CREATE RULE suppress AS ON INSERT TO public.audit_logs DO INSTEAD NOTHING;',
+    'CREATE RULE targeting audit_logs',
+  ],
+  [
+    'auditSink',
+    'CREATE TRIGGER on audit_logs',
+    'CREATE TRIGGER t BEFORE INSERT ON audit_logs FOR EACH ROW EXECUTE FUNCTION f();',
+    'CREATE TRIGGER on audit_logs',
+  ],
+  ['auditSink', 'DROP TABLE', 'DROP TABLE IF EXISTS audit_logs;', 'DROP TABLE audit_logs'],
+  ['auditSink', 'RENAME', 'ALTER TABLE audit_logs RENAME TO audit_logs_old;', 'RENAME'],
+  [
+    'auditSink',
+    'DISABLE TRIGGER',
+    'ALTER TABLE audit_logs DISABLE TRIGGER ALL;',
+    'audit_logs ... DISABLE TRIGGER',
+  ],
+  ['auditSink', 'DROP COLUMN', 'ALTER TABLE audit_logs DROP COLUMN metadata;', 'DROP COLUMN'],
+  // SMI-6680 F2's reproduction: a `;` inside a literal must not split the statement before DROP.
+  [
+    'auditSink',
+    'DROP COLUMN after a literal ;',
+    "ALTER TABLE public.audit_logs ADD COLUMN note TEXT DEFAULT 'a;b', DROP COLUMN metadata;",
+    'DROP COLUMN',
+  ],
+  [
+    'auditSink',
+    'ALTER COLUMN TYPE',
+    'ALTER TABLE audit_logs ALTER COLUMN metadata TYPE TEXT;',
+    'ALTER COLUMN ... TYPE',
+  ],
+  [
+    'auditSink',
+    'SET NOT NULL',
+    'ALTER TABLE audit_logs ALTER COLUMN actor SET NOT NULL;',
+    'SET NOT NULL',
+  ],
+  [
+    'auditSink',
+    'ADD CONSTRAINT',
+    'ALTER TABLE audit_logs ADD CONSTRAINT c CHECK (true);',
+    'ADD CONSTRAINT/CHECK',
+  ],
+]
+
+describe('audit-trigger detectors fire on a later migration (SMI-7304)', () => {
+  it.each(DETECTOR_CASES)('%s: %s', (detector, _label, sql, expected) => {
+    const offenders = withFixture(sql, (dir) => DETECTORS[detector](dir))
+    expect(offenders, `${detector} did not report the fixture`).toEqual(
+      expect.arrayContaining([expect.stringContaining(expected)])
+    )
+    for (const offender of offenders) {
+      expect(offender.startsWith(`${LATER_FIXTURE}:`), offender).toBe(true)
+      // Every offender says how to resolve it (SMI-6680 F5).
+      expect(offender, 'offender carries no remediation text').toMatch(
+        /REVIEWED_LATER_MIGRATIONS|no exemption list/
+      )
+    }
+  })
+
+  it('controls: a benign later migration trips no detector', () => {
+    const benign =
+      'CREATE TABLE public.unrelated (id UUID PRIMARY KEY);\n' +
+      'GRANT SELECT ON public.unrelated TO authenticated;\n' +
+      'GRANT EXECUTE ON FUNCTION public.other_fn() TO authenticated;\n' +
+      'REVOKE EXECUTE ON ALL FUNCTIONS IN SCHEMA public FROM anon;\n' +
+      'ALTER TABLE public.unrelated DISABLE TRIGGER ALL;\n'
+    for (const [name, detector] of Object.entries(DETECTORS)) {
+      expect(
+        withFixture(benign, (dir) => detector(dir)),
+        name
+      ).toEqual([])
+    }
+  })
+
+  it('controls: an offending migration dated before MIGRATION_FILE is out of scope', () => {
+    // The same SQL that trips every detector above, dated later and then earlier: proves the
+    // later-only filter is what decides scope. The later copy is the presence half, so the earlier
+    // copy's empty result cannot come from detectors that simply never fire.
+    const sql = DETECTOR_CASES.map(([, , s]) => s).join('\n')
+    for (const [name, detector] of Object.entries(DETECTORS)) {
+      expect(withFixture(sql, (dir) => detector(dir)).length, `${name}, later`).toBeGreaterThan(0)
+      expect(
+        withFixture(sql, (dir) => detector(dir), EARLIER_FIXTURE),
+        `${name}, earlier`
+      ).toEqual([])
+    }
+  })
+})
+
+/**
  * stripComments() escape-string case table (SMI-6114 retro round 4, gate finding on PR #2855).
  * Deliberately NOT gated by describe.skipIf(locked): stripComments() is a pure function of its
  * string argument and reads no migration file, so these regression cases must keep running even
@@ -835,11 +1136,20 @@ describe('stripComments() escape-string handling (SMI-6114 retro round 4)', () =
     "handles a real backslash-escaped backslash inside an escape string (e'\\\\'), without " +
       'losing the statement that follows it',
     () => {
+      // Case 1 fails a scanner that refuses to close at any quote preceded by a backslash: it would
+      // run the string on past e'\\' and swallow the rule.
       const sql =
         "SELECT e'\\\\';\n" +
         'CREATE RULE suppress_registry_audit AS ON INSERT TO audit_logs DO INSTEAD NOTHING;'
       const stripped = stripComments(sql)
       expect(stripped).toMatch(/CREATE\s+(?:OR\s+REPLACE\s+)?RULE\s+suppress_registry_audit/)
+
+      // Case 1 alone passes with backslash escaping removed, or stepping one character instead of
+      // two (SMI-6680 F8): each closes e'\\' at the same quote. Case 2 does not. In e'\\\' /*x*/' the
+      // escaped backslash is followed by an escaped quote, so the string runs on and /*x*/ is DATA.
+      // A scanner that closes at \' strips /*x*/ as a comment.
+      const sql2 = "SELECT e'\\\\\\' /*x*/';\n"
+      expect(stripComments(sql2)).toContain('/*x*/')
     }
   )
 

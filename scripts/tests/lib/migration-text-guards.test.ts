@@ -16,7 +16,7 @@ import { describe, it, expect, afterEach } from 'vitest'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { readMigrationText } from './migration-text-guards.ts'
+import { laterMigrationFiles, readMigrationText } from './migration-text-guards.ts'
 
 // "\x00GITCRYPT" — the 9-byte magic header git-crypt writes ahead of ciphertext.
 const MAGIC = Buffer.from([0x00, 0x47, 0x49, 0x54, 0x43, 0x52, 0x59, 0x50, 0x54])
@@ -105,5 +105,46 @@ describe('SMI-5984 — readMigrationText resolves all three git-crypt lock state
     // above leaves open: a prefix-length check that stops short would still accept this.
     const dir = fixtureDir(Buffer.from([0x00, 0x47, 0x49, 0x54, 0x43, 0x52, 0x59, 0x50, 0x58]))
     expect(withExpectLocked(true, () => readMigrationText(FILE, dir))).not.toBeNull()
+  })
+})
+
+describe('laterMigrationFiles orders by numeric version and fails closed (SMI-7304, SMI-6680 F6)', () => {
+  afterEach(() => {
+    for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true })
+  })
+
+  /** A temp directory holding the named (empty) migrations. */
+  function dirWith(names: string[]): string {
+    const dir = mkdtempSync(join(tmpdir(), 'smi7304-later-'))
+    tempDirs.push(dir)
+    for (const name of names) writeFileSync(join(dir, name), '')
+    return dir
+  }
+
+  it('returns only files whose numeric prefix is strictly greater, compared as numbers', () => {
+    // 9_ sorts after 10_ as a string but is the smaller version: a lexicographic comparison would
+    // put it on the wrong side of the pin.
+    const dir = dirWith([
+      '9_old.sql',
+      '10_pinned.sql',
+      '10_sibling.sql',
+      '11_new.sql',
+      '100_newer.sql',
+    ])
+    expect(laterMigrationFiles('10_pinned.sql', dir).sort()).toEqual([
+      '100_newer.sql',
+      '11_new.sql',
+    ])
+  })
+
+  it('throws on a migration with no numeric prefix, instead of silently skipping it', () => {
+    // The fail-open path F6 named: an unversioned file used to drop out of every tamper scan.
+    const dir = dirWith(['10_pinned.sql', 'unversioned.sql'])
+    expect(() => laterMigrationFiles('10_pinned.sql', dir)).toThrow(/unversioned\.sql/)
+  })
+
+  it('throws when the pinned file itself has no numeric prefix', () => {
+    const dir = dirWith(['10_pinned.sql'])
+    expect(() => laterMigrationFiles('pinned.sql', dir)).toThrow(/no numeric version prefix/)
   })
 })
