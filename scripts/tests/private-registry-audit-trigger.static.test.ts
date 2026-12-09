@@ -436,84 +436,119 @@ const tamperRemediation =
   'needs a review against ADR-164 and a matching change to this test in the same PR.'
 
 /**
- * Replaces every quoted identifier, `U&"..."` included, with its decoded name, leaving strings and
- * dollar bodies alone. Without this, `U&"an\006Fn"` (anon) or `U&"publi\0063"` (public) slip past
- * the keyword matches below (SMI-7304 review round 1). Decoding reuses `normalizeIdent`, the same
- * decoder the by-name tamper tripwire uses, rather than a second hand-rolled one.
+ * One SQL token. A quoted identifier (`"..."` or `U&"..."`) is ONE `ident` token holding its
+ * decoded name, whatever it contains, so `TO "x GRANT y", anon` cannot forge a second GRANT and
+ * `TO "a, anon"` is one role, not two (SMI-7304 review round 2). Bare words are lowercased, as
+ * Postgres folds them; a quoted name keeps its case. Strings and dollar bodies are `opaque`.
  */
-function decodeQuotedIdents(stmt: string): string {
-  let out = ''
+interface SqlToken {
+  kind: 'word' | 'ident' | 'punct' | 'opaque'
+  value: string
+}
+
+/**
+ * Tokenizes one statement. Span recognition reuses `opaqueSpanAt` and decoding reuses
+ * `normalizeIdent`, the same primitives the by-name tamper tripwire uses, rather than a second
+ * hand-rolled lexer. An earlier version decoded identifiers back into plain text and matched
+ * keywords with regexes, which let an identifier's contents rewrite the statement's structure.
+ */
+function tokenize(sql: string): SqlToken[] {
+  const tokens: SqlToken[] = []
   let i = 0
-  while (i < stmt.length) {
-    const span = opaqueSpanAt(stmt, i)
+  while (i < sql.length) {
+    if (/\s/.test(sql[i])) {
+      i += 1
+      continue
+    }
+    const span = opaqueSpanAt(sql, i)
     if (span) {
-      const raw = stmt.slice(i, span.end)
-      out += span.kind === 'quoted-ident' ? normalizeIdent(raw) : raw
+      const raw = sql.slice(i, span.end)
+      tokens.push(
+        span.kind === 'quoted-ident'
+          ? { kind: 'ident', value: normalizeIdent(raw) }
+          : { kind: 'opaque', value: raw }
+      )
       i = span.end
       continue
     }
-    out += stmt[i]
+    const word = /^[A-Za-z_\u0080-￿][A-Za-z0-9_$\u0080-￿]*/.exec(sql.slice(i))
+    if (word) {
+      tokens.push({ kind: 'word', value: word[0].toLowerCase() })
+      i += word[0].length
+      continue
+    }
+    tokens.push({ kind: 'punct', value: sql[i] })
     i += 1
   }
-  return out
+  return tokens
 }
 
-/** Names after `IN SCHEMA a, b`, lowercased; null if the clause is absent. Expects decoded text. */
-function inSchemaList(stmt: string): string[] | null {
-  const m = stmt.match(/\bIN\s+SCHEMA\s+([\s\S]+?)\s+(?:GRANT|REVOKE|TO|FROM)\b/i)
-  if (!m) return null
-  return m[1].split(',').map((s) => s.trim().toLowerCase())
-}
+/** True when `t` is the bare keyword `value`. A quoted identifier is never a keyword. */
+const isWord = (t: SqlToken | undefined, value: string): boolean =>
+  t?.kind === 'word' && t.value === value
 
-/**
- * The grantees: the list after `TO`, up to `WITH GRANT OPTION`, `GRANTED BY`, a following `CREATE`
- * element of a `CREATE SCHEMA`, or the end, with any `GROUP` prefix dropped. Stopping at `GRANTED BY`
- * matters: that clause names the GRANTOR, so `TO service_role GRANTED BY authenticated` grants
- * nothing to authenticated (round 1). `CREATE` is reserved, so no unquoted role carries that name.
- */
-function granteeList(stmt: string): string[] {
-  const m = stmt.match(
-    /\bTO\s+([\s\S]+?)(?:\s+WITH\s+GRANT\s+OPTION\b|\s+GRANTED\s+BY\b|\s+CREATE\b|\s*$)/i
-  )
-  if (!m) return []
-  return m[1].split(',').map((s) =>
-    s
-      .trim()
-      .replace(/^GROUP\s+/i, '')
-      .toLowerCase()
-  )
-}
+/** True when `t` is a name (bare or quoted) equal to `value` after Postgres' case folding. */
+const isName = (t: SqlToken | undefined, value: string): boolean =>
+  (t?.kind === 'word' || t?.kind === 'ident') && t.value === value
 
-const CLIENT_ROLES = new Set(['anon', 'authenticated', 'public'])
+const CLIENT_ROLES = ['anon', 'authenticated', 'public']
 
 /**
  * True when `stmt` grants EXECUTE on the pinned function to anon, authenticated or PUBLIC, in any
- * of the shapes that reach the existing function (SMI-7304, SMI-6680 F3): `ON FUNCTION`/`ON ROUTINE
- * <name>`, or `ON ALL FUNCTIONS`/`ALL ROUTINES IN SCHEMA public`. The privilege list may be `EXECUTE`
- * or `ALL [PRIVILEGES]`, which includes it. Quoted and `U&` identifiers are decoded first. `REVOKE`
- * never matches. `ALTER DEFAULT PRIVILEGES` is deliberately out of scope: see the header's DOES NOT
- * DETECT list for why.
+ * of the shapes that reach the existing function (SMI-7304, SMI-6680 F3): `ON FUNCTION`/`ON ROUTINE`
+ * naming it (unqualified or in public), or `ON ALL FUNCTIONS`/`ALL ROUTINES IN SCHEMA` listing
+ * public. The privilege list may be `EXECUTE` or `ALL [PRIVILEGES]`, which includes it. Every GRANT
+ * keyword is a candidate, so GRANT elements of `CREATE SCHEMA` count. `REVOKE` never matches, and
+ * `ALTER DEFAULT PRIVILEGES` is deliberately out of scope (see the header's DOES NOT DETECT list).
  */
-function grantsExecuteToClientRole(rawStmt: string): boolean {
-  const stmt = decodeQuotedIdents(rawStmt)
-  if (/^\s*(?:REVOKE|ALTER\s+DEFAULT\s+PRIVILEGES)\b/i.test(stmt)) return false
-  // A GRANT need not start the statement: `CREATE SCHEMA x GRANT ... GRANT ...` carries GRANT
-  // elements (review round 1), so check each segment from one GRANT to the next. `WITH GRANT
-  // OPTION` is not a segment start.
-  const starts = [...stmt.matchAll(/\bGRANT\b(?!\s+OPTION\b)/gi)].map((m) => m.index ?? 0)
-  return starts.some((start, n) => grantSegmentReachesFunction(stmt.slice(start, starts[n + 1])))
+function grantsExecuteToClientRole(stmt: string): boolean {
+  const tokens = tokenize(stmt)
+  if (isWord(tokens[0], 'revoke')) return false
+  if (isWord(tokens[0], 'alter') && isWord(tokens[1], 'default')) return false
+  return tokens.some(
+    (t, k) => isWord(t, 'grant') && !isWord(tokens[k + 1], 'option') && grantReaches(tokens, k)
+  )
 }
 
-/** One `GRANT ... ON ... TO ...` segment, decoded: does it reach the pinned function? */
-function grantSegmentReachesFunction(stmt: string): boolean {
-  const privileges = stmt.match(/^\s*GRANT\s+([\s\S]+?)\s+ON\b/i)?.[1] ?? ''
-  if (!/\b(?:EXECUTE|ALL)\b/i.test(privileges)) return false
-  if (!granteeList(stmt).some((g) => CLIENT_ROLES.has(g))) return false
-  if (/\bON\s+(?:FUNCTION|ROUTINE)\b/i.test(stmt)) {
-    return new RegExp(String.raw`\b${FUNCTION_NAME}\b`, 'i').test(stmt)
+/** Parses the GRANT at `tokens[start]`: privileges, ON object, TO grantees. */
+function grantReaches(tokens: SqlToken[], start: number): boolean {
+  let j = start + 1
+  const privileges: SqlToken[] = []
+  while (j < tokens.length && !isWord(tokens[j], 'on') && !isWord(tokens[j], 'to')) {
+    privileges.push(tokens[j])
+    j += 1
   }
-  if (/\bON\s+ALL\s+(?:FUNCTIONS|ROUTINES)\s+IN\s+SCHEMA\b/i.test(stmt)) {
-    return (inSchemaList(stmt) ?? []).includes('public')
+  // No ON before TO: a role-membership grant, which the header lists as not detected.
+  if (!isWord(tokens[j], 'on')) return false
+  if (!privileges.some((t) => isWord(t, 'execute') || isWord(t, 'all'))) return false
+  j += 1
+
+  let reachesFunction = false
+  if (isWord(tokens[j], 'all')) {
+    if (!isWord(tokens[j + 1], 'functions') && !isWord(tokens[j + 1], 'routines')) return false
+    if (!isWord(tokens[j + 2], 'in') || !isWord(tokens[j + 3], 'schema')) return false
+    for (j += 4; j < tokens.length && !isWord(tokens[j], 'to'); j += 1) {
+      if (isName(tokens[j], 'public')) reachesFunction = true
+    }
+  } else if (isWord(tokens[j], 'function') || isWord(tokens[j], 'routine')) {
+    // The object list runs to TO. Argument types (`INT`, `TEXT`, ...) never spell the function's
+    // name, so no paren tracking is needed to tell an argument from a function.
+    for (j += 1; j < tokens.length && !isWord(tokens[j], 'to'); j += 1) {
+      if (!isName(tokens[j], FUNCTION_NAME)) continue
+      const qualified = tokens[j - 1]?.kind === 'punct' && tokens[j - 1].value === '.'
+      if (!qualified || isName(tokens[j - 2], 'public')) reachesFunction = true
+    }
+  } else {
+    return false
+  }
+  if (!reachesFunction || !isWord(tokens[j], 'to')) return false
+
+  // Grantees run to WITH GRANT OPTION, GRANTED BY (the grantor, round 1), the next CREATE or
+  // GRANT element of a CREATE SCHEMA, or the end.
+  for (j += 1; j < tokens.length; j += 1) {
+    const t = tokens[j]
+    if (['with', 'granted', 'create', 'grant'].some((w) => isWord(t, w))) break
+    if (CLIENT_ROLES.some((role) => isName(t, role))) return true
   }
   return false
 }
@@ -1277,6 +1312,64 @@ const GRANT_CASES: Array<[boolean, string, string]> = [
     true,
     'CREATE SCHEMA, second GRANT element between CREATEs',
     'CREATE SCHEMA x CREATE TABLE t (i INT) GRANT SELECT ON t TO anon GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA public TO authenticated CREATE VIEW v AS SELECT 1',
+  ],
+  // Review round 2: a quoted identifier is one token, whatever it contains.
+  [
+    true,
+    'quoted grantee containing GRANT',
+    `GRANT EXECUTE ON FUNCTION public.${FUNCTION_NAME}() TO "x GRANT y", anon`,
+  ],
+  [
+    true,
+    'quoted grantee containing TO',
+    `GRANT EXECUTE ON FUNCTION public.${FUNCTION_NAME}() TO "x TO y", authenticated`,
+  ],
+  [
+    true,
+    'quoted grantee containing CREATE',
+    `GRANT EXECUTE ON FUNCTION public.${FUNCTION_NAME}() TO "x CREATE y", anon`,
+  ],
+  [
+    true,
+    'quoted schema containing TO',
+    'GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA "a TO b", public TO anon',
+  ],
+  [
+    true,
+    'function list with argument commas',
+    `GRANT EXECUTE ON FUNCTION public.other(INT, TEXT), public.${FUNCTION_NAME}() TO anon`,
+  ],
+  [
+    false,
+    'one quoted role whose name contains a comma',
+    `GRANT EXECUTE ON FUNCTION public.${FUNCTION_NAME}() TO "a, anon"`,
+  ],
+  // The grantee list ends at the next CREATE SCHEMA element: anon here is a table and a grantee
+  // of a different (SELECT) grant, not of the EXECUTE grant.
+  [
+    false,
+    'CREATE SCHEMA, next element is a GRANT',
+    `CREATE SCHEMA x GRANT EXECUTE ON FUNCTION public.${FUNCTION_NAME}() TO service_role GRANT SELECT ON t TO anon`,
+  ],
+  [
+    false,
+    'CREATE SCHEMA, next element is a CREATE',
+    `CREATE SCHEMA x GRANT EXECUTE ON FUNCTION public.${FUNCTION_NAME}() TO service_role CREATE TABLE anon (i INT)`,
+  ],
+  [
+    false,
+    'one quoted role whose name contains GRANTED BY',
+    `GRANT EXECUTE ON FUNCTION public.${FUNCTION_NAME}() TO "x GRANTED BY anon"`,
+  ],
+  [
+    false,
+    'same name, another schema',
+    `GRANT EXECUTE ON FUNCTION other.${FUNCTION_NAME}() TO anon`,
+  ],
+  [
+    false,
+    'quoted grantee is case-sensitive',
+    `GRANT EXECUTE ON FUNCTION public.${FUNCTION_NAME}() TO "Anon"`,
   ],
   [
     false,
