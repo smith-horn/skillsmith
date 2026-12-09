@@ -10,12 +10,27 @@ import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
 // @ts-expect-error -- plain .mjs module without type declarations
-import { compareLocks, WATCHED_NAMES } from '../ruflo-seed/lock-gate.mjs'
+import { compareLocks, WATCHED_NAMES, isWatched } from '../ruflo-seed/lock-gate.mjs'
 
 const GATE = path.resolve(__dirname, '../ruflo-seed/lock-gate.mjs')
 
-type Pk = Record<string, { version: string; integrity?: string; resolved?: string }>
-const lock = (pk: Pk) => ({ lockfileVersion: 3, packages: { '': { name: 'seed' }, ...pk } })
+type Pk = Record<string, { version: string; integrity?: string; resolved?: string | null }>
+const REG = 'https://registry.npmjs.org/'
+// An entry without an explicit `resolved` gets a registry one, so registry
+// binding (SMI-7233) only trips on the tests that set a foreign URL on purpose.
+// `resolved: null` is stripped to model a lock line with no resolved at all.
+const lock = (pk: Pk) => {
+  const packages: Record<string, object> = { '': { name: 'seed' } }
+  for (const [p, e] of Object.entries(pk)) {
+    const name = p.slice(p.lastIndexOf('node_modules/') + 13)
+    const { resolved, ...rest } = e as { resolved?: string | null }
+    packages[p] =
+      resolved === null
+        ? rest
+        : { ...rest, resolved: resolved ?? `${REG}${name}/-/x-${e.version}.tgz` }
+  }
+  return { lockfileVersion: 3, packages }
+}
 
 let dir: string
 let n = 0
@@ -40,9 +55,9 @@ function run(before: unknown, after: unknown, accepts: string[] = []) {
 }
 
 const base: Pk = {
-  'node_modules/agentdb': { version: '1.0.0' },
-  'node_modules/agentic-flow': { version: '1.0.0' },
-  'node_modules/agentic-flow/node_modules/agentdb': { version: '1.0.0' },
+  'node_modules/agentdb': { version: '3.10.1' },
+  'node_modules/agentic-flow': { version: '3.5.5' },
+  'node_modules/agentic-flow/node_modules/agentdb': { version: '1.6.1' },
   'node_modules/lodash': { version: '4.0.0' },
 }
 const bump = (extra: Pk): Pk => ({ ...base, ...extra })
@@ -68,18 +83,18 @@ describe('lock-gate', () => {
     expect(r.out).toContain('changed 1')
   })
 
-  it('R-4a: root agentdb change exits 1 naming the root path', () => {
-    const r = run(lock(base), lock(bump({ 'node_modules/agentdb': { version: '2.0.0' } })))
+  it('R-4a: root agentdb 3.10.1 -> 3.10.2 exits 1 naming the root path', () => {
+    const r = run(lock(base), lock(bump({ 'node_modules/agentdb': { version: '3.10.2' } })))
     expect(r.code).toBe(1)
-    expect(r.out).toContain('UNACCEPTED changed node_modules/agentdb 1.0.0 -> 2.0.0')
+    expect(r.out).toContain('UNACCEPTED changed node_modules/agentdb 3.10.1 -> 3.10.2')
     expect(r.out).not.toContain('UNACCEPTED changed node_modules/agentic-flow/node_modules/agentdb')
   })
 
-  it('R-4b: nested agentdb change names the nested path, not the root', () => {
+  it('R-4b: edited nested agentdb copy names the nested path, not the root', () => {
     const nested = 'node_modules/agentic-flow/node_modules/agentdb'
-    const r = run(lock(base), lock(bump({ [nested]: { version: '2.0.0' } })))
+    const r = run(lock(base), lock(bump({ [nested]: { version: '1.6.2' } })))
     expect(r.code).toBe(1)
-    expect(r.out).toContain(`UNACCEPTED changed ${nested} 1.0.0 -> 2.0.0`)
+    expect(r.out).toContain(`UNACCEPTED changed ${nested} 1.6.1 -> 1.6.2`)
     expect(r.out).not.toContain('UNACCEPTED changed node_modules/agentdb ')
   })
 
@@ -95,24 +110,24 @@ describe('lock-gate', () => {
     delete after['node_modules/agentdb']
     const bad = run(lock(base), lock(after))
     expect(bad.code).toBe(1)
-    expect(bad.out).toContain('UNACCEPTED removed node_modules/agentdb 1.0.0 -> -')
+    expect(bad.out).toContain('UNACCEPTED removed node_modules/agentdb 3.10.1 -> -')
     const ok = run(lock(base), lock(after), ['node_modules/agentdb@removed'])
     expect(ok.code).toBe(0)
   })
 
   it('exact path@newVersion accepts; wrong version still fails', () => {
-    const after = lock(bump({ 'node_modules/agentdb': { version: '2.0.0' } }))
-    expect(run(lock(base), after, ['node_modules/agentdb@2.0.0']).code).toBe(0)
-    const wrong = run(lock(base), after, ['node_modules/agentdb@3.0.0'])
+    const after = lock(bump({ 'node_modules/agentdb': { version: '3.10.2' } }))
+    expect(run(lock(base), after, ['node_modules/agentdb@3.10.2']).code).toBe(0)
+    const wrong = run(lock(base), after, ['node_modules/agentdb@3.10.3'])
     expect(wrong.code).toBe(1)
     expect(wrong.out).toContain('UNACCEPTED changed node_modules/agentdb')
-    expect(wrong.out).toContain('UNUSED-ACCEPT node_modules/agentdb@3.0.0')
+    expect(wrong.out).toContain('UNUSED-ACCEPT node_modules/agentdb@3.10.3')
   })
 
   it('an accept naming the root path does not accept the nested path', () => {
     const nested = 'node_modules/agentic-flow/node_modules/agentdb'
-    const after = lock(bump({ [nested]: { version: '2.0.0' } }))
-    const r = run(lock(base), after, ['node_modules/agentdb@2.0.0'])
+    const after = lock(bump({ [nested]: { version: '1.6.2' } }))
+    const r = run(lock(base), after, ['node_modules/agentdb@1.6.2'])
     expect(r.code).toBe(1)
     expect(r.out).toContain(`UNACCEPTED changed ${nested}`)
   })
@@ -173,12 +188,128 @@ describe('lock-gate', () => {
 
   it('a same-version integrity change at a watched path exits 1 and says why', () => {
     const p = 'node_modules/agentdb'
-    const before = lock(bump({ [p]: { version: '1.0.0', integrity: 'sha512-AAA' } }))
-    const after = lock(bump({ [p]: { version: '1.0.0', integrity: 'sha512-BBB' } }))
+    const before = lock(bump({ [p]: { version: '3.10.1', integrity: 'sha512-AAA' } }))
+    const after = lock(bump({ [p]: { version: '3.10.1', integrity: 'sha512-BBB' } }))
     const r = run(before, after)
     expect(r.code).toBe(1)
-    expect(r.out).toContain(`UNACCEPTED changed ${p} 1.0.0 -> 1.0.0 (integrity changed)`)
-    expect(run(before, after, [`${p}@1.0.0`]).code).toBe(0)
+    expect(r.out).toContain(`UNACCEPTED changed ${p} 3.10.1 -> 3.10.1 (integrity changed)`)
+    expect(run(before, after, [`${p}@3.10.1`]).code).toBe(0)
+  })
+
+  describe('registry binding (SMI-7233)', () => {
+    const p = 'node_modules/agentdb'
+    const evil = 'https://evil.example/agentdb-3.10.2.tgz'
+    const moved = (e: Pk[string]) => lock(bump({ [p]: e }))
+
+    it('a non-registry resolved fails even when the line is accepted', () => {
+      const after = moved({ version: '3.10.2', resolved: evil, integrity: 'sha512-ZZZ' })
+      const r = run(lock(base), after, [`${p}@3.10.2`])
+      expect(r.code).toBe(1)
+      // acceptance did work (nothing unaccepted/unused), so the exit-1 is the binding alone
+      expect(r.out).not.toContain('UNACCEPTED')
+      expect(r.out).not.toContain('UNUSED-ACCEPT')
+      expect(r.out).toContain(`NON-REGISTRY changed ${p}@3.10.2 resolved=${evil}`)
+    })
+
+    it('rejects prefix look-alikes, git/file urls and a missing resolved', () => {
+      for (const resolved of [
+        'https://registry.npmjs.org.evil.example/agentdb/-/agentdb-3.10.2.tgz',
+        'http://registry.npmjs.org/agentdb/-/agentdb-3.10.2.tgz',
+        'git+https://github.com/x/agentdb.git#abc',
+        'file:../agentdb',
+        null,
+      ]) {
+        const r = run(lock(base), moved({ version: '3.10.2', resolved }), [`${p}@3.10.2`])
+        expect(r.code, String(resolved)).toBe(1)
+        expect(r.out, String(resolved)).toContain('NON-REGISTRY')
+      }
+    })
+
+    it('an added watched line is bound too', () => {
+      const a = 'node_modules/foo/node_modules/better-sqlite3'
+      const r = run(lock(base), lock(bump({ [a]: { version: '9.0.0', resolved: evil } })), [
+        `${a}@9.0.0`,
+      ])
+      expect(r.code).toBe(1)
+      expect(r.out).toContain(`NON-REGISTRY added ${a}@9.0.0`)
+    })
+
+    it('a registry-resolved accepted line exits 0 and prints resolved + integrity', () => {
+      const resolved = `${REG}agentdb/-/agentdb-3.10.2.tgz`
+      const r = run(lock(base), moved({ version: '3.10.2', resolved, integrity: 'sha512-OK' }), [
+        `${p}@3.10.2`,
+      ])
+      expect(r.code).toBe(0)
+      expect(r.out).not.toContain('NON-REGISTRY')
+      expect(r.out).toContain(`ACCEPTED ${p}@3.10.2 resolved=${resolved} integrity=sha512-OK`)
+    })
+
+    it('a non-registry resolved on an UNWATCHED line does not trip the binding', () => {
+      const l = 'node_modules/lodash'
+      const r = run(lock(base), lock(bump({ [l]: { version: '4.1.0', resolved: evil } })))
+      expect(r.code).toBe(0)
+      expect(r.out).toContain('node_modules/lodash 4.0.0 -> 4.1.0')
+      expect(r.out).not.toContain('NON-REGISTRY')
+    })
+
+    it('a removed watched line needs no resolved', () => {
+      const after: Pk = { ...base }
+      delete after[p]
+      expect(run(lock(base), lock(after), [`${p}@removed`]).code).toBe(0)
+    })
+  })
+
+  describe('platform binaries are watched with their parent (SMI-7233)', () => {
+    const watchedCases = [
+      'node_modules/ruvector-core-linux-arm64-gnu',
+      'node_modules/ruvector-core',
+      'node_modules/@ruvector/sona-linux-arm64-gnu',
+      'node_modules/@ruvector/rvf-node-linux-arm64-gnu',
+      'node_modules/@ruvector/some-brand-new-pkg',
+      'node_modules/agentdb/node_modules/@ruvector/sona-linux-x64-musl',
+      'node_modules/better-sqlite3-linux-x64-gnu',
+      'node_modules/onnxruntime-node-darwin-arm64',
+    ]
+    for (const p of watchedCases) {
+      it(`watched: ${p}`, () => {
+        const before = lock({ ...base, [p]: { version: '1.0.0' } })
+        const after = lock({ ...base, [p]: { version: '1.0.1' } })
+        const r = run(before, after)
+        expect(r.code).toBe(1)
+        expect(r.out).toContain(`UNACCEPTED changed ${p} 1.0.0 -> 1.0.1`)
+        expect(run(before, after, [`${p}@1.0.1`]).code).toBe(0)
+      })
+    }
+
+    const unwatchedCases = [
+      'node_modules/@img/sharp-linux-arm64',
+      'node_modules/@rollup/rollup-darwin-arm64',
+      'node_modules/@napi-rs/keyring-linux-arm64-gnu',
+      'node_modules/@agntcy/slim-bindings-linux-arm64-gnu',
+      'node_modules/not-agentdb-linux-x64-gnu',
+      'node_modules/ruvector-core-extra',
+    ]
+    for (const p of unwatchedCases) {
+      it(`unwatched: ${p}`, () => {
+        const r = run(
+          lock({ ...base, [p]: { version: '1.0.0' } }),
+          lock({ ...base, [p]: { version: '1.0.1' } })
+        )
+        // presence: the change is seen; absence: it is not gated
+        expect(r.out).toContain(`${p} 1.0.0 -> 1.0.1`)
+        expect(r.out).toContain('changed 1')
+        expect(r.out).not.toContain('UNACCEPTED')
+        expect(r.code).toBe(0)
+      })
+    }
+
+    it('isWatched: suffix strip does not over-match', () => {
+      expect(isWatched('agentdb-linux-arm64-gnu')).toBe(true)
+      expect(isWatched('@ruvector/x')).toBe(true)
+      expect(isWatched('ruvector-core-win32-x64-msvc')).toBe(true)
+      expect(isWatched('lodash-linux-x64-gnu')).toBe(false)
+      expect(isWatched('ruvector-core-extra')).toBe(false)
+    })
   })
 
   it('run through a symlink with no arguments, the gate still exits 2 (usage)', () => {
@@ -192,7 +323,7 @@ describe('lock-gate', () => {
   it('compareLocks classifies by path and matches name after the last node_modules/', () => {
     const r = compareLocks(
       lock(base).packages,
-      lock(bump({ 'node_modules/agentic-flow/node_modules/agentdb': { version: '2.0.0' } }))
+      lock(bump({ 'node_modules/agentic-flow/node_modules/agentdb': { version: '1.6.2' } }))
         .packages,
       []
     )

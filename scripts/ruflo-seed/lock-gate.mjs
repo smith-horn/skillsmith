@@ -12,7 +12,12 @@
  * shows versions and names the other fields when only they changed. A path
  * whose package name is on WATCHED_NAMES must be accepted explicitly, by exact
  * path and new version (`@removed` for a removal); unused accept specs also
- * fail.
+ * fail. A name counts as watched after stripping a platform suffix (so the
+ * platform binary of a watched native package is watched), and every package
+ * in the `@ruvector/` scope plus `ruvector-core` is watched. Acceptance never
+ * waives registry binding: a watched added/changed line whose `resolved` is
+ * not under https://registry.npmjs.org/ fails (SMI-7233); every accepted line
+ * prints its resolved and integrity for the PR body.
  *
  * Usage:
  *   node scripts/ruflo-seed/lock-gate.mjs <before-lock.json> <after-lock.json> \
@@ -39,6 +44,28 @@ export const WATCHED_NAMES = [
 ]
 
 const MARK = 'node_modules/'
+
+/** Every watched line's new `resolved` must sit under this registry (SMI-7233). */
+export const REGISTRY_PREFIX = 'https://registry.npmjs.org/'
+
+/** Platform suffix of a native binary package, e.g. `-linux-arm64-gnu`. */
+const PLATFORM_SUFFIX =
+  /-(linux|darwin|win32|freebsd)-(arm64|x64|ia32|arm)(-gnu|-musl|-msvc|-gnueabihf)?$/
+
+/**
+ * Watched = the name (platform suffix stripped) is on WATCHED_NAMES, OR it is
+ * in the `@ruvector/` scope, OR it is `ruvector-core`. The platform binary
+ * copy is what actually loads at runtime, so it is watched with its parent.
+ */
+export function isWatched(name) {
+  const base = name.replace(PLATFORM_SUFFIX, '')
+  return (
+    WATCHED_NAMES.includes(name) ||
+    WATCHED_NAMES.includes(base) ||
+    name.startsWith('@ruvector/') ||
+    base === 'ruvector-core'
+  )
+}
 
 /** Package name = text after the LAST `node_modules/` in the install path. */
 export function packageName(path) {
@@ -100,17 +127,33 @@ export function compareLocks(beforePackages, afterPackages, acceptSpecs = []) {
     }
   }
   const all = [...added, ...removed, ...changed]
-  const watched = all.filter((l) => WATCHED_NAMES.includes(l.name))
+  const watched = all.filter((l) => isWatched(l.name))
+  const meta = (k, f) =>
+    afterPackages[k] && afterPackages[k][f] !== undefined ? afterPackages[k][f] : null
+  for (const l of watched) {
+    if (l.kind === 'removed') continue
+    l.resolved = meta(l.path, 'resolved')
+    l.integrity = meta(l.path, 'integrity')
+  }
+  // Registry binding: independent of acceptance. A missing resolved fails too.
+  const nonRegistry = watched.filter(
+    (l) =>
+      l.kind !== 'removed' &&
+      !(typeof l.resolved === 'string' && l.resolved.startsWith(REGISTRY_PREFIX))
+  )
+  const accepted = []
   const used = new Set()
   const unaccepted = []
   for (const line of watched) {
     const spec = `${line.path}@${line.kind === 'removed' ? 'removed' : line.after}`
-    if (acceptSpecs.includes(spec)) used.add(spec)
-    else unaccepted.push(line)
+    if (acceptSpecs.includes(spec)) {
+      used.add(spec)
+      accepted.push(line)
+    } else unaccepted.push(line)
   }
   // A spec is used only if it matched a watched line exactly.
   const unusedAccepts = acceptSpecs.filter((s) => !used.has(s))
-  return { added, removed, changed, watched, unaccepted, unusedAccepts }
+  return { added, removed, changed, watched, unaccepted, unusedAccepts, nonRegistry, accepted }
 }
 
 function loadPackages(file) {
@@ -165,7 +208,16 @@ export function main(argv, out = console.log, err = console.error) {
   out(`added ${r.added.length}, removed ${r.removed.length}, changed ${r.changed.length}`)
   for (const l of r.unaccepted) out(`UNACCEPTED ${l.kind} ${fmt(l)}`)
   for (const s of r.unusedAccepts) out(`UNUSED-ACCEPT ${s}`)
-  return r.unaccepted.length || r.unusedAccepts.length ? 1 : 0
+  for (const l of r.accepted) {
+    if (l.kind === 'removed') out(`ACCEPTED ${l.path}@removed`)
+    else out(`ACCEPTED ${l.path}@${l.after} resolved=${l.resolved} integrity=${l.integrity}`)
+  }
+  for (const l of r.nonRegistry) {
+    out(
+      `NON-REGISTRY ${l.kind} ${l.path}@${l.after} resolved=${l.resolved} integrity=${l.integrity}`
+    )
+  }
+  return r.unaccepted.length || r.unusedAccepts.length || r.nonRegistry.length ? 1 : 0
 }
 
 // Entry check by realpath, not URL equality: a URL compare fails open (no
