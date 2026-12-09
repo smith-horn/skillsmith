@@ -16,7 +16,7 @@
  * platform binary of a watched native package is watched), and every package
  * in the `@ruvector/` scope plus `ruvector-core` is watched. Acceptance never
  * waives registry binding: a watched added/changed line whose `resolved` is
- * not under https://registry.npmjs.org/ fails (SMI-7233); every accepted line
+ * is not the exact registry tarball for its name and version, or has no integrity, fails (SMI-7233); every accepted line
  * prints its resolved and integrity for the PR body.
  *
  * Usage:
@@ -54,7 +54,8 @@ const PLATFORM_SUFFIX =
 
 /**
  * Watched = the name (platform suffix stripped) is on WATCHED_NAMES, OR it is
- * in the `@ruvector/` scope, OR it is `ruvector-core`. The platform binary
+ * in the `@ruvector/` scope, OR it is `ruvector` or any unscoped `ruvector-*`
+ * package (e.g. `ruvector-core`, `ruvector-onnx-embeddings-wasm`). The platform binary
  * copy is what actually loads at runtime, so it is watched with its parent.
  */
 export function isWatched(name) {
@@ -63,8 +64,19 @@ export function isWatched(name) {
     WATCHED_NAMES.includes(name) ||
     WATCHED_NAMES.includes(base) ||
     name.startsWith('@ruvector/') ||
-    base === 'ruvector-core'
+    base === 'ruvector' ||
+    base.startsWith('ruvector-')
   )
+}
+
+/**
+ * The only tarball URL a watched line may carry: registry + name + '/-/' +
+ * unscoped name + '-' + version + '.tgz' (scoped: @scope/pkg/-/pkg-<v>.tgz).
+ * Host-only checks let another package's tarball or a wrong version through.
+ */
+export function expectedResolved(name, version) {
+  const unscoped = name.slice(name.lastIndexOf('/') + 1)
+  return `${REGISTRY_PREFIX}${name}/-/${unscoped}-${version}.tgz`
 }
 
 /** Package name = text after the LAST `node_modules/` in the install path. */
@@ -135,11 +147,16 @@ export function compareLocks(beforePackages, afterPackages, acceptSpecs = []) {
     l.resolved = meta(l.path, 'resolved')
     l.integrity = meta(l.path, 'integrity')
   }
-  // Registry binding: independent of acceptance. A missing resolved fails too.
+  // Registry binding: independent of acceptance. resolved must be the exact
+  // tarball for this name+version and integrity a non-empty string.
   const nonRegistry = watched.filter(
     (l) =>
       l.kind !== 'removed' &&
-      !(typeof l.resolved === 'string' && l.resolved.startsWith(REGISTRY_PREFIX))
+      !(
+        l.resolved === expectedResolved(l.name, l.after) &&
+        typeof l.integrity === 'string' &&
+        l.integrity !== ''
+      )
   )
   const accepted = []
   const used = new Set()

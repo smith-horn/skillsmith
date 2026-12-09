@@ -222,6 +222,10 @@
  *     predicate's liveness probe, before its byte-identical re-read, after
  *     printing a marker line, so a test can change the record between the
  *     two reads (SMI-7320 D-9 "changed between reads" arm).
+ *   RUFLO_GUARD_TEST_PAUSE_BEFORE_START_TIME_MS -- pause after a live
+ *     owner's signal-0 probe, before its /proc start-time read, after
+ *     printing a marker line, so a test can kill the owner in that gap
+ *     (an owner exiting there is 'changed', exit 5, not exit 6).
  *   RUFLO_GUARD_TEST_UNREADABLE_IDENTITY -- `pidns` or `boot`: treat this
  *     container's own pid namespace or boot id as unreadable (undefined),
  *     as the runtime does when /proc lacks it, to exercise the predicate's
@@ -528,6 +532,13 @@ function readOwnIdentity() {
   return { platform: process.platform, pidns, boot }
 }
 
+function testSeamPauseBeforeStartTime(pid) {
+  const ms = Number(testSeamEnv('RUFLO_GUARD_TEST_PAUSE_BEFORE_START_TIME_MS') || 0)
+  if (!(ms > 0)) return
+  note(`test seam: pausing ${ms}ms before reading pid ${pid}'s start time`)
+  sleepMs(ms)
+}
+
 function testSeamPauseBetweenReads(path) {
   const ms = Number(testSeamEnv('RUFLO_GUARD_TEST_PAUSE_BETWEEN_READS_MS') || 0)
   if (!(ms > 0)) return
@@ -660,10 +671,20 @@ function classifyLiveOwner(pid, owner, mtimeMs) {
   const hasAcquiredAt = Number.isFinite(owner.acquiredAt)
   const since = hasAcquiredAt ? owner.acquiredAt : mtimeMs
   const sinceLabel = hasAcquiredAt ? 'acquiredAt' : 'file mtime'
+  testSeamPauseBeforeStartTime(pid)
   let startedAtMs
   try {
     startedAtMs = pidStartTimeEpochMs(pid)
   } catch (err) {
+    // The owner exited between the signal-0 probe and this read: the lock
+    // is mid-change, and a plain retry re-classifies it (dead, and so
+    // reclaimable). Exit 5's "retry", never exit 6's removal steps.
+    if (err && err.code === 'ENOENT') {
+      return {
+        status: 'changed',
+        reason: `pid ${pid} was alive at the liveness probe but exited before its start time was read`,
+      }
+    }
     return {
       status: 'unresolved',
       reason:
@@ -695,7 +716,8 @@ function classifyLiveOwner(pid, owner, mtimeMs) {
  *   absent        no file
  *   dead          passes the full predicate: the runtime will reclaim it
  *   live          identified, alive, start time corroborated
- *   changed       the re-read differed: it changed hands meanwhile
+ *   changed       it changed hands meanwhile: the re-read differed, or a live
+ *                 owner exited before its start time could be read
  *   unresolved    cannot be read or parsed as a record at all
  *   unreclaimable a record the runtime can never prove dead
  */

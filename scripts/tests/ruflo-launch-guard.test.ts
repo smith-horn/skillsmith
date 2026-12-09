@@ -763,6 +763,42 @@ describe('ruflo-launch-guard.mjs (ADR-170 §§ 4, 7)', () => {
   )
 
   it.skipIf(!canRun)(
+    `D-9 predicate: an owner that exits between the liveness probe and its start-time read is 'changed' (exit 5, retry), not exit 6 (${skipReason})`,
+    async () => {
+      const cwd = scratchCwd()
+      const lockPath = realLockPathOf(cwd)
+      // A DIRECT child, not spawnSleeper()'s orphan: node reaps it on exit,
+      // so /proc/<pid> really disappears (an unreaped zombie keeps it).
+      const owner = spawn('sleep', ['120'], { stdio: 'ignore' })
+      const ownerPid = owner.pid as number
+      const exited = new Promise((resolve) => owner.on('exit', resolve))
+      const raw = writeLockFile(lockPath, passingRecord({ pid: ownerPid, acquiredAt: Date.now() }))
+      const g = launchGuard(cwd, makeCliPath(cwd), {
+        RUFLO_GUARD_TEST_PAUSE_BEFORE_START_TIME_MS: '4000',
+      })
+      // The guard has probed the pid alive and not yet read its start time.
+      const sawAt = await waitForOutput(
+        g,
+        `pausing 4000ms before reading pid ${ownerPid}'s start time`
+      )
+      owner.kill('SIGKILL')
+      await exited
+      // Known positive for the gap: the owner is really gone before the
+      // guard resumes, so the read it is about to make hits ENOENT.
+      expect(existsSync(`/proc/${ownerPid}`), 'owner still visible in /proc').toBe(false)
+      const r = await g.done
+      note(`D-9 owner exits mid-probe: pause seen at +${sawAt}ms; exit=${r.status}`)
+      expect(r.status, `output: ${r.output}`).toBe(5)
+      expect(r.output, `output: ${r.output}`).toContain(
+        `pid ${ownerPid} was alive at the liveness probe but exited before its start time was read`
+      )
+      expect(r.output, `output: ${r.output}`).not.toContain('rm -f')
+      expect(readFileSync(lockPath, 'utf8')).toBe(raw)
+    },
+    30000
+  )
+
+  it.skipIf(!canRun)(
     `D-9 reclaim guard: an orphaned state.lock.reclaim refuses with exit 6 (dead, unidentified or unreadable owner); a live reclaimer exits 5; none is removed (${skipReason})`,
     async () => {
       const run = async (reclaim: Fields | string, ageMs: number, withLock: boolean) => {
@@ -907,6 +943,32 @@ describe('ruflo-launch-guard.mjs (ADR-170 §§ 4, 7)', () => {
       expect(r.output.split(ignoredLine).length - 1, `output: ${r.output}`).toBe(1)
       check(r)
       expect(r.status, `output: ${r.output}`).toBe(0)
+    },
+    30000
+  )
+
+  it.skipIf(!canRun)(
+    `OD-5: RUFLO_GUARD_TEST_PAUSE_BEFORE_START_TIME_MS set outside vitest is ignored, with one line (${skipReason})`,
+    async () => {
+      // This seam is read only on the live-owner path, so the row in the
+      // table above (a dead-pid lock) would never reach it: use a live one.
+      const cwd = scratchCwd()
+      const sleeper = spawnSleeper()
+      try {
+        writeLockFile(
+          realLockPathOf(cwd),
+          passingRecord({ pid: sleeper.pid, acquiredAt: Date.now() })
+        )
+        const seam = 'RUFLO_GUARD_TEST_PAUSE_BEFORE_START_TIME_MS'
+        const r = await runGuard(cwd, makeCliPath(cwd), { [seam]: '15000', VITEST: undefined })
+        note(`OD-5 ${seam}: exit=${r.status} elapsed=${r.elapsed}ms`)
+        const ignoredLine = `${seam} is set outside vitest; ignored`
+        expect(r.output.split(ignoredLine).length - 1, `output: ${r.output}`).toBe(1)
+        expect(r.elapsed, `paused anyway; output: ${r.output}`).toBeLessThan(10000)
+        expect(r.status, `output: ${r.output}`).toBe(5)
+      } finally {
+        sleeper.kill()
+      }
     },
     30000
   )

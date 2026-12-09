@@ -14,20 +14,23 @@ import { compareLocks, WATCHED_NAMES, isWatched } from '../ruflo-seed/lock-gate.
 
 const GATE = path.resolve(__dirname, '../ruflo-seed/lock-gate.mjs')
 
-type Pk = Record<string, { version: string; integrity?: string; resolved?: string | null }>
+type Pk = Record<string, { version: string; integrity?: string | null; resolved?: string | null }>
 const REG = 'https://registry.npmjs.org/'
-// An entry without an explicit `resolved` gets a registry one, so registry
-// binding (SMI-7233) only trips on the tests that set a foreign URL on purpose.
-// `resolved: null` is stripped to model a lock line with no resolved at all.
+// An entry without an explicit resolved / integrity gets the exact registry
+// tarball URL for its name+version and a stub integrity, so registry binding
+// (SMI-7233) only trips on tests that break one on purpose. null strips the
+// field from the lock line.
 const lock = (pk: Pk) => {
   const packages: Record<string, object> = { '': { name: 'seed' } }
   for (const [p, e] of Object.entries(pk)) {
     const name = p.slice(p.lastIndexOf('node_modules/') + 13)
-    const { resolved, ...rest } = e as { resolved?: string | null }
-    packages[p] =
-      resolved === null
-        ? rest
-        : { ...rest, resolved: resolved ?? `${REG}${name}/-/x-${e.version}.tgz` }
+    const unscoped = name.slice(name.lastIndexOf('/') + 1)
+    const { resolved, integrity, ...rest } = e
+    const entry: Record<string, unknown> = { ...rest }
+    if (resolved !== null)
+      entry.resolved = resolved ?? `${REG}${name}/-/${unscoped}-${e.version}.tgz`
+    if (integrity !== null) entry.integrity = integrity ?? 'sha512-stub'
+    packages[p] = entry
   }
   return { lockfileVersion: 3, packages }
 }
@@ -211,6 +214,46 @@ describe('lock-gate', () => {
       expect(r.out).toContain(`NON-REGISTRY changed ${p}@3.10.2 resolved=${evil}`)
     })
 
+    const withShape = (e: Pk[string]) => run(lock(base), moved(e), [`${p}@3.10.2`])
+
+    it('rejects another package tarball, a wrong version, and missing integrity', () => {
+      const other = `${REG}evil-pkg/-/evil-pkg-6.6.6.tgz`
+      const stale = `${REG}agentdb/-/agentdb-0.0.1.tgz`
+      const cases: [string, Pk[string]][] = [
+        ['another package tarball', { version: '3.10.2', resolved: other }],
+        ['wrong version', { version: '3.10.2', resolved: stale }],
+        ['missing integrity', { version: '3.10.2', integrity: null }],
+        ['empty integrity', { version: '3.10.2', integrity: '' }],
+      ]
+      for (const [label, e] of cases) {
+        const r = withShape(e)
+        expect(r.code, label).toBe(1)
+        expect(r.out, label).not.toContain('UNACCEPTED')
+        expect(r.out, label).toContain(`NON-REGISTRY changed ${p}@3.10.2`)
+      }
+    })
+
+    it('the exact-shape line passes, scoped names included', () => {
+      const exact = `${REG}agentdb/-/agentdb-3.10.2.tgz`
+      expect(withShape({ version: '3.10.2', resolved: exact, integrity: 'sha512-OK' }).code).toBe(0)
+      const sp = 'node_modules/@ruvector/sona'
+      const good = `${REG}@ruvector/sona/-/sona-0.1.12.tgz`
+      const ok = run(
+        lock({ ...base, [sp]: { version: '0.1.11' } }),
+        lock({ ...base, [sp]: { version: '0.1.12', resolved: good } }),
+        [`${sp}@0.1.12`]
+      )
+      expect(ok.code).toBe(0)
+      const bad = `${REG}@ruvector/sona/-/other-0.1.12.tgz`
+      const nok = run(
+        lock({ ...base, [sp]: { version: '0.1.11' } }),
+        lock({ ...base, [sp]: { version: '0.1.12', resolved: bad } }),
+        [`${sp}@0.1.12`]
+      )
+      expect(nok.code).toBe(1)
+      expect(nok.out).toContain('NON-REGISTRY')
+    })
+
     it('rejects prefix look-alikes, git/file urls and a missing resolved', () => {
       for (const resolved of [
         'https://registry.npmjs.org.evil.example/agentdb/-/agentdb-3.10.2.tgz',
@@ -269,6 +312,10 @@ describe('lock-gate', () => {
       'node_modules/agentdb/node_modules/@ruvector/sona-linux-x64-musl',
       'node_modules/better-sqlite3-linux-x64-gnu',
       'node_modules/onnxruntime-node-darwin-arm64',
+      'node_modules/ruvector-onnx-embeddings-wasm',
+      'node_modules/ruvector-attention-wasm',
+      'node_modules/ruvector-graph-transformer-wasm',
+      'node_modules/ruvector-core-extra',
     ]
     for (const p of watchedCases) {
       it(`watched: ${p}`, () => {
@@ -287,7 +334,7 @@ describe('lock-gate', () => {
       'node_modules/@napi-rs/keyring-linux-arm64-gnu',
       'node_modules/@agntcy/slim-bindings-linux-arm64-gnu',
       'node_modules/not-agentdb-linux-x64-gnu',
-      'node_modules/ruvector-core-extra',
+      'node_modules/xruvector-core',
     ]
     for (const p of unwatchedCases) {
       it(`unwatched: ${p}`, () => {
@@ -308,7 +355,10 @@ describe('lock-gate', () => {
       expect(isWatched('@ruvector/x')).toBe(true)
       expect(isWatched('ruvector-core-win32-x64-msvc')).toBe(true)
       expect(isWatched('lodash-linux-x64-gnu')).toBe(false)
-      expect(isWatched('ruvector-core-extra')).toBe(false)
+      expect(isWatched('ruvector-core-extra')).toBe(true)
+      expect(isWatched('ruvector-onnx-embeddings-wasm')).toBe(true)
+      expect(isWatched('ruvectorx')).toBe(false)
+      expect(isWatched('my-ruvector-thing')).toBe(false)
     })
   })
 
