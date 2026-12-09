@@ -23,6 +23,10 @@
  *     `ENABLE`/`DISABLE ROW LEVEL SECURITY`) that narrow or widen who can read or write the sink;
  *   - a retention/cleanup job (a pg_cron `DELETE FROM audit_logs ...` or similar scheduled job)
  *     that prunes rows the pinned insert wrote;
+ *   - `ALTER DEFAULT PRIVILEGES ... GRANT EXECUTE ON FUNCTIONS|ROUTINES TO <client role>`. It only
+ *     affects functions created afterwards, so it cannot reach the existing pinned function:
+ *     `CREATE OR REPLACE` keeps the function's privileges, re-creating it needs a `DROP FUNCTION`
+ *     (the by-name tamper check), and a new overload is caught by the overload check (SMI-7304);
  *   - dynamic SQL assembled inside a `DO $$ ... $$` block or an `EXECUTE '...'` string, where the
  *     protected keywords never appear as contiguous, parseable statement text;
  *   - any change applied outside a migration file altogether (a manual `psql` session against
@@ -90,7 +94,13 @@ import {
   laterMigrationFiles,
   readMigrationText,
 } from './lib/migration-text-guards.ts'
-import { qualifiedIdent, splitStatements, stripComments } from './lib/sql-statement-guards.ts'
+import {
+  normalizeIdent,
+  opaqueSpanAt,
+  qualifiedIdent,
+  splitStatements,
+  stripComments,
+} from './lib/sql-statement-guards.ts'
 import { matchesAlterFunction, matchesDropFunction } from './lib/sql-verb-matchers.ts'
 import { executableText, mentionsIdentifier } from './lib/sql-name-tripwire.ts'
 
@@ -320,15 +330,16 @@ const EXPECTED_TRG_PRS_AUDIT_TRUNCATE =
  * definition came from, and says a comment- or whitespace-only edit trips the pin by design.
  */
 const pinChangedMessage = (part: 'header' | 'body', file: string, constant: string): string =>
-  `the function ${part} in ${file} no longer matches ${constant}. The pin hashes the RAW text, so ` +
-  'any byte change trips it, including a comment or whitespace edit. Review the change against ' +
-  `ADR-164, then update ${constant} and say so in the PR.`
+  `the function ${part} in ${file} no longer matches ${constant}. The pin hashes the RAW ${part} ` +
+  'text DEF_RE captures, so any byte change inside it trips the pin, including a comment or ' +
+  `whitespace edit. Review the change against ADR-164, then update ${constant} and say so in the PR.`
 
 /** Failure message for the trigger pins (SMI-7304, SMI-6680 F5): same contract as the hashes. */
 const triggerChangedMessage = (name: string, file: string, constant: string): string =>
   `the latest CREATE TRIGGER ${name} (in ${file}) no longer matches ${constant}. The pin compares ` +
-  'the RAW statement, so any byte change trips it, including a comment or reformatting. Review ' +
-  `the change against ADR-164, then update ${constant} and say so in the PR.`
+  'the RAW statement, from CREATE to its semicolon, so any byte change inside that span trips ' +
+  'it, including a comment or reformatting. Review the change against ADR-164, then update ' +
+  `${constant} and say so in the PR.`
 
 function dropTriggerRe(name: string): RegExp {
   return new RegExp(
@@ -418,34 +429,68 @@ const tamperRemediation =
   'This check has no exemption list. Dropping or altering the pinned function or triggers ' +
   'needs a review against ADR-164 and a matching change to this test in the same PR.'
 
-/** Schemas named by `IN SCHEMA a, "b"` up to the next keyword, unquoted and lowercased; null if absent. */
+/**
+ * Replaces every quoted identifier, `U&"..."` included, with its decoded name, leaving strings and
+ * dollar bodies alone. Without this, `U&"an\006Fn"` (anon) or `U&"publi\0063"` (public) slip past
+ * the keyword matches below (SMI-7304 review round 1). Decoding reuses `normalizeIdent`, the same
+ * decoder the by-name tamper tripwire uses, rather than a second hand-rolled one.
+ */
+function decodeQuotedIdents(stmt: string): string {
+  let out = ''
+  let i = 0
+  while (i < stmt.length) {
+    const span = opaqueSpanAt(stmt, i)
+    if (span) {
+      const raw = stmt.slice(i, span.end)
+      out += span.kind === 'quoted-ident' ? normalizeIdent(raw) : raw
+      i = span.end
+      continue
+    }
+    out += stmt[i]
+    i += 1
+  }
+  return out
+}
+
+/** Names after `IN SCHEMA a, b`, lowercased; null if the clause is absent. Expects decoded text. */
 function inSchemaList(stmt: string): string[] | null {
   const m = stmt.match(/\bIN\s+SCHEMA\s+([\s\S]+?)\s+(?:GRANT|REVOKE|TO|FROM)\b/i)
   if (!m) return null
-  return m[1].split(',').map((s) => s.trim().replace(/^"|"$/g, '').toLowerCase())
+  return m[1].split(',').map((s) => s.trim().toLowerCase())
 }
 
 /**
- * True when `stmt` grants EXECUTE on the pinned function to anon, authenticated or PUBLIC, in any
- * of the shapes that reach it (SMI-7304, SMI-6680 F3): `ON FUNCTION`/`ON ROUTINE <name>`,
- * `ON ALL FUNCTIONS`/`ALL ROUTINES IN SCHEMA public`, or `ALTER DEFAULT PRIVILEGES [IN SCHEMA public]
- * GRANT ... ON FUNCTIONS|ROUTINES`. The privilege list may be `EXECUTE` or `ALL [PRIVILEGES]`, which
- * includes it. `REVOKE` never matches: the statement must start with `GRANT`, or be an
- * `ALTER DEFAULT PRIVILEGES` whose action is `GRANT`.
+ * The grantees: the list after `TO`, up to `WITH GRANT OPTION`, `GRANTED BY` or the end, with any
+ * `GROUP` prefix dropped. Stopping at `GRANTED BY` matters: that clause names the GRANTOR, so
+ * `TO service_role GRANTED BY authenticated` grants nothing to authenticated (round 1).
  */
-function grantsExecuteToClientRole(stmt: string): boolean {
-  const isGrant = /^\s*GRANT\b/i.test(stmt)
-  const isDefaultPrivGrant = /^\s*ALTER\s+DEFAULT\s+PRIVILEGES\b[\s\S]*?\bGRANT\b/i.test(stmt)
-  if (!isGrant && !isDefaultPrivGrant) return false
-  const privileges = stmt.match(/\bGRANT\s+([\s\S]+?)\s+ON\b/i)?.[1] ?? ''
+function granteeList(stmt: string): string[] {
+  const m = stmt.match(/\bTO\s+([\s\S]+?)(?:\s+WITH\s+GRANT\s+OPTION\b|\s+GRANTED\s+BY\b|\s*$)/i)
+  if (!m) return []
+  return m[1].split(',').map((s) =>
+    s
+      .trim()
+      .replace(/^GROUP\s+/i, '')
+      .toLowerCase()
+  )
+}
+
+const CLIENT_ROLES = new Set(['anon', 'authenticated', 'public'])
+
+/**
+ * True when `stmt` grants EXECUTE on the pinned function to anon, authenticated or PUBLIC, in any
+ * of the shapes that reach the existing function (SMI-7304, SMI-6680 F3): `ON FUNCTION`/`ON ROUTINE
+ * <name>`, or `ON ALL FUNCTIONS`/`ALL ROUTINES IN SCHEMA public`. The privilege list may be `EXECUTE`
+ * or `ALL [PRIVILEGES]`, which includes it. Quoted and `U&` identifiers are decoded first. `REVOKE`
+ * never matches. `ALTER DEFAULT PRIVILEGES` is deliberately out of scope: see the header's DOES NOT
+ * DETECT list for why.
+ */
+function grantsExecuteToClientRole(rawStmt: string): boolean {
+  const stmt = decodeQuotedIdents(rawStmt)
+  if (!/^\s*GRANT\b/i.test(stmt)) return false
+  const privileges = stmt.match(/^\s*GRANT\s+([\s\S]+?)\s+ON\b/i)?.[1] ?? ''
   if (!/\b(?:EXECUTE|ALL)\b/i.test(privileges)) return false
-  const toIdx = stmt.search(/\bTO\b/i)
-  if (toIdx === -1 || !/\b(anon|authenticated|PUBLIC)\b/i.test(stmt.slice(toIdx))) return false
-  if (isDefaultPrivGrant) {
-    if (!/\bON\s+(?:FUNCTIONS|ROUTINES)\b/i.test(stmt)) return false
-    const schemas = inSchemaList(stmt)
-    return schemas === null || schemas.includes('public')
-  }
+  if (!granteeList(stmt).some((g) => CLIENT_ROLES.has(g))) return false
   if (/\bON\s+(?:FUNCTION|ROUTINE)\b/i.test(stmt)) {
     return new RegExp(String.raw`\b${FUNCTION_NAME}\b`, 'i').test(stmt)
   }
@@ -976,11 +1021,19 @@ const DETECTOR_CASES: Array<[keyof typeof DETECTORS, string, string, string]> = 
     'GRANT EXECUTE ON ALL ROUTINES IN SCHEMA extensions, public TO anon;',
     'ALL ROUTINES IN SCHEMA',
   ],
+  // Review round 1: U&-escaped names that never spell the function name, so the tamper tripwire
+  // cannot catch them either.
   [
     'grant',
-    'ALTER DEFAULT PRIVILEGES',
-    'ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT EXECUTE ON FUNCTIONS TO authenticated;',
-    'ALTER DEFAULT PRIVILEGES',
+    'U& schema name',
+    'GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA U&"publi\\0063" TO anon;',
+    'IN SCHEMA U&',
+  ],
+  [
+    'grant',
+    'U& grantee',
+    'GRANT EXECUTE ON ALL ROUTINES IN SCHEMA public TO U&"an\\006Fn";',
+    'TO U&',
   ],
   [
     'disable',
@@ -1081,13 +1134,24 @@ describe('audit-trigger detectors fire on a later migration (SMI-7304)', () => {
       'GRANT SELECT ON public.unrelated TO authenticated;\n' +
       'GRANT EXECUTE ON FUNCTION public.other_fn() TO authenticated;\n' +
       'REVOKE EXECUTE ON ALL FUNCTIONS IN SCHEMA public FROM anon;\n' +
-      'ALTER TABLE public.unrelated DISABLE TRIGGER ALL;\n'
+      'ALTER TABLE public.unrelated DISABLE TRIGGER ALL;\n' +
+      // Future functions only, so it cannot reach the existing pinned one (header, DOES NOT DETECT).
+      'ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT EXECUTE ON FUNCTIONS TO authenticated;\n'
     for (const [name, detector] of Object.entries(DETECTORS)) {
       expect(
         withFixture(benign, (dir) => detector(dir)),
         name
       ).toEqual([])
     }
+  })
+
+  it('controls: the GRANT check reads the grantees, not the GRANTED BY grantor', () => {
+    // Review round 1. Only the GRANT detector is checked: the tamper tripwire flags any mention of
+    // the function by design, so it fires on both statements.
+    const toClient = `GRANT EXECUTE ON FUNCTION public.${FN}() TO authenticated GRANTED BY service_role;`
+    const byClient = `GRANT EXECUTE ON FUNCTION public.${FN}() TO service_role GRANTED BY authenticated;`
+    expect(withFixture(toClient, (dir) => grantExecuteViolations(dir)).length).toBeGreaterThan(0)
+    expect(withFixture(byClient, (dir) => grantExecuteViolations(dir))).toEqual([])
   })
 
   it('controls: an offending migration dated before MIGRATION_FILE is out of scope', () => {
