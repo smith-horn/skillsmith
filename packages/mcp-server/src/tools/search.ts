@@ -214,7 +214,10 @@ async function executeSearchImpl(
       const searchEnd = performance.now()
 
       // SMI-5563: API row → SkillSearchResult (mapApiSkillToSearchResult, search.helpers.ts).
-      const results: SkillSearchResult[] = apiResponse.data.map(mapApiSkillToSearchResult)
+      // SMI-7284: pass the filter so each result shows the category it matched on.
+      const results: SkillSearchResult[] = apiResponse.data.map((item) =>
+        mapApiSkillToSearchResult(item, filters.category)
+      )
 
       // SMI-1809: merge with local skills; skip if trust_tier excludes them.
       let localResults: SkillSearchResult[] = []

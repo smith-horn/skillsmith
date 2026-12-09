@@ -49,7 +49,9 @@ export const ApiSearchResultSchema = z.object({
   updated_at: z.string().optional(),
   // SMI-4240 / SMI-4246 / SMI-4247: fields added to ApiSkill in types.ts must
   // also be declared here or Zod strips them before get-skill.ts can read them.
-  // All .optional() — skills-search doesn't select these columns.
+  // All .optional(), because older edge-function deploys may omit them.
+  // skills-search hydrates categories on every result (SMI-4251), and the MCP
+  // search tool reads them for each result's category (SMI-7284).
   categories: z.array(z.string()).optional(),
   // SMI-5178: cross-ecosystem compatibility slugs. Declared here so Zod does not
   // strip the field skills-search now hydrates — without this the MCP compatibility
