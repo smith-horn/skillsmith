@@ -766,7 +766,8 @@ describe('predicate source drift (skips when the served ruflo seed tree is unrea
         // as enum members -- measured on both trees before this was narrowed.
         // The per-file site count is pinned EXACTLY (2 and 1 at 3.14.2,
         // 3.42.4 and 3.56.1; the count is unchanged at 3.56.1, measured by the
-        // V-4 drift run on 2026-11-15): a site upstream removes, or moves to object shorthand
+        // V-4 drift run on 2026-11-15; 3.84.0 is covered by the same table but not yet
+        // measured here, SMI-7320 V-4 runs it against the built image): a site upstream removes, or moves to object shorthand
         // where the value is a variable, fails loudly instead of shrinking
         // the set quietly. scanBackendSites (SMI-6772 F8) additionally sees
         // double-quoted and template-literal values, not single-quote only.
