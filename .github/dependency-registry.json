@@ -729,14 +729,6 @@
           "crossesMajor": null,
           "removeWhen": "`npm ls @opentelemetry/propagator-jaeger` inside scripts/ruflo-seed no longer lists it, or every consumer declares a range that includes 2.9.0 (today @opentelemetry/sdk-node exact-pins 2.7.1). Re-evaluate on every @claude-flow/cli bump (scripts/ruflo-seed/regenerate-digest.sh)."
         },
-        "toml": {
-          "pin": "4.2.0",
-          "reason": "Dependency Guard finding when the seed landed (SMI-6744 A1.4), reached via @claude-flow/cli itself, which declares ^3.0.0; 3.0.0, the only 3.x release, has GHSA-82x6-q7mm-w9cf and GHSA-v5mp-jgw5-2x6j (both high, re-confirmed 2026-10-04).",
-          "advisories": ["GHSA-82x6-q7mm-w9cf", "GHSA-v5mp-jgw5-2x6j"],
-          "introducedBy": ["SMI-6744", "c786636f5"],
-          "crossesMajor": "forces @claude-flow/cli (^3.0.0) up from 3.x to 4.x",
-          "removeWhen": "`npm ls toml` inside scripts/ruflo-seed no longer lists it, or every consumer declares a range that includes 4.2.0 (today @claude-flow/cli declares ^3.0.0). Re-evaluate on every @claude-flow/cli bump (scripts/ruflo-seed/regenerate-digest.sh)."
-        },
         "sharp": {
           "pin": "0.35.5",
           "reason": "Dependency Guard finding when the seed landed (SMI-6744 A1.4). @xenova/transformers declares ^0.32.0, whose newest release 0.32.6 has GHSA-f88m-g3jw-g9cj and GHSA-rgj7-g3m4-5g8c (both high, re-confirmed 2026-10-04); @huggingface/transformers already declares ^0.35.4. Raised from 0.35.4 to 0.35.5 for GHSA-wq5f-xc86-pv6w (SMI-7017).",
@@ -770,20 +762,27 @@
           "removeWhen": "Every @opentelemetry/core consumer in scripts/ruflo-seed other than @opentelemetry/resources 1.x (held at 1.30.1 by the nested override below and covered by the GHSA-8988-4f7v-96qf acceptance) declares a range that excludes versions below 2.8.0 (today @opentelemetry/sdk-node 0.218.0 exact-pins 2.7.1). Re-evaluate on every @claude-flow/cli bump (scripts/ruflo-seed/regenerate-digest.sh)."
         },
         "hono": {
-          "pin": "4.13.13",
-          "reason": "GHSA-5r4p-p66f-jhc7 (moderate, >=4.12.4 <4.13.11: serveStatic decodes the request path twice, bypassing middleware on static paths) affected the 4.13.8 copy the seed resolved, a production install reached through @modelcontextprotocol/sdk (^4.11.4); @hono/node-server (peer ^4) and fastmcp (^4.11.5) also declare it (SMI-7153). Pinned to 4.13.13, the newest 4.13.x, inside every declared range. Raising the lockfile alone would be undone by the next regeneration.",
-          "advisories": ["GHSA-5r4p-p66f-jhc7"],
-          "introducedBy": ["SMI-7153"],
+          "pin": "4.13.24",
+          "reason": "GHSA-5r4p-p66f-jhc7 (moderate, >=4.12.4 <4.13.11: serveStatic decodes the request path twice) set the first floor (SMI-7153). Five further advisories fixed in 4.13.16 (csrf text/ping, mount() middleware bypass, css helper escaping, validator('form') multipart skip, RegExpRouter wildcard skip) affected the 4.13.13 pin itself (SMI-7320). Pinned to 4.13.24, the newest 4.13.x, inside every declared range (@modelcontextprotocol/sdk ^4.11.4, @hono/node-server peer ^4, fastmcp ^4.11.5). Raising the lockfile alone would be undone by the next regeneration.",
+          "advisories": [
+            "GHSA-5r4p-p66f-jhc7",
+            "GHSA-46wx-v44x-9hh2",
+            "GHSA-4m76-xfj5-7975",
+            "GHSA-3gg2-335m-rxc6",
+            "GHSA-4h7h-rv7c-7m2v",
+            "GHSA-h7mg-cq63-vhpq"
+          ],
+          "introducedBy": ["SMI-7153", "SMI-7320"],
           "crossesMajor": null,
-          "removeWhen": "`npm ls hono` inside scripts/ruflo-seed lists only versions at or above 4.13.11 without this override (a scratch delete leaves the lockfile at or above 4.13.11), or the package is no longer in the seed. Re-evaluate on every @claude-flow/cli bump (scripts/ruflo-seed/regenerate-digest.sh)."
+          "removeWhen": "`npm ls hono` inside scripts/ruflo-seed lists only versions at or above 4.13.16 without this override (a scratch delete leaves the lockfile at or above 4.13.16), or the package is no longer in the seed. Re-evaluate on every @claude-flow/cli bump (scripts/ruflo-seed/regenerate-digest.sh)."
         },
         "follow-redirects": {
-          "pin": "1.16.1",
-          "reason": "GHSA-q3jh-wrc6-jgq8 and GHSA-8r9p-f939-6h3c (both high, >=1.16.0 <1.16.1: credential headers can survive a cross-origin redirect) affected the 1.16.0 copy the seed resolved, an optional install via axios (^1.16.0) and http-proxy (^1.0.0), both of which admit 1.16.1 (SMI-7153).",
-          "advisories": ["GHSA-q3jh-wrc6-jgq8", "GHSA-8r9p-f939-6h3c"],
-          "introducedBy": ["SMI-7153"],
+          "pin": "1.16.3",
+          "reason": "GHSA-q3jh-wrc6-jgq8 and GHSA-8r9p-f939-6h3c (both high, >=1.16.0 <1.16.1) set the first floor (SMI-7153). GHSA-mrwp-f3q8-3g9p (high, >=1.16.0 <=1.16.1: cross-realm sensitiveHeaders arrays are discarded, so custom credentials can follow redirects) affected the 1.16.1 pin itself (SMI-7320). Pinned to 1.16.3, the newest 1.16.x, which axios (^1.16.0) and http-proxy (^1.0.0) both admit.",
+          "advisories": ["GHSA-q3jh-wrc6-jgq8", "GHSA-8r9p-f939-6h3c", "GHSA-mrwp-f3q8-3g9p"],
+          "introducedBy": ["SMI-7153", "SMI-7320"],
           "crossesMajor": null,
-          "removeWhen": "`npm ls follow-redirects` inside scripts/ruflo-seed lists only versions at or above 1.16.1 without this override (a scratch delete leaves the lockfile at or above 1.16.1), or the package is no longer in the seed. Re-evaluate on every @claude-flow/cli bump (scripts/ruflo-seed/regenerate-digest.sh)."
+          "removeWhen": "`npm ls follow-redirects` inside scripts/ruflo-seed lists only versions at or above 1.16.2 without this override (a scratch delete leaves the lockfile at or above 1.16.2), or the package is no longer in the seed. Re-evaluate on every @claude-flow/cli bump (scripts/ruflo-seed/regenerate-digest.sh)."
         },
         "@modelcontextprotocol/server": {
           "pin": "2.3.1",

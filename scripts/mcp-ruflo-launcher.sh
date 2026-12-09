@@ -122,7 +122,7 @@ STORE_GENERATION_TABLE="store_generation"
 # RUFLO_CLI_PIN is the one pin literal (ADR-170 § 7). Grepped by
 # scripts/audit-cli-pin-drift-ruflo.mjs and scripts/cli-pin-drift-check.sh —
 # keep this a plain, unindented, single-line assignment.
-RUFLO_CLI_PIN=3.56.1
+RUFLO_CLI_PIN=3.84.0
 
 MAIN_CHECKOUT="$REPO_ROOT"
 _gcd="$(git -C "$REPO_ROOT" rev-parse --git-common-dir 2>/dev/null || echo '')"
