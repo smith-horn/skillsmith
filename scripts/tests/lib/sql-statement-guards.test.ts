@@ -40,6 +40,21 @@ describe('splitStatements splits on top-level ; only (SMI-7304, SMI-6680 F2)', (
     expect(statements[0]).toMatch(/^ALTER TABLE public\.audit_logs[\s\S]*DROP COLUMN metadata$/)
   })
 
+  it('treats $ inside an identifier as part of it, not as a dollar-quote opener', () => {
+    // Review round 1: `t$q$` is an identifier (Postgres allows `$` after the first character), so
+    // it must not open a `$q$` body that swallows the GRANT and every statement up to `u$q$`.
+    const sql =
+      'CREATE TABLE t$q$ (i INT); GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA public TO anon; ' +
+      'CREATE TABLE u$q$ (i INT);'
+    expect(splitStatements(sql)).toEqual([
+      'CREATE TABLE t$q$ (i INT)',
+      ' GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA public TO anon',
+      ' CREATE TABLE u$q$ (i INT)',
+    ])
+    // A real dollar body after whitespace still opens.
+    expect(splitStatements('DO $q$ BEGIN PERFORM 1; END $q$; SELECT 2;')).toHaveLength(2)
+  })
+
   it('drops empty statements and keeps a trailing unterminated one', () => {
     expect(splitStatements(';; SELECT 1;;\n SELECT 2')).toEqual([' SELECT 1', '\n SELECT 2'])
   })

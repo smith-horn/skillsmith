@@ -40,7 +40,9 @@
  *      `AS '...'` body) instead of silently ignoring it (gate finding F1). The latest definition's
  *      RAW header and body -- no comment stripping, no whitespace collapsing -- are pinned by
  *      sha256: any change to either, down to a single added comment, must change the pinned hash,
- *      which means a human has to look at the diff and update the constant. Hashing the raw text
+ *      which means a human has to look at the diff and update the constant. The text between the
+ *      body's closing dollar tag and the statement's `;` is pinned too (exactly, not hashed), since
+ *      function options such as `SET` can be written there (SMI-7304). Hashing the raw text
  *      (not a normalized form) is deliberate: a prior version of this file stripped `/* *\/`
  *      comments before hashing, which let a body change hide inside what looked like a comment
  *      (`'database_trigger'` -> `'data/*ignored*\/base_trigger'` normalizes back to the original
@@ -178,7 +180,7 @@ const reviewRemediation = (file: string): string =>
  * written down (SMI-6114 retro gate finding F1, PR #2855).
  */
 const DEF_RE = new RegExp(
-  String.raw`CREATE\s+(?:OR\s+REPLACE\s+)?FUNCTION\s+${qualifiedIdent(FUNCTION_NAME)}\s*\(\s*\)([\s\S]*?)\bAS\s+(\$[A-Za-z_]*\$)([\s\S]*?)\2`,
+  String.raw`CREATE\s+(?:OR\s+REPLACE\s+)?FUNCTION\s+${qualifiedIdent(FUNCTION_NAME)}\s*\(\s*\)([\s\S]*?)\bAS\s+(\$[A-Za-z_]*\$)([\s\S]*?)\2([^;]*);`,
   'gi'
 )
 
@@ -198,6 +200,8 @@ interface FunctionDefinition {
   file: string
   header: string
   body: string
+  /** RAW text between the closing dollar tag and the statement's `;` (function options go here too). */
+  trailer: string
 }
 
 /**
@@ -214,7 +218,7 @@ function allFunctionDefinitions(): FunctionDefinition[] {
     const content = readMigration(file)
     if (content === null) continue
     for (const m of content.matchAll(DEF_RE)) {
-      defs.push({ file, header: m[1], body: m[3] })
+      defs.push({ file, header: m[1], body: m[3], trailer: m[4] })
     }
   }
   return defs
@@ -287,6 +291,8 @@ function columnsFromMigrations(): Set<string> {
  */
 const PINNED_HEADER_SHA256 = '8e5be9781814e5026ef64be2396c75055321d51858293a11811c376a61b03c04'
 const PINNED_BODY_SHA256 = 'b075d28db93da60b7e012e6f87957b6c03eb2ccdab7ef724de99e5ea66082ca1'
+/** PINNED (SMI-7304). RAW text between the body's closing dollar tag and the `;`: empty today. */
+const PINNED_TRAILER = ''
 
 /**
  * Every `CREATE [OR REPLACE] TRIGGER <name> ... ;` statement for the given trigger name, across
@@ -460,12 +466,15 @@ function inSchemaList(stmt: string): string[] | null {
 }
 
 /**
- * The grantees: the list after `TO`, up to `WITH GRANT OPTION`, `GRANTED BY` or the end, with any
- * `GROUP` prefix dropped. Stopping at `GRANTED BY` matters: that clause names the GRANTOR, so
- * `TO service_role GRANTED BY authenticated` grants nothing to authenticated (round 1).
+ * The grantees: the list after `TO`, up to `WITH GRANT OPTION`, `GRANTED BY`, a following `CREATE`
+ * element of a `CREATE SCHEMA`, or the end, with any `GROUP` prefix dropped. Stopping at `GRANTED BY`
+ * matters: that clause names the GRANTOR, so `TO service_role GRANTED BY authenticated` grants
+ * nothing to authenticated (round 1). `CREATE` is reserved, so no unquoted role carries that name.
  */
 function granteeList(stmt: string): string[] {
-  const m = stmt.match(/\bTO\s+([\s\S]+?)(?:\s+WITH\s+GRANT\s+OPTION\b|\s+GRANTED\s+BY\b|\s*$)/i)
+  const m = stmt.match(
+    /\bTO\s+([\s\S]+?)(?:\s+WITH\s+GRANT\s+OPTION\b|\s+GRANTED\s+BY\b|\s+CREATE\b|\s*$)/i
+  )
   if (!m) return []
   return m[1].split(',').map((s) =>
     s
@@ -487,7 +496,16 @@ const CLIENT_ROLES = new Set(['anon', 'authenticated', 'public'])
  */
 function grantsExecuteToClientRole(rawStmt: string): boolean {
   const stmt = decodeQuotedIdents(rawStmt)
-  if (!/^\s*GRANT\b/i.test(stmt)) return false
+  if (/^\s*(?:REVOKE|ALTER\s+DEFAULT\s+PRIVILEGES)\b/i.test(stmt)) return false
+  // A GRANT need not start the statement: `CREATE SCHEMA x GRANT ... GRANT ...` carries GRANT
+  // elements (review round 1), so check each segment from one GRANT to the next. `WITH GRANT
+  // OPTION` is not a segment start.
+  const starts = [...stmt.matchAll(/\bGRANT\b(?!\s+OPTION\b)/gi)].map((m) => m.index ?? 0)
+  return starts.some((start, n) => grantSegmentReachesFunction(stmt.slice(start, starts[n + 1])))
+}
+
+/** One `GRANT ... ON ... TO ...` segment, decoded: does it reach the pinned function? */
+function grantSegmentReachesFunction(stmt: string): boolean {
   const privileges = stmt.match(/^\s*GRANT\s+([\s\S]+?)\s+ON\b/i)?.[1] ?? ''
   if (!/\b(?:EXECUTE|ALL)\b/i.test(privileges)) return false
   if (!granteeList(stmt).some((g) => CLIENT_ROLES.has(g))) return false
@@ -520,7 +538,9 @@ function grantExecuteViolations(dir?: string): string[] {
       offenders.push(
         `${file}: ${stmt.trim().replace(/\s+/g, ' ').slice(0, 160)}. ` +
           `EXECUTE on ${FUNCTION_NAME} must stay revoked from anon, authenticated and PUBLIC ` +
-          '(ADR-164): remove this grant. This check has no exemption list.'
+          '(ADR-164). Grant per function instead of schema-wide, or remove the grant. A ' +
+          'schema-wide grant followed by an explicit REVOKE on this function still trips this ' +
+          'check, which has no exemption list: change this test in the same PR, after review.'
       )
     }
   }
@@ -787,6 +807,26 @@ describe.skipIf(locked)(
       )
     })
 
+    it(
+      'pins the text after the function body (options such as SET or SECURITY can go there) ' +
+        'against the reviewed value -- ADR-164 (SMI-7304)',
+      () => {
+        // The header and body hashes stop at the closing dollar tag, so an option written after it
+        // (`END $$ SET search_path = attacker;`) changed nothing they hash (review round 1,
+        // measured). The reviewed definition has nothing there.
+        const defs = allFunctionDefinitions()
+        expect(defs.length, 'no parseable definition found in any migration').toBeGreaterThan(0)
+        const latest = defs[defs.length - 1]
+        expect(
+          latest.trailer,
+          `text after the function body in ${latest.file} no longer matches PINNED_TRAILER. Any ` +
+            'byte between the closing dollar tag and the semicolon trips this, including a ' +
+            'comment. Review the change against ADR-164, then update PINNED_TRAILER and say so in ' +
+            'the PR.'
+        ).toBe(PINNED_TRAILER)
+      }
+    )
+
     it('pins the triggers trg_prs_audit and trg_prs_audit_truncate against reviewed expected text (SMI-6114 retro F1)', () => {
       const auditDefs = triggerDefinitions('trg_prs_audit')
       const truncateDefs = triggerDefinitions('trg_prs_audit_truncate')
@@ -1043,7 +1083,8 @@ const DETECTOR_CASES: Array<[keyof typeof DETECTORS, string, string, string]> = 
   ],
   [
     'disable',
-    'DISABLE TRIGGER ALL',
+    // ALL and USER also match the generic identifier arm, so this row pins the shape, not that arm.
+    'DISABLE TRIGGER ALL (any target name)',
     'ALTER TABLE IF EXISTS public.private_registry_skills DISABLE TRIGGER ALL;',
     'disables a trigger',
   ],
@@ -1052,6 +1093,24 @@ const DETECTOR_CASES: Array<[keyof typeof DETECTORS, string, string, string]> = 
     'ENABLE REPLICA TRIGGER',
     'ALTER TABLE private_registry_skills ENABLE REPLICA TRIGGER trg_prs_audit;',
     'non-default firing mode',
+  ],
+  [
+    'disable',
+    'ENABLE ALWAYS TRIGGER trg_prs_audit_truncate',
+    'ALTER TABLE ONLY private_registry_skills ENABLE ALWAYS TRIGGER trg_prs_audit_truncate;',
+    'non-default firing mode',
+  ],
+  [
+    'disable',
+    'ENABLE REPLICA TRIGGER USER',
+    'ALTER TABLE private_registry_skills ENABLE REPLICA TRIGGER USER;',
+    'non-default firing mode',
+  ],
+  [
+    'laterTrigger',
+    'a constraint trigger',
+    'CREATE CONSTRAINT TRIGGER trg_prs_c AFTER UPDATE ON private_registry_skills FOR EACH ROW EXECUTE FUNCTION f();',
+    'unreviewed trigger on private_registry_skills',
   ],
   [
     'laterTrigger',
@@ -1073,9 +1132,33 @@ const DETECTOR_CASES: Array<[keyof typeof DETECTORS, string, string, string]> = 
   ],
   [
     'auditSink',
+    'CREATE OR REPLACE RULE',
+    'CREATE OR REPLACE RULE suppress AS ON INSERT TO audit_logs DO INSTEAD NOTHING;',
+    'CREATE RULE targeting audit_logs',
+  ],
+  [
+    'auditSink',
     'CREATE TRIGGER on audit_logs',
     'CREATE TRIGGER t BEFORE INSERT ON audit_logs FOR EACH ROW EXECUTE FUNCTION f();',
     'CREATE TRIGGER on audit_logs',
+  ],
+  [
+    'auditSink',
+    'CREATE CONSTRAINT TRIGGER on audit_logs',
+    'CREATE CONSTRAINT TRIGGER t AFTER INSERT ON public.audit_logs FOR EACH ROW EXECUTE FUNCTION f();',
+    'CREATE TRIGGER on audit_logs',
+  ],
+  [
+    'auditSink',
+    'ALTER COLUMN SET DATA TYPE',
+    'ALTER TABLE audit_logs ALTER COLUMN metadata SET DATA TYPE TEXT;',
+    'ALTER COLUMN ... TYPE',
+  ],
+  [
+    'auditSink',
+    'ADD CHECK',
+    'ALTER TABLE audit_logs ADD CHECK (actor IS NOT NULL);',
+    'ADD CONSTRAINT/CHECK',
   ],
   ['auditSink', 'DROP TABLE', 'DROP TABLE IF EXISTS audit_logs;', 'DROP TABLE audit_logs'],
   ['auditSink', 'RENAME', 'ALTER TABLE audit_logs RENAME TO audit_logs_old;', 'RENAME'],
@@ -1112,6 +1195,159 @@ const DETECTOR_CASES: Array<[keyof typeof DETECTORS, string, string, string]> = 
     'ADD CONSTRAINT/CHECK',
   ],
 ]
+
+/**
+ * The GRANT predicate's own case table (SMI-7304 review round 1). The fixture rows below prove the
+ * detector fires; these pin each arm of the predicate, negatives included, so a mutation that
+ * widens or narrows one arm fails here even when every fixture row still fires.
+ */
+const GRANT_CASES: Array<[boolean, string, string]> = [
+  [
+    true,
+    'named fn to authenticated',
+    `GRANT EXECUTE ON FUNCTION public.${FUNCTION_NAME}() TO authenticated`,
+  ],
+  [
+    true,
+    'named fn to PUBLIC, multiline',
+    `GRANT EXECUTE\n  ON FUNCTION ${FUNCTION_NAME}()\n  TO PUBLIC`,
+  ],
+  [true, 'ON ROUTINE named', `GRANT EXECUTE ON ROUTINE public.${FUNCTION_NAME}() TO anon`],
+  [
+    true,
+    'ALL FUNCTIONS IN SCHEMA public',
+    'GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA public TO authenticated',
+  ],
+  [
+    true,
+    'ALL FUNCTIONS IN SCHEMA PUBLIC (uppercase)',
+    'GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA PUBLIC TO anon',
+  ],
+  [
+    true,
+    'ALL FUNCTIONS IN SCHEMA "public"',
+    'GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA "public" TO anon',
+  ],
+  [
+    true,
+    'ALL FUNCTIONS IN SCHEMA a, public',
+    'GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA extensions, public TO anon',
+  ],
+  [true, 'ALL ROUTINES IN SCHEMA public', 'GRANT EXECUTE ON ALL ROUTINES IN SCHEMA public TO anon'],
+  [
+    true,
+    'GRANT ALL ON ALL FUNCTIONS',
+    'GRANT ALL ON ALL FUNCTIONS IN SCHEMA public TO authenticated',
+  ],
+  [
+    true,
+    'GRANT ALL PRIVILEGES named fn',
+    `GRANT ALL PRIVILEGES ON FUNCTION ${FUNCTION_NAME}() TO anon`,
+  ],
+  [
+    true,
+    'with grant option',
+    'GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA public TO authenticated WITH GRANT OPTION',
+  ],
+  [true, 'several grantees', `GRANT EXECUTE ON FUNCTION ${FUNCTION_NAME}() TO service_role, anon`],
+  [true, 'GROUP grantee', `GRANT EXECUTE ON FUNCTION ${FUNCTION_NAME}() TO GROUP authenticated`],
+  [
+    true,
+    'U& function name',
+    'GRANT EXECUTE ON FUNCTION public.U&"audit_private_registry_skills_chang\\0065"() TO anon',
+  ],
+  [true, 'U& grantee', `GRANT EXECUTE ON FUNCTION public.${FUNCTION_NAME}() TO U&"an\\006Fn"`],
+  [true, 'U& schema', 'GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA U&"publi\\0063" TO anon'],
+  [
+    true,
+    'client grantee, other grantor',
+    `GRANT EXECUTE ON FUNCTION ${FUNCTION_NAME}() TO anon GRANTED BY postgres`,
+  ],
+  [
+    true,
+    'CREATE SCHEMA GRANT element, named fn',
+    `CREATE SCHEMA x GRANT EXECUTE ON FUNCTION public.${FUNCTION_NAME}() TO anon`,
+  ],
+  [
+    true,
+    'CREATE SCHEMA GRANT element, ALL FUNCTIONS',
+    'CREATE SCHEMA x GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA public TO anon',
+  ],
+  [
+    true,
+    'CREATE SCHEMA, second GRANT element between CREATEs',
+    'CREATE SCHEMA x CREATE TABLE t (i INT) GRANT SELECT ON t TO anon GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA public TO authenticated CREATE VIEW v AS SELECT 1',
+  ],
+  [
+    false,
+    'grantor is the only client role',
+    `GRANT EXECUTE ON FUNCTION public.${FUNCTION_NAME}() TO service_role GRANTED BY authenticated`,
+  ],
+  [
+    false,
+    'named fn to service_role',
+    `GRANT EXECUTE ON FUNCTION public.${FUNCTION_NAME}() TO service_role`,
+  ],
+  [false, 'role named anon_reader', `GRANT EXECUTE ON FUNCTION ${FUNCTION_NAME}() TO anon_reader`],
+  [false, 'other function', 'GRANT EXECUTE ON FUNCTION public.other_fn() TO authenticated'],
+  [
+    false,
+    'ALL FUNCTIONS in another schema',
+    'GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA extensions TO anon',
+  ],
+  [
+    false,
+    'ALL FUNCTIONS to service_role',
+    'GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA public TO service_role',
+  ],
+  [
+    false,
+    'REVOKE ALL FUNCTIONS',
+    'REVOKE EXECUTE ON ALL FUNCTIONS IN SCHEMA public FROM authenticated',
+  ],
+  [
+    false,
+    'REVOKE GRANT OPTION',
+    `REVOKE GRANT OPTION FOR EXECUTE ON FUNCTION ${FUNCTION_NAME}() FROM authenticated`,
+  ],
+  [
+    false,
+    'default privileges, FUNCTIONS',
+    'ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT EXECUTE ON FUNCTIONS TO authenticated',
+  ],
+  [
+    false,
+    'default privileges, ROUTINES',
+    'ALTER DEFAULT PRIVILEGES GRANT EXECUTE ON ROUTINES TO anon',
+  ],
+  [false, 'ALL TABLES IN SCHEMA', 'GRANT SELECT ON ALL TABLES IN SCHEMA public TO anon'],
+  [false, 'GRANT ALL on a table', 'GRANT ALL ON TABLE public.audit_logs TO authenticated'],
+  [false, 'role membership', 'GRANT audit_runner TO authenticated'],
+  [
+    false,
+    'CREATE SCHEMA granting tables only',
+    'CREATE SCHEMA x GRANT SELECT ON ALL TABLES IN SCHEMA public TO anon',
+  ],
+]
+
+describe('DEF_RE captures the text after the body (SMI-7304)', () => {
+  it('captures an option written after the closing dollar tag, so PINNED_TRAILER can see it', () => {
+    // The trailer pin checks the real migrations, whose trailer is empty, so it cannot tell a
+    // working capture from one that always returns ''. This pins the capture itself.
+    const sql =
+      `CREATE OR REPLACE FUNCTION public.${FUNCTION_NAME}()\nRETURNS trigger\nAS $$\nBEGIN\n` +
+      '  RETURN NULL;\nEND\n$$ SET search_path = attacker;\n'
+    const m = [...sql.matchAll(DEF_RE)]
+    expect(m).toHaveLength(1)
+    expect(m[0][4]).toBe(' SET search_path = attacker')
+  })
+})
+
+describe('grantsExecuteToClientRole case table (SMI-7304)', () => {
+  it.each(GRANT_CASES)('%s: %s', (want, _label, sql) => {
+    expect(grantsExecuteToClientRole(sql)).toBe(want)
+  })
+})
 
 describe('audit-trigger detectors fire on a later migration (SMI-7304)', () => {
   it.each(DETECTOR_CASES)('%s: %s', (detector, _label, sql, expected) => {
