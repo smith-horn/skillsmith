@@ -38,6 +38,7 @@ export const searchToolSchema = {
           'productivity',
           'integration',
           'ai-ml',
+          'science',
           'other',
         ],
       },

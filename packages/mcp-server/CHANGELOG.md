@@ -4,6 +4,11 @@ All notable changes to `@skillsmith/mcp-server` are documented here.
 
 ## [Unreleased]
 
+- **Added**: SMI-7334 -- `search` accepts `category: "science"`. The registry now matches the
+  category filter regardless of case or spelling, so `database`, `ai-ml`, `integration` and
+  `science` return the skills stored as `Database`, `AI/ML`, `integrations` and `Science`
+  instead of nothing.
+
 - **Fixed**: SMI-7284 -- `search` labels each result with its registry category instead of a
   guess from its tags, so a search filtered on `testing` no longer shows its results as `other`.
   When a skill has several categories, a filtered search shows the one you filtered on.
