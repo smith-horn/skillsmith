@@ -62,8 +62,17 @@ type SpanKind =
   | 'dollar-body'
   | 'quoted-ident'
 
+/**
+ * True when the character before `i` continues an identifier, so a quote or `$` at `i` belongs to
+ * that identifier rather than opening a span. Postgres identifiers may contain `$` after their
+ * first character, and any byte >= 0x80 (written here as code units, as in the tag rule below).
+ * The `$` case matters most: the docs say a dollar-quoted string that follows an identifier must be
+ * separated from it by whitespace, "otherwise the dollar quoting delimiter would be taken as part
+ * of the preceding identifier". Without that, `CREATE TABLE t$q$ ...` opened a fake dollar body
+ * and merged the statements after it into one (SMI-7304 review round 1).
+ */
 function precededByIdentChar(sql: string, i: number): boolean {
-  return i > 0 && /[A-Za-z0-9_]/.test(sql[i - 1])
+  return i > 0 && /[A-Za-z0-9_$\u0080-￿]/.test(sql[i - 1])
 }
 
 /**
@@ -157,7 +166,7 @@ export function opaqueSpanAt(sql: string, i: number): { kind: SpanKind; end: num
   if (c === '"') {
     return { kind: 'quoted-ident', end: scanDoubleQuoted(sql, i) }
   }
-  if (c === '$') {
+  if (c === '$' && !precededByIdentChar(sql, i)) {
     // Postgres' tag rule is BYTE-BASED, not letter-based: an identifier character is an ASCII
     // letter, digit or underscore, or ANY byte >= 0x80. Verified on PG 17.11 — `$٣$` (Nd), `$☃$`
     // (So), a combining acute (Mn), `$·$` (Po) and `$😀$` (astral) are all legal tags, and none is
