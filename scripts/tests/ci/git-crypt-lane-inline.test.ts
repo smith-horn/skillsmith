@@ -61,27 +61,47 @@ const sitesIn = (f: string) =>
 // --- 1. no bare gate or direct unlock -----------------------------------------
 // Code lines (comments dropped) that touch the key in any way other than handing
 // it to an action, or that call the unlock action directly. An allowlist, so a
-// gate in any syntax (env., secrets., env['...']) counts. A trigger path naming
-// the unlock action is not a call.
+// gate in any syntax (env., secrets., env['...']) counts. Indexing secrets or
+// env at all is flagged too: nothing under .github does it, and a computed name
+// (secrets[format(...)]) would hide the key from a literal match. A trigger
+// path naming the unlock action is not a call.
 const HANDOFF = /^\s+git-crypt-key: \$\{\{ secrets\.GIT_CRYPT_KEY \}\}$/
 const UNLOCK_CALL = /uses:\s*['"]?\.\/\.github\/actions\/unlock-git-crypt\b/
+const INDEXED = /\b(secrets|env)\s*\[/
 const bareLines = (text: string) =>
   text
     .split('\n')
     .filter((l) => !l.trimStart().startsWith('#'))
-    .filter((l) => (/GIT_CRYPT_KEY/i.test(l) && !HANDOFF.test(l)) || UNLOCK_CALL.test(l))
+    .filter(
+      (l) =>
+        (/GIT_CRYPT_KEY/i.test(l) && !HANDOFF.test(l)) || UNLOCK_CALL.test(l) || INDEXED.test(l)
+    )
+    .map((l) => l.trim())
 
-// Files allowed to read the key or unlock directly, each with the reason it is
-// safe or tracked.
-const EXEMPT: Record<string, string> = {
+// Files allowed to read the key or unlock directly, with the exact flagged lines
+// each may hold, so a new gate added to an exempt file still fails.
+const EXEMPT: Record<string, string[]> = {
   // The unlock action itself consumes the key.
-  '.github/actions/unlock-git-crypt/action.yml': 'the unlock action',
-  // The lane action itself calls the unlock action on decision == run.
-  '.github/actions/declare-git-crypt-lane/action.yml': 'the lane action',
-  // Fails closed at "Verify git-crypt key present" before unlocking.
-  '.github/workflows/deploy-edge-functions.yml': 'fails closed on a missing key',
+  '.github/actions/unlock-git-crypt/action.yml': [
+    'GIT_CRYPT_KEY: ${{ inputs.git-crypt-key }}',
+    'echo "$GIT_CRYPT_KEY" | base64 -d > /tmp/git-crypt-key',
+  ],
+  // The lane action passes the key to decide, and unlocks on decision == run.
+  '.github/actions/declare-git-crypt-lane/action.yml': [
+    'GIT_CRYPT_KEY: ${{ inputs.git-crypt-key }}',
+    'uses: ./.github/actions/unlock-git-crypt',
+  ],
+  // Fails closed at "Verify git-crypt key present" before each unlock.
+  '.github/workflows/deploy-edge-functions.yml': [
+    ...Array<string[]>(2).fill([
+      'GIT_CRYPT_KEY: ${{ secrets.GIT_CRYPT_KEY }}',
+      'if [ -z "$GIT_CRYPT_KEY" ]; then',
+      'echo "::error::GIT_CRYPT_KEY secret is not set \u2014 cannot deploy encrypted edge functions"',
+      'uses: ./.github/actions/unlock-git-crypt',
+    ]),
+  ].flat(),
   // continue-on-error unlock of paths that are never encrypted: SMI-7346.
-  '.github/workflows/concurrency-audit-pr.yml': 'SMI-7346',
+  '.github/workflows/concurrency-audit-pr.yml': ['uses: ./.github/actions/unlock-git-crypt'],
 }
 
 const scanTargets = () => [
@@ -97,20 +117,23 @@ describe('no bare key-presence gate or direct unlock under .github', () => {
       "        if: ${{ env.GIT_CRYPT_KEY != '' }}",
       "        if: ${{ secrets.GIT_CRYPT_KEY != '' }}",
       "        if: env['GIT_CRYPT_KEY'] != ''",
+      "        if: ${{ secrets[format('GIT_{0}_KEY', 'CRYPT')] != '' }}",
       '      GIT_CRYPT_KEY: ${{ secrets.GIT_CRYPT_KEY }}',
       '        uses: ./.github/actions/unlock-git-crypt',
       '        uses: "./.github/actions/unlock-git-crypt"',
       '          git-crypt-key: ${{ secrets.GIT_CRYPT_KEY }}',
+      '          token: ${{ secrets.GITHUB_TOKEN }}',
       '      # env.GIT_CRYPT_KEY in a comment is fine',
       "      - '.github/actions/unlock-git-crypt/**'",
     ].join('\n')
     expect(bareLines(fixture)).toEqual([
-      "        if: ${{ env.GIT_CRYPT_KEY != '' }}",
-      "        if: ${{ secrets.GIT_CRYPT_KEY != '' }}",
-      "        if: env['GIT_CRYPT_KEY'] != ''",
-      '      GIT_CRYPT_KEY: ${{ secrets.GIT_CRYPT_KEY }}',
-      '        uses: ./.github/actions/unlock-git-crypt',
-      '        uses: "./.github/actions/unlock-git-crypt"',
+      "if: ${{ env.GIT_CRYPT_KEY != '' }}",
+      "if: ${{ secrets.GIT_CRYPT_KEY != '' }}",
+      "if: env['GIT_CRYPT_KEY'] != ''",
+      "if: ${{ secrets[format('GIT_{0}_KEY', 'CRYPT')] != '' }}",
+      'GIT_CRYPT_KEY: ${{ secrets.GIT_CRYPT_KEY }}',
+      'uses: ./.github/actions/unlock-git-crypt',
+      'uses: "./.github/actions/unlock-git-crypt"',
     ])
   })
 
@@ -118,15 +141,16 @@ describe('no bare key-presence gate or direct unlock under .github', () => {
     const targets = scanTargets()
     for (const f of Object.keys(EXPECTED)) expect(targets).toContain(`.github/workflows/${f}`)
     expect(targets).toContain(INLINE_FILE)
-    // Each exemption still names a file that holds a direct unlock, so a stale
-    // exemption cannot quietly widen the allowlist.
-    for (const f of Object.keys(EXEMPT)) expect(bareLines(read(f)).length).toBeGreaterThan(0)
+  })
+
+  it.each(Object.keys(EXEMPT))('%s holds exactly its allowed lines, no more and no fewer', (f) => {
+    expect(bareLines(read(f))).toEqual(EXEMPT[f])
   })
 
   it('no file outside the exemptions has one', () => {
     const found = scanTargets()
       .filter((f) => !(f in EXEMPT))
-      .flatMap((f) => bareLines(read(f)).map((l) => `${f}: ${l.trim()}`))
+      .flatMap((f) => bareLines(read(f)).map((l) => `${f}: ${l}`))
     expect(found).toEqual([])
   })
 })
