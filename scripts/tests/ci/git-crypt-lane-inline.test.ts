@@ -61,7 +61,7 @@ const sitesIn = (f: string) =>
 // --- 1. no bare gate or direct unlock -----------------------------------------
 // Code lines (comments dropped) that gate on the key, or call the unlock action
 // directly. A trigger path naming the action is not a call.
-const BARE = /env\.GIT_CRYPT_KEY|uses:\s*\.\/\.github\/actions\/unlock-git-crypt\b/
+const BARE = /env\.GIT_CRYPT_KEY|uses:\s*['"]?\.\/\.github\/actions\/unlock-git-crypt\b/
 const bareLines = (text: string) =>
   text
     .split('\n')
@@ -90,12 +90,14 @@ describe('no bare key-presence gate or direct unlock under .github', () => {
     const fixture = [
       "        if: ${{ env.GIT_CRYPT_KEY != '' }}",
       '        uses: ./.github/actions/unlock-git-crypt',
+      '        uses: "./.github/actions/unlock-git-crypt"',
       '      # env.GIT_CRYPT_KEY in a comment is fine',
       "      - '.github/actions/unlock-git-crypt/**'",
     ].join('\n')
     expect(bareLines(fixture)).toEqual([
       "        if: ${{ env.GIT_CRYPT_KEY != '' }}",
       '        uses: ./.github/actions/unlock-git-crypt',
+      '        uses: "./.github/actions/unlock-git-crypt"',
     ])
   })
 
