@@ -5,8 +5,7 @@
  * A `PreToolUse` hook — matched to `Bash` and to
  * `^mcp__ruflo__hooks_session-start$` in `.claude/settings.json` — that
  * denies any host-side invocation of `ruflo`/`@claude-flow/cli` outside
- * the sanctioned `docker exec skillsmith-ruflo-1 …` path and the SMI-7338
- * container-confined forms (Stage 1(a′)), and denies a
+ * the sanctioned `docker exec skillsmith-ruflo-1 …` path, and denies a
  * `hooks_session-start` call that would enable `startDaemon`.
  *
  * Design: docs/internal/implementation/smi-6744-ruflo-host-guard.md (this
@@ -18,9 +17,11 @@
  * `scripts/lib/shell-command-normalize.mjs` (extracted from
  * `scripts/env-read-guard.mjs`, the precedent this guard's structure
  * copies) for tokenizing and wrapper-normalizing a Bash command. This
- * file's own logic is split across 18 sibling modules in `scripts/lib/`.
- * Eight are imported directly: `ruflo-host-guard-container-run.mjs`
- * (`checkContainerConfinedStage`, SMI-7338), `ruflo-host-guard-wrappers.mjs`
+ * file's own logic is split across 17 sibling modules in `scripts/lib/`
+ * (L2 correction — the list below used to name only 3; M3 follow-up added
+ * `ruflo-host-guard-segments.mjs`/`ruflo-host-guard-eval.mjs`, split out of
+ * THIS file, when its own docblock corrections pushed it over 500 lines).
+ * Seven are imported directly: `ruflo-host-guard-wrappers.mjs`
  * (`envSplitCommandText`/`normalizeWrappersWithExec`/`tokensForArgv`),
  * `ruflo-host-guard-shell-fed.mjs` (`findShellFedLiteralText`/
  * `restoreXargsReplacementWordTokens`, plus `extractInlineScriptText`/
@@ -66,10 +67,8 @@
  * `.claude/settings.json` `env` block entry — and Check 73 (SMI-6744
  * sibling brief) pins that block to an exact expected set, so a smuggled
  * disable variable there fails Check 73 by construction. The sanctioned
- * path — `docker exec skillsmith-ruflo-1 …` — always works, as do the
- * SMI-7338 forms: a parsed `--network none`, scratch-volume-only run of
- * the ruflo image, alone or under mcp-probe
- * (`scripts/lib/ruflo-host-guard-container-run.mjs`).
+ * path — `docker exec skillsmith-ruflo-1 …` — always works; see
+ * docs/internal/process/guards-and-opt-outs.md.
  */
 
 import { isMainModule } from './lib/is-main-module.mjs'
@@ -104,7 +103,10 @@ import { checkUnresolvedCommand } from './lib/ruflo-host-guard-unresolved.mjs'
 import { extractConsumerTexts, extractExecEnvVarTexts } from './lib/ruflo-host-guard-consumers.mjs'
 import { evaluateGlobGroupReadings, splitSegments } from './lib/ruflo-host-guard-segments.mjs'
 import { parseEvalSegment, resolveTrapVerdict } from './lib/ruflo-host-guard-eval.mjs'
-import { checkContainerConfinedStage } from './lib/ruflo-host-guard-container-run.mjs'
+
+// M3 follow-up: `splitSegments` moved to `ruflo-host-guard-segments.mjs`
+// (pure, no dependency on anything else in this file, so it moves
+// cleanly) — see that file's own docblock.
 
 /**
  * H9 — dynamic shell evaluators (round 1 finding 1). The PARSING lives in
@@ -137,8 +139,6 @@ function checkEvalPredicate(wordTokens, depth) {
  *      wrapper's own INNER shape (e.g. `env V=ruflo`) must not be denied
  *      by a predicate scoped to the whole segment before Stage 1 gets a
  *      chance to recognize the wrapper.
- *   1(a′). (SMI-7338) confined ruflo run / mcp-probe tail ALLOW, else the
- *      docker-brace/volume-opts DENY arms, else no opinion
  *   1b. brace-syntax fail-closed check (needs the RAW token list)
  *   2. H9 (eval) — before wrapper normalization
  *   3. H8(i) — pre-strip assignment-value check
@@ -220,8 +220,6 @@ function evaluateGuardSegment(segmentTokens, depth, segments, segmentIndex, embe
   const rawValues = wordTokens.map((t) => t.value)
 
   if (isSanctionedDockerExec(rawValues)) return null
-  const confinedVerdict = checkContainerConfinedStage(segmentTokens, segments, segmentIndex)
-  if (confinedVerdict !== undefined) return confinedVerdict
 
   const braceVerdict = checkBraceSegment(segmentTokens)
   if (braceVerdict) return braceVerdict
@@ -388,8 +386,11 @@ function evaluateGuardSegment(segmentTokens, depth, segments, segmentIndex, embe
  * splitting on `{`/`}`, per `SPLIT_OPS`), evaluate each in order, return
  * the first denial. Fail-closed depth boundary — this guard DENIES once
  * `depth > MAX_DEPTH`, matching its overall fail-closed posture (plan §
- * "Choices Made" / § Predicate Specification "Failure posture"); since
- * SMI-6892 `env-read-guard.mjs` also denies (`'depth-cap'`) at this cap.
+ * "Choices Made" / § Predicate Specification "Failure posture").
+ * `env-read-guard.mjs`'s own `evaluateCommand` used to return `null`
+ * (allow) at the same boundary instead; since SMI-6892 it denies with kind
+ * `'depth-cap'` at the same shared `MAX_DEPTH`, so both guards now share
+ * one fail-closed posture at this cap, not two different ones.
  * @param {string} commandText
  * @param {number} depth
  * @param {boolean} [embedded] SMI-6869 Fix C — true only when `commandText`
