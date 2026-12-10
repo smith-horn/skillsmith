@@ -296,6 +296,9 @@ const H4B_NAMES = new Set(['ruflo', 'claude-flow', 'claude-flow-mcp'])
  * `ruflo` as the CONTAINER's overridden entrypoint command, with no such
  * label flag anywhere in front of it) must still deny, which is exactly
  * why this is keyed by flag, not by blanket-exempting `docker` itself.
+ * One subcommand-scoped extension (SMI-7338 D-1): for docker BUILD argv
+ * only, `--target` also names a label (a build stage). See
+ * `isDockerBuildArgv` and `DOCKER_BUILD_LABEL_FLAGS` below.
  */
 const H4B_LABEL_VALUE_FLAGS = new Map(
   [['docker', ['--profile', '--project-name', '--project-directory', '-p', '-f', '--file']]].map(
@@ -363,7 +366,7 @@ const NON_EXECUTING_VERBS = new Set([
  * today's H4b denial — fail-closed by fall-through.
  * @param {string[]} argvLower
  */
-export function isDockerBuildArgv(argvLower) {
+function isDockerBuildArgv(argvLower) {
   if (basenameOf(argvLower[0] ?? '') !== 'docker') return false
   if (argvLower[1] === 'build') return true
   return ['buildx', 'image', 'builder'].includes(argvLower[1]) && argvLower[2] === 'build'

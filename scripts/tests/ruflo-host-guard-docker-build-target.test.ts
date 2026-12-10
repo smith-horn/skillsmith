@@ -54,6 +54,19 @@ const CASES: Array<[string, 'allow' | 'deny', string | null, string]> = [
   ['P34b buildx bake --target ruflo', 'deny', 'H4b', 'docker buildx bake --target ruflo'],
   ['P34c image ls --target ruflo', 'deny', 'H4b', 'docker image ls --target ruflo'],
   [
+    'P34e docker-compose build --target ruflo',
+    'deny',
+    'H4b',
+    'docker-compose build --target ruflo',
+  ],
+  [
+    'P34f docker compose build --target ruflo',
+    'deny',
+    'H4b',
+    'docker compose build --target ruflo',
+  ],
+  ['P34g buildx b alias --target ruflo', 'deny', 'H4b', 'docker buildx b --target ruflo .'],
+  [
     'P34d container run --target ruflo',
     'deny',
     'H4b',
