@@ -50,6 +50,8 @@ cmd_classify() {
         class="trusted-pr"
       fi
       ;;
+    # SMI-7306: only accounts with write access can trigger either, on any ref.
+    workflow_dispatch | release) class="trusted-manual" ;;
     *) class="unclassified" ;;
   esac
   printf '[git-crypt-lane] classify: event=%s lane_class=%s\n' "$event" "$class"
@@ -58,8 +60,8 @@ cmd_classify() {
 
 validate_inputs() {
   case "${LANE_CLASS:-}" in
-    trusted-main | trusted-pr | exempt-fork | exempt-dependabot) ;;
-    *) fail "lane_class '${LANE_CLASS:-}' is outside the closed set (trusted-main trusted-pr exempt-fork exempt-dependabot); refusing to guess." ;;
+    trusted-main | trusted-pr | trusted-manual | exempt-fork | exempt-dependabot) ;;
+    *) fail "lane_class '${LANE_CLASS:-}' is outside the closed set (trusted-main trusted-pr trusted-manual exempt-fork exempt-dependabot); refusing to guess." ;;
   esac
   case "${ENCRYPTED_TOUCHED:-}" in
     true | false) ;;
