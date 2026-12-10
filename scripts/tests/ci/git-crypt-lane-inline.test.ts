@@ -59,17 +59,23 @@ const sitesIn = (f: string) =>
   )
 
 // --- 1. no bare gate or direct unlock -----------------------------------------
-// Code lines (comments dropped) that gate on the key, or call the unlock action
-// directly. A trigger path naming the action is not a call.
-const BARE = /env\.GIT_CRYPT_KEY|uses:\s*['"]?\.\/\.github\/actions\/unlock-git-crypt\b/
+// Code lines (comments dropped) that touch the key in any way other than handing
+// it to an action, or that call the unlock action directly. An allowlist, so a
+// gate in any syntax (env., secrets., env['...']) counts. A trigger path naming
+// the unlock action is not a call.
+const HANDOFF = /^\s+git-crypt-key: \$\{\{ secrets\.GIT_CRYPT_KEY \}\}$/
+const UNLOCK_CALL = /uses:\s*['"]?\.\/\.github\/actions\/unlock-git-crypt\b/
 const bareLines = (text: string) =>
   text
     .split('\n')
     .filter((l) => !l.trimStart().startsWith('#'))
-    .filter((l) => BARE.test(l))
+    .filter((l) => (/GIT_CRYPT_KEY/i.test(l) && !HANDOFF.test(l)) || UNLOCK_CALL.test(l))
 
-// Files allowed a direct unlock, each with the reason it is safe or tracked.
+// Files allowed to read the key or unlock directly, each with the reason it is
+// safe or tracked.
 const EXEMPT: Record<string, string> = {
+  // The unlock action itself consumes the key.
+  '.github/actions/unlock-git-crypt/action.yml': 'the unlock action',
   // The lane action itself calls the unlock action on decision == run.
   '.github/actions/declare-git-crypt-lane/action.yml': 'the lane action',
   // Fails closed at "Verify git-crypt key present" before unlocking.
@@ -86,16 +92,23 @@ const scanTargets = () => [
 ]
 
 describe('no bare key-presence gate or direct unlock under .github', () => {
-  it('CONTROL: the scan finds a gate and a direct unlock, not a comment or a trigger path', () => {
+  it('CONTROL: the scan finds a gate in any syntax and a direct unlock, not a handoff, comment or trigger path', () => {
     const fixture = [
       "        if: ${{ env.GIT_CRYPT_KEY != '' }}",
+      "        if: ${{ secrets.GIT_CRYPT_KEY != '' }}",
+      "        if: env['GIT_CRYPT_KEY'] != ''",
+      '      GIT_CRYPT_KEY: ${{ secrets.GIT_CRYPT_KEY }}',
       '        uses: ./.github/actions/unlock-git-crypt',
       '        uses: "./.github/actions/unlock-git-crypt"',
+      '          git-crypt-key: ${{ secrets.GIT_CRYPT_KEY }}',
       '      # env.GIT_CRYPT_KEY in a comment is fine',
       "      - '.github/actions/unlock-git-crypt/**'",
     ].join('\n')
     expect(bareLines(fixture)).toEqual([
       "        if: ${{ env.GIT_CRYPT_KEY != '' }}",
+      "        if: ${{ secrets.GIT_CRYPT_KEY != '' }}",
+      "        if: env['GIT_CRYPT_KEY'] != ''",
+      '      GIT_CRYPT_KEY: ${{ secrets.GIT_CRYPT_KEY }}',
       '        uses: ./.github/actions/unlock-git-crypt',
       '        uses: "./.github/actions/unlock-git-crypt"',
     ])
