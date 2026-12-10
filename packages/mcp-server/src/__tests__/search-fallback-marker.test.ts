@@ -235,6 +235,15 @@ describe('SMI-7337: classifySearchApiError', () => {
     ['invalid', { code: ErrorCodes.NETWORK_INVALID_RESPONSE }, 'invalid_response'],
     ['timeout', { name: 'AbortError' }, 'network'],
     ['fetch failed', new TypeError('fetch failed'), 'network'],
+    // Node 22 DNS failure shape: TypeError('fetch failed') with cause.code ENOTFOUND;
+    // the cause code alone is enough.
+    ['cause ENOTFOUND', new Error('wrapped', { cause: { code: 'ENOTFOUND' } }), 'network'],
+    // A bug in the code around the call is NOT a network problem.
+    [
+      'bug TypeError',
+      new TypeError("Cannot read properties of undefined (reading 'x')"),
+      'unknown',
+    ],
     ['plain Error', new Error('boom'), 'unknown'],
     ['non-object', 'boom', 'unknown'],
   ]

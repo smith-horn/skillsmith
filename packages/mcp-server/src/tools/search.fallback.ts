@@ -18,11 +18,33 @@ import {
  * the dependency tree can't turn every error into `unknown`.
  * - ApiClientError carries `statusCode`.
  * - SkillsmithError carries `code` (quota and invalid-response cases).
- * - fetch network failures are a `TypeError`; the client's timeout is an `AbortError`.
+ * - The client's timeout is an `AbortError`.
+ * - Node's fetch reports a network failure as `TypeError: fetch failed` (refused
+ *   connection and DNS failure both, measured on Node 22; only DNS sets
+ *   `cause.code`). Any other TypeError is a bug in the code around the call,
+ *   not a network problem, so it stays `unknown`.
  */
+const NETWORK_CAUSE_CODES = new Set([
+  'ECONNREFUSED',
+  'ECONNRESET',
+  'ENOTFOUND',
+  'EAI_AGAIN',
+  'ETIMEDOUT',
+  'EHOSTUNREACH',
+  'ENETUNREACH',
+  'UND_ERR_CONNECT_TIMEOUT',
+  'UND_ERR_SOCKET',
+])
+
 export function classifySearchApiError(error: unknown): SearchApiErrorClass {
   if (!error || typeof error !== 'object') return 'unknown'
-  const e = error as { code?: unknown; statusCode?: unknown; name?: unknown }
+  const e = error as {
+    code?: unknown
+    statusCode?: unknown
+    name?: unknown
+    message?: unknown
+    cause?: { code?: unknown }
+  }
 
   if (e.code === ErrorCodes.NETWORK_QUOTA_EXCEEDED) return 'quota_exceeded'
   if (e.code === ErrorCodes.NETWORK_INVALID_RESPONSE) return 'invalid_response'
@@ -35,17 +57,19 @@ export function classifySearchApiError(error: unknown): SearchApiErrorClass {
     if (status >= 400) return 'client_error'
   }
 
-  if (e.name === 'AbortError' || e.name === 'TypeError') return 'network'
+  if (e.name === 'AbortError') return 'network'
+  if (e.name === 'TypeError' && e.message === 'fetch failed') return 'network'
+  if (typeof e.cause?.code === 'string' && NETWORK_CAUSE_CODES.has(e.cause.code)) return 'network'
   return 'unknown'
 }
 
 const CAUSE_TEXT: Record<SearchApiErrorClass, string> = {
   unauthorized:
-    'the registry rejected this client’s credentials (HTTP 401/403). Run `skillsmith login` ' +
+    "the registry rejected this client's credentials (HTTP 401/403). Run `skillsmith login` " +
     '(or set SKILLSMITH_API_KEY), then restart or reconnect the Skillsmith MCP server.',
   rate_limited: 'the registry rate-limited this client (HTTP 429). Wait a minute and retry.',
   quota_exceeded:
-    'this account’s monthly API quota is used up. See https://skillsmith.app/pricing, or retry after the quota resets.',
+    "this account's monthly API quota is used up. See https://skillsmith.app/pricing, or retry after the quota resets.",
   network:
     'the registry could not be reached (network error or timeout). Check the connection and retry.',
   server: 'the registry returned a server error (HTTP 5xx). Retry shortly.',
