@@ -211,16 +211,45 @@ export interface SearchResponse {
    */
   discoveryOnlyHidden?: number
   /**
-   * SMI-5556: present only when `results` is empty. Explains that matching is
+   * SMI-5556: present when `results` is empty. Explains that matching is
    * keyword-based (not semantic/registry-fault) and suggests next steps, e.g.
    * splitting a multi-concept query into single-topic calls.
+   * SMI-7337: also always present when `source` is `local-fallback`, where it
+   * names why the registry failed instead of blaming the query.
    */
   suggestion?: string
+  /**
+   * SMI-7337: where the results came from. `registry` = the live API answered;
+   * `local-fallback` = the API call failed and the local DB answered instead;
+   * `local-offline` = offline mode, the API was never called. Optional only so
+   * older builders of this shape still type-check; the MCP search tool always
+   * sets it.
+   */
+  source?: SearchSource
+  /** SMI-7337: why the API call failed. Present only when `source` is `local-fallback`. */
+  errorClass?: SearchApiErrorClass
   timing: {
     searchMs: number
     totalMs: number
   }
 }
+
+/** SMI-7337: origin of a search response's results. */
+export type SearchSource = 'registry' | 'local-fallback' | 'local-offline'
+
+/**
+ * SMI-7337: coarse class of a failed registry search call.
+ * `client_error` covers 4xx other than 401/403/429; `unknown` anything unclassified.
+ */
+export type SearchApiErrorClass =
+  | 'unauthorized'
+  | 'rate_limited'
+  | 'quota_exceeded'
+  | 'network'
+  | 'server'
+  | 'invalid_response'
+  | 'client_error'
+  | 'unknown'
 
 /**
  * Get skill response

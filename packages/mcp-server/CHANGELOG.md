@@ -4,6 +4,17 @@ All notable changes to `@skillsmith/mcp-server` are documented here.
 
 ## [Unreleased]
 
+- **Fixed**: SMI-7337 -- `search` no longer passes off a local-database answer as the
+  registry's. Every response now has a `source` field: `registry`, `local-fallback` (the registry
+  call failed) or `local-offline` (offline mode). A fallback also carries `errorClass`
+  (`unauthorized`, `rate_limited`, `quota_exceeded`, `network`, `server`, `invalid_response`,
+  `client_error` or `unknown`) and a `suggestion` that names the cause and the fix instead of
+  blaming the query, even when the page has results. A search with a `category` filter now
+  returns an error when the registry call fails, because the local database can't answer a
+  category filter; in offline mode it still answers locally, and an empty page says the local
+  database matches categories on tags only. The tool description now points agents at `source`
+  as well as `suggestion`.
+
 - **Added**: SMI-7334 -- `search` accepts `category: "science"`. The registry now matches the
   category filter ignoring case, surrounding whitespace, `/` versus `-`, and one trailing `s`,
   so `database`, `ai-ml`, `integration` and `science` return the skills stored as `Database`,

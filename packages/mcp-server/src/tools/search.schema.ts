@@ -14,7 +14,7 @@ import { MIN_SEARCH_LIMIT, MAX_SEARCH_LIMIT, DEFAULT_SEARCH_LIMIT } from './sear
 export const searchToolSchema = {
   name: 'search',
   description:
-    "[Skillsmith — Discover stage] Search the Skillsmith registry of agent skills (SKILL.md format) — curated, security-scanned, trust-scored skills indexed daily from GitHub. Skillsmith is a registry for sharing, scanning, and tracking agent skills across any MCP-capable runtime. Use this tool for ANY user request to find/search/discover/list skills — e.g. 'search for testing skills', 'find git workflow skills', 'show me devops skills with quality above 80'. Returns ranked installable skills with trust badges, NOT general programming guidance. Results are installable-only by default (pass installable_only:false to also include discovery-only entries that cannot be installed). Filters: query (required), category, trust_tier (verified/curated/community/experimental), min_score, max_risk, safe_only, installable_only, limit, compatibility (IDE/LLM). Matching is keyword-based, not semantic — use a short single-topic query; on empty results, check the response suggestion field for what to try next.",
+    "[Skillsmith — Discover stage] Search the Skillsmith registry of agent skills (SKILL.md format) — curated, security-scanned, trust-scored skills indexed daily from GitHub. Skillsmith is a registry for sharing, scanning, and tracking agent skills across any MCP-capable runtime. Use this tool for ANY user request to find/search/discover/list skills — e.g. 'search for testing skills', 'find git workflow skills', 'show me devops skills with quality above 80'. Returns ranked installable skills with trust badges, NOT general programming guidance. Results are installable-only by default (pass installable_only:false to also include discovery-only entries that cannot be installed). Filters: query (required), category, trust_tier (verified/curated/community/experimental), min_score, max_risk, safe_only, installable_only, limit, compatibility (IDE/LLM). Matching is keyword-based, not semantic — use a short single-topic query; check the response source and suggestion fields for who answered and what to try next.",
   title: 'Search Skills',
   annotations: { readOnlyHint: true, destructiveHint: false },
   inputSchema: {
@@ -164,6 +164,26 @@ export const searchToolSchema = {
       compatibilityDeprioritized: { type: 'number' },
       discoveryOnlyHidden: { type: 'number' },
       suggestion: { type: 'string' },
+      // SMI-7337: where the results came from, and why the API failed if it did.
+      source: {
+        type: 'string',
+        enum: ['registry', 'local-fallback', 'local-offline'],
+        description:
+          'Who answered the whole search. Not the same as results[].source, which marks each row as a local skill or a registry one.',
+      },
+      errorClass: {
+        type: 'string',
+        enum: [
+          'unauthorized',
+          'rate_limited',
+          'quota_exceeded',
+          'network',
+          'server',
+          'invalid_response',
+          'client_error',
+          'unknown',
+        ],
+      },
       timing: {
         type: 'object',
         properties: {
