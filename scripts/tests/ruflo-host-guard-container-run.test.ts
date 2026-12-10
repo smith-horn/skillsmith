@@ -29,7 +29,7 @@ function verdictOf(command: string): { action: string; label: string | null } {
 describe('SMI-7338 case table (plan § Verification)', () => {
   it('carries every row of the plan table, each id once', () => {
     const ids = CONTAINER_CASES.map(([id]) => id)
-    expect(ids).toHaveLength(109)
+    expect(ids).toHaveLength(151)
     expect(new Set(ids).size).toBe(ids.length)
   })
 
@@ -52,31 +52,30 @@ const CLI = '/opt/ruflo-seed/node_modules/@claude-flow/cli/bin/cli.js'
 const PROBE = 'node scripts/ruflo-acceptance/mcp-probe.mjs --out /tmp/o.json --'
 const RUN = 'docker run --rm -i --network none'
 
-// Beyond the plan table: the § 3a deny arms also read the wrapper-normalized
+// Beyond the plan table: the deny arms also read the wrapper-normalized
 // argv and an mcp-probe tail (the probe spawns its tail with no shell), and
 // edge spellings of the allow grammar fall through to today's denial.
 const EXTRA_CASES: Array<[string, 'allow' | 'deny', string | null, string]> = [
-  ['W1 sudo docker rename', 'deny', 'twin-name', 'sudo docker rename a b'],
-  ['W2 env docker network connect', 'deny', 'twin-network', 'env docker network connect bridge x'],
   [
-    'W3 timeout docker run --name twin',
+    'W1 timeout, --volume-driver',
     'deny',
-    'twin-name',
-    'timeout 5 docker run -d --name ruflo-twin-x node:22-slim sleep 1',
+    'volume-opts',
+    'timeout 5 docker run --rm --volume-driver local alpine true',
   ],
-  ['W4 probe tail docker rename', 'deny', 'twin-name', `${PROBE} docker rename a b`],
+  ['W2 sudo, brace', 'deny', 'docker-brace', 'sudo docker {rename,x} a'],
   [
-    'W5 probe tail network connect',
+    'W3 probe tail, volume create -o',
     'deny',
-    'twin-network',
-    `${PROBE} docker network connect bridge ruflo-twin-r1`,
+    'volume-opts',
+    `${PROBE} docker volume create -o o=bind v`,
   ],
   [
-    'W6 twin run then network connect',
+    'W4 probe option eats the first --, deny arm still reads the second',
     'deny',
-    'twin-network',
-    `docker run -d --name ruflo-twin-r1 --network none --entrypoint sleep ${IMG} infinity; docker network connect bridge ruflo-twin-r1`,
+    'volume-opts',
+    'node scripts/ruflo-acceptance/mcp-probe.mjs --out -- -- docker volume create -o o=bind v',
   ],
+  ["W5 brace in a non-docker command is not this stage's concern", 'allow', null, 'echo {a,b}'],
   [
     'E1 --network=none then --net host',
     'deny',
@@ -148,12 +147,6 @@ const EXTRA_CASES: Array<[string, 'allow' | 'deny', string | null, string]> = [
     'deny',
     'H2',
     `node scripts/ruflo-acceptance/mcp-probe.mjs --out -- -- ${RUN} --entrypoint node ${IMG} ${CLI} x`,
-  ],
-  [
-    'E18 rename as a container command (accepted cost, D-3b)',
-    'deny',
-    'twin-name',
-    'docker exec box rename a b',
   ],
 ]
 

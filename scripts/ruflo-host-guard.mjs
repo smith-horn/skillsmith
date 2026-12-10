@@ -67,9 +67,9 @@
  * sibling brief) pins that block to an exact expected set, so a smuggled
  * disable variable there fails Check 73 by construction. The sanctioned
  * path — `docker exec skillsmith-ruflo-1 …` — always works, as do the
- * SMI-7338 forms: a parsed `--network none`, named-volume-only run of the
- * ruflo image, `docker exec` into a `ruflo-twin-*` container, and either
- * one under mcp-probe (`scripts/lib/ruflo-host-guard-container-run.mjs`).
+ * SMI-7338 forms: a parsed `--network none`, scratch-volume-only run of
+ * the ruflo image, alone or under mcp-probe
+ * (`scripts/lib/ruflo-host-guard-container-run.mjs`).
  */
 
 import { isMainModule } from './lib/is-main-module.mjs'
@@ -137,8 +137,8 @@ function checkEvalPredicate(wordTokens, depth) {
  *      wrapper's own INNER shape (e.g. `env V=ruflo`) must not be denied
  *      by a predicate scoped to the whole segment before Stage 1 gets a
  *      chance to recognize the wrapper.
- *   1(a′). (SMI-7338) confined ruflo run / twin exec / mcp-probe tail ALLOW,
- *      else the twin-network/twin-name DENY arms, else no opinion
+ *   1(a′). (SMI-7338) confined ruflo run / mcp-probe tail ALLOW, else the
+ *      docker-brace/volume-opts DENY arms, else no opinion
  *   1b. brace-syntax fail-closed check (needs the RAW token list)
  *   2. H9 (eval) — before wrapper normalization
  *   3. H8(i) — pre-strip assignment-value check
@@ -220,7 +220,7 @@ function evaluateGuardSegment(segmentTokens, depth, segments, segmentIndex, embe
   const rawValues = wordTokens.map((t) => t.value)
 
   if (isSanctionedDockerExec(rawValues)) return null
-  const confinedVerdict = checkContainerConfinedStage(segmentTokens)
+  const confinedVerdict = checkContainerConfinedStage(segmentTokens, segments, segmentIndex)
   if (confinedVerdict !== undefined) return confinedVerdict
 
   const braceVerdict = checkBraceSegment(segmentTokens)

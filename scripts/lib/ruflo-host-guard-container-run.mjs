@@ -1,30 +1,35 @@
 /**
  * Stage 1(a′) of `scripts/ruflo-host-guard.mjs` (SMI-7338): container-confined
  * ruflo work. Design: docs/internal/implementation/
- * smi-7338-ruflo-host-guard-container-confined.md §§ 2, 3 and 5.
+ * smi-7338-ruflo-host-guard-container-confined.md §§ 2, 3 and 5 (D-7 redesign:
+ * no container name certifies anything, so there is no twin-exec allow and no
+ * twin-name/twin-network deny).
  *
- * Three ALLOW arms, each an exact parse over the segment's RAW word tokens:
+ * ALLOW (each an exact parse over the segment's RAW word tokens):
  *   - `isConfinedRufloRun` (§ 2): `docker run`/`docker container run` of the
- *     ruflo image, `--network none` exactly once, named volumes only, an
- *     allowlisted option set, a literal image;
- *   - `isTwinExec` (§ 3a i): `docker exec` into a `ruflo-twin-<id>` container;
+ *     ruflo image with `--network none` exactly once, only `ruflo-scratch-*`
+ *     or `skillsmith-ruflo-data` volumes, an allowlisted option set and a
+ *     literal image;
  *   - the mcp-probe peel (§ 2 "Wrapper"): `node scripts/ruflo-acceptance/
  *     mcp-probe.mjs <its own options> -- <tail>`, whose tail is tested only
- *     against the two arms above and `isSanctionedDockerExec`.
+ *     against `isConfinedRufloRun` and `isSanctionedDockerExec`.
+ * Neither allows a segment that is piped from or into another command, that
+ * redirects input, or that writes output outside /tmp/ or /private/tmp/.
  * An arm either matches exactly or returns false, so a parse it does not
  * fully understand falls through to every existing check unchanged
  * (fail-closed by fall-through, plan § 2 "monotonic by construction").
  *
- * Three DENY arms (§ 3a ii–iv, plus D-6), reached only when no allow arm matched. They
- * deny by word match with no parse that can fall through to an allow:
- *   - `twin-network`: `network` immediately followed by `connect`, anywhere;
- *   - `twin-name`: any `rename` word, or a `--name`/`--name=` value that
- *     starts `ruflo-twin-` or carries an expansion;
- *   - `volume-opts` (owner decision D-6): `volume create` with a driver
- *     option, which can turn a named volume into a host bind.
- * They are checked against the raw argv, the wrapper-normalized argv
- * (`sudo`/`env`/`nice`/`timeout`/… peeled), and an mcp-probe tail, since the
- * probe `spawn`s its tail with no shell.
+ * DENY (§ 3, reached only when no allow arm matched; word matches with no
+ * parse that can fall through to an allow), on any segment headed by
+ * `docker`/`docker-compose`:
+ *   - `docker-brace`: any `{`/`}` op token — the tokenizer does not model
+ *     brace expansion, so it cannot say what Docker would receive;
+ *   - `volume-opts` (D-6): a `volume-opt=`/`volume-driver=` word (`--mount`),
+ *     `--volume-driver`, or `volume create` with a driver option or an
+ *     expanding word — any of which can turn a named volume into a host bind.
+ * Checked against the raw argv, the wrapper-normalized argv (`sudo`/`env`/
+ * `nice`/`timeout`/… peeled), and every argv after a `--` in an mcp-probe
+ * segment, since the probe `spawn`s its tail with no shell.
  */
 
 import { basenameOf } from './shell-command-normalize.mjs'
@@ -32,17 +37,17 @@ import { normalizeWrappersWithExec } from './ruflo-host-guard-wrappers.mjs'
 import { denyWith, isSanctionedDockerExec } from './ruflo-host-guard-predicates.mjs'
 
 const SHA_IMAGE_RE = /^sha256:[0-9a-f]{64}$/
-const TAG_IMAGE_RE = /^skillsmith-ruflo(:[A-Za-z0-9._-]{1,128})?$/
-// Docker's named-volume grammar (at least two characters), which also keeps
-// a Windows drive letter (`-v C:/x`) from parsing as a volume name.
-const VOLUME_SRC_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]+$/
+// Docker's tag grammar: `[A-Za-z0-9_][A-Za-z0-9._-]{0,127}`.
+const TAG_IMAGE_RE = /^skillsmith-ruflo(:[A-Za-z0-9_][A-Za-z0-9._-]{0,127})?$/
+// A scratch volume, or the live store (D-4 keeps the live volume in scope of
+// the procedures, not this guard). No other volume: a dev volume such as
+// `skillsmith_node_modules` sits beside a host bind of the repo.
+const VOLUME_SRC_RE = /^(ruflo-scratch-[a-z0-9][a-z0-9_.-]*|skillsmith-ruflo-data)$/
 const ENV_RE = /^[A-Za-z_][A-Za-z0-9_]*=/
 const TWIN_NAME_RE = /^ruflo-twin-[a-z0-9][a-z0-9-]*$/
 const ENTRYPOINTS = new Set(['node', 'ls', 'cat', 'sleep'])
 const RUN_FLAGS = new Set(['--rm', '--interactive', '--tty', '--detach'])
 const RUN_FLAG_CLUSTER_RE = /^-[itd]+$/
-const EXEC_FLAGS = new Set(['--interactive', '--tty'])
-const EXEC_FLAG_CLUSTER_RE = /^-[it]+$/
 const PROBE_PATHS = new Set([
   'scripts/ruflo-acceptance/mcp-probe.mjs',
   './scripts/ruflo-acceptance/mcp-probe.mjs',
@@ -58,6 +63,9 @@ export const PROBE_OPTIONS = new Set([
   '--hold-file',
   '--hold-ms',
 ])
+/** Probe options whose value is a path the probe WRITES. */
+const PROBE_WRITE_OPTIONS = new Set(['--out', '--hold-file'])
+const REDIRECT_RE = /^([0-9]*)(&>>|&>|>>|>\||>&|>|<<<|<>|<&|<)(.*)$/s
 
 /** A word the host shell would expand, or that hides a substitution. */
 function isExpanding(tok) {
@@ -66,8 +74,13 @@ function isExpanding(tok) {
 
 const isAbsolute = (v) => v.startsWith('/')
 
-/** `-v`/`--volume` value: `<named-volume>:<abs-dst>[:ro|:rw]` (§ 2.3). */
-function isNamedVolume(v) {
+/** A file path under /tmp/ or /private/tmp/, with no `..` segment. */
+export function isTmpPath(p) {
+  return /^\/(private\/)?tmp\/./.test(p) && !p.split('/').includes('..')
+}
+
+/** `-v`/`--volume` value: `<allowed-volume>:<abs-dst>[:ro|:rw]` (§ 2.3). */
+function isAllowedVolume(v) {
   const parts = v.split(':')
   if (parts.length !== 2 && parts.length !== 3) return false
   if (!VOLUME_SRC_RE.test(parts[0]) || !isAbsolute(parts[1])) return false
@@ -90,8 +103,8 @@ function splitOption(word) {
 const RUN_VALUE_OPTIONS = new Map([
   ['--network', (v) => v === 'none'],
   ['--net', (v) => v === 'none'],
-  ['-v', isNamedVolume],
-  ['--volume', isNamedVolume],
+  ['-v', isAllowedVolume],
+  ['--volume', isAllowedVolume],
   ['-e', (v) => ENV_RE.test(v)],
   ['--env', (v) => ENV_RE.test(v)],
   ['-w', isAbsolute],
@@ -101,35 +114,28 @@ const RUN_VALUE_OPTIONS = new Map([
   ['--entrypoint', (v) => ENTRYPOINTS.has(v)],
 ])
 
-const EXEC_VALUE_OPTIONS = new Map([
-  ['-e', (v) => ENV_RE.test(v)],
-  ['--env', (v) => ENV_RE.test(v)],
-  ['-w', isAbsolute],
-  ['--workdir', isAbsolute],
-])
-
 /**
- * Walk docker options from `words[start]` against an allowlist, up to the
- * first positional word. Returns `{ index, counts }` (index of that
- * positional word) or null on any unknown option, missing or bad value, or a
- * redirect-marked word inside the option span.
+ * Walk `docker run` options from `words[start]` against the allowlist, up to
+ * the first positional word. Returns `{ index, counts }` (index of that
+ * positional word) or null on any unknown option, a missing or bad value, a
+ * value starting with `-` (Docker would take it as the value; this guard
+ * refuses to guess), or a redirect-marked word inside the option span.
  * @param {Array<{value: string, redirect?: boolean}>} words
  * @param {number} start
- * @param {{flags: Set<string>, cluster: RegExp, values: Map<string, Function>}} grammar
  */
-function parseOptionSpan(words, start, grammar) {
+function parseRunOptions(words, start) {
   const counts = new Map()
   let i = start
   while (i < words.length) {
     const w = words[i]
     if (w.redirect) return null
     if (!w.value.startsWith('-')) return { index: i, counts }
-    if (grammar.flags.has(w.value) || grammar.cluster.test(w.value)) {
+    if (RUN_FLAGS.has(w.value) || RUN_FLAG_CLUSTER_RE.test(w.value)) {
       i++
       continue
     }
     const [name, inline] = splitOption(w.value)
-    const check = grammar.values.get(name)
+    const check = RUN_VALUE_OPTIONS.get(name)
     if (!check) return null
     let value = inline
     if (value === undefined) {
@@ -140,32 +146,24 @@ function parseOptionSpan(words, start, grammar) {
     } else {
       i++
     }
-    if (!check(value)) return null
+    if (value.startsWith('-') || !check(value)) return null
     counts.set(name, (counts.get(name) ?? 0) + 1)
   }
   return null
 }
 
-const RUN_GRAMMAR = { flags: RUN_FLAGS, cluster: RUN_FLAG_CLUSTER_RE, values: RUN_VALUE_OPTIONS }
-const EXEC_GRAMMAR = {
-  flags: EXEC_FLAGS,
-  cluster: EXEC_FLAG_CLUSTER_RE,
-  values: EXEC_VALUE_OPTIONS,
-}
-
-const isDockerHead = (w) => w !== undefined && basenameOf(w.value).toLowerCase() === 'docker'
-
 /**
- * § 2 — a confined `docker run` of the ruflo image. `create` is excluded.
+ * § 2 — a confined `docker run` of the ruflo image. `create` is excluded, and
+ * argv[0] must be exactly `docker` (no path or case variants).
  * @param {Array<{value: string, subs?: string[], redirect?: boolean}>} words
  */
 export function isConfinedRufloRun(words) {
-  if (!isDockerHead(words[0])) return false
+  if (words[0]?.value !== 'docker') return false
   let start
   if (words[1]?.value === 'run') start = 2
   else if (words[1]?.value === 'container' && words[2]?.value === 'run') start = 3
   else return false
-  const parsed = parseOptionSpan(words, start, RUN_GRAMMAR)
+  const parsed = parseRunOptions(words, start)
   if (!parsed) return false
   const { index, counts } = parsed
   // `--network` and `--net` are one setting: exactly one occurrence across
@@ -178,19 +176,8 @@ export function isConfinedRufloRun(words) {
 }
 
 /**
- * § 3a (i) — `docker exec [-i|-t|-e N=V|-w /abs] ruflo-twin-<id> <cmd…>`.
- * @param {Array<{value: string, subs?: string[], redirect?: boolean}>} words
- */
-export function isTwinExec(words) {
-  if (!isDockerHead(words[0]) || words[1]?.value !== 'exec') return false
-  const parsed = parseOptionSpan(words, 2, EXEC_GRAMMAR)
-  if (!parsed) return false
-  if (!TWIN_NAME_RE.test(words[parsed.index].value)) return false
-  return words.slice(parsed.index + 1).some((w) => !w.redirect)
-}
-
-/**
  * § 2 "Wrapper" — the mcp-probe tail (the words after its `--`), or null.
+ * `--out`/`--hold-file` must name a /tmp path: the probe writes them.
  * @param {Array<{value: string, redirect?: boolean}>} words
  */
 export function peelMcpProbe(words) {
@@ -204,28 +191,50 @@ export function peelMcpProbe(words) {
     if (!PROBE_OPTIONS.has(w.value)) return null
     const v = words[i + 1]
     if (v === undefined || v.redirect || v.value === '--') return null
+    if (PROBE_WRITE_OPTIONS.has(w.value) && !isTmpPath(v.value)) return null
     i += 2
   }
   return null
 }
 
-/** Allow when `words` (a full argv) is one of the three tail shapes. */
+/**
+ * Every redirect in the segment is an output redirect to a /tmp path or an
+ * fd duplication (`2>&1`). Input redirects (`<`, `<<<`, `<>`, `<&`) refuse.
+ * @param {Array<{value: string, redirect?: boolean}>} words all word tokens
+ */
+export function redirectsAreSafe(words) {
+  for (let i = 0; i < words.length; i++) {
+    if (!words[i].redirect) continue
+    const m = REDIRECT_RE.exec(words[i].value)
+    if (!m) return false
+    const op = m[2]
+    let target = m[3]
+    if (target === '') {
+      const next = words[i + 1]
+      if (next === undefined || !next.redirect) return false
+      target = next.value
+      i++
+    }
+    if (op.startsWith('<')) return false
+    if (op === '>&' && /^([0-9]+-?|-)$/.test(target)) continue
+    if (!isTmpPath(target)) return false
+  }
+  return true
+}
+
+/** Allow when `words` (the probe tail) is a confined run or the sanctioned exec. */
 function isAllowedTail(words) {
   return (
     isConfinedRufloRun(words) ||
-    isTwinExec(words) ||
     isSanctionedDockerExec(words.filter((w) => !w.redirect).map((w) => w.value))
   )
 }
 
 /**
- * SMI-7338 D-6 (`volume-opts`): a named volume is only a host-free mount if
- * it was created without driver options — `docker volume create -o type=none
- * -o o=bind -o device=/ v` makes `-v v:/host` a host bind. Denies, after
- * `volume create`, any `--opt`/`--driver` (bare or `=`), any short `-o`/`-d`
- * (bare, glued or `=`), and any expanding word (a host value starting with
- * `-` is parsed as an option even when quoted). `--label k=v` and a literal
- * name stay allowed.
+ * D-6 (`volume-opts`): after `volume create`, any `--opt`/`--driver` (bare
+ * or `=`), any short `-o`/`-d` (bare, glued or `=`), or any expanding word
+ * (a host value starting with `-` is parsed as an option even when quoted).
+ * `--label k=v` and a literal name stay allowed.
  * @param {Array<{value: string, subs?: string[]}>} rest words after `create`
  */
 function checkVolumeCreateOptions(rest) {
@@ -239,30 +248,26 @@ function checkVolumeCreateOptions(rest) {
 }
 
 /**
- * § 3a (ii)–(iv): deny arms over one argv of `{value, subs}` words, plus
- * D-6's `volume create` option arm (`checkVolumeCreateOptions`).
+ * § 3 deny arms over one argv of `{value, subs}` words.
  * @param {Array<{value: string, subs?: string[]}>} words
+ * @param {boolean} hasBrace the segment carries a `{`/`}` op token
  */
-function checkTwinDenyArms(words) {
+function checkDockerDenyArms(words, hasBrace) {
   const head = words[0] && basenameOf(words[0].value).toLowerCase()
   if (head !== 'docker' && head !== 'docker-compose') return null
+  if (hasBrace) return denyWith('docker-brace', 'a `{`/`}` brace expression in a docker command')
   const lower = words.map((w) => w.value.toLowerCase())
   for (let i = 1; i < lower.length; i++) {
-    if (head === 'docker' && lower[i] === 'network' && lower[i + 1] === 'connect') {
-      return denyWith('twin-network', 'network connect')
+    const v = lower[i]
+    if (v.includes('volume-opt=') || v.includes('volume-driver=')) {
+      return denyWith('volume-opts', words[i].value)
     }
-    if (head === 'docker' && lower[i] === 'rename') return denyWith('twin-name', 'rename')
-    if (head === 'docker' && lower[i] === 'volume' && lower[i + 1] === 'create') {
+    if (v === '--volume-driver' || v.startsWith('--volume-driver=')) {
+      return denyWith('volume-opts', words[i].value)
+    }
+    if (head === 'docker' && v === 'volume' && lower[i + 1] === 'create') {
       const optsVerdict = checkVolumeCreateOptions(words.slice(i + 2))
       if (optsVerdict) return optsVerdict
-    }
-    let nameTok
-    if (lower[i] === '--name') nameTok = words[i + 1]
-    else if (lower[i].startsWith('--name=')) {
-      nameTok = { value: words[i].value.slice('--name='.length), subs: words[i].subs }
-    }
-    if (nameTok && (/^ruflo-twin-/i.test(nameTok.value) || isExpanding(nameTok))) {
-      return denyWith('twin-name', `--name ${nameTok.value}`)
     }
   }
   return null
@@ -273,29 +278,45 @@ function checkTwinDenyArms(words) {
  * as `isSanctionedDockerExec`'s early return), a deny verdict, or
  * `undefined` (no opinion: continue the existing pipeline).
  * @param {Array<{type: string, value?: string, subs?: string[], redirect?: boolean}>} segmentTokens
+ * @param {Array<{precedingOp: string|null}>} [segments] every segment of the command
+ * @param {number} [segmentIndex] this segment's index into `segments`
  */
-export function checkContainerConfinedStage(segmentTokens) {
+export function checkContainerConfinedStage(segmentTokens, segments = [], segmentIndex = 0) {
   const allWords = segmentTokens.filter((t) => t.type === 'word')
   const words = allWords.filter((t) => !t.redirect)
   if (words.length === 0) return undefined
   const probeTail = peelMcpProbe(allWords)
 
-  // Allow arms: only for a segment that is nothing but plain, unexpanded
-  // words (no brace/paren op, no heredoc, no `$`/backtick/glob/substitution
-  // in any word, redirect targets included — § 2.2).
+  // Allow arms: only a segment of plain, unexpanded words (no op or heredoc
+  // token, no `$`/backtick/glob/substitution in any word — § 2.2), not piped
+  // from or into another command, whose redirects stay under /tmp.
+  const piped =
+    segments[segmentIndex]?.precedingOp === '|' || segments[segmentIndex + 1]?.precedingOp === '|'
   const plain =
-    segmentTokens.every((t) => t.type === 'word') && !allWords.some((t) => isExpanding(t))
-  if (plain && (isConfinedRufloRun(allWords) || isTwinExec(allWords))) return null
+    !piped &&
+    segmentTokens.every((t) => t.type === 'word') &&
+    !allWords.some((t) => isExpanding(t)) &&
+    redirectsAreSafe(allWords)
+  if (plain && isConfinedRufloRun(allWords)) return null
   if (plain && probeTail && isAllowedTail(probeTail)) return null
 
-  const rawDeny = checkTwinDenyArms(words)
+  const hasBrace = segmentTokens.some(
+    (t) => t.type === 'op' && (t.value === '{' || t.value === '}')
+  )
+  const rawDeny = checkDockerDenyArms(words, hasBrace)
   if (rawDeny) return rawDeny
   const { argv } = normalizeWrappersWithExec(words.map((w) => w.value))
-  const normalizedDeny = checkTwinDenyArms(argv.map((value) => ({ value, subs: [] })))
+  const normalizedDeny = checkDockerDenyArms(
+    argv.map((value) => ({ value, subs: [] })),
+    hasBrace
+  )
   if (normalizedDeny) return normalizedDeny
-  if (probeTail) {
-    const tailDeny = checkTwinDenyArms(probeTail.filter((w) => !w.redirect))
-    if (tailDeny) return tailDeny
+  if (PROBE_PATHS.has(words[1]?.value ?? '')) {
+    for (let j = 2; j < words.length; j++) {
+      if (words[j].value !== '--') continue
+      const tailDeny = checkDockerDenyArms(words.slice(j + 1), hasBrace)
+      if (tailDeny) return tailDeny
+    }
   }
   return undefined
 }
