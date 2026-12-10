@@ -7,14 +7,13 @@
 # real concurrent RPC calls, rather than relying on the migration's own
 # single-threaded smoke DO blocks or mocked edge-function unit tests.
 #
-# Fork/Dependabot PRs (no GIT_CRYPT_KEY secret): supabase/migrations/** is
-# git-crypt encrypted, so every step from unlock onward is gated on key
-# availability -- a fork PR skips with an explicit ::notice::, not a hard
-# failure (plan-review finding: gating only the unlock step is insufficient,
-# since `supabase start` would still try to apply the still-encrypted
-# migration files and fail outright). Mirrors ci.yml's own fork-PR pattern
-# (SMI-2159), extended from "skip one step" to "skip the whole
-# migration-dependent tail".
+# Lane (SMI-7306 / ADR-186): supabase/migrations/** is git-crypt encrypted, so
+# the whole migration-dependent tail runs only when the lane decision is
+# `run`. A fork or Dependabot PR without the key declares the lock (`ack`) and
+# skips with an explicit ::notice::; gating only the unlock step is not
+# enough, since `supabase start` would still try to apply the encrypted
+# migrations (SMI-6093 plan review). A trusted lane without the key fails at
+# "Decide git-crypt lane" instead of skipping.
 #
 # Leaner supabase start: only Postgres, GoTrue/Auth, and PostgREST (routed
 # through Kong) are needed -- Storage/Realtime/imgproxy/Studio/Mailpit/Edge
@@ -40,6 +39,9 @@ on:
       - 'package.json'
       - 'package-lock.json'
       - '.github/actions/unlock-git-crypt/**'
+      - '.github/actions/declare-git-crypt-lane*/**'
+      - 'scripts/ci/declare-git-crypt-lane.sh'
+      - 'scripts/ci/git-crypt-tree-state.mjs'
       - '.github/workflows/grant-reactivate-concurrency.yml'
   push:
     branches: [main]
@@ -50,6 +52,9 @@ on:
       - 'package.json'
       - 'package-lock.json'
       - '.github/actions/unlock-git-crypt/**'
+      - '.github/actions/declare-git-crypt-lane*/**'
+      - 'scripts/ci/declare-git-crypt-lane.sh'
+      - 'scripts/ci/git-crypt-tree-state.mjs'
       - '.github/workflows/grant-reactivate-concurrency.yml'
 
 concurrency:
@@ -67,32 +72,31 @@ jobs:
     name: Concurrency test (local Supabase)
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    env:
-      GIT_CRYPT_KEY: ${{ secrets.GIT_CRYPT_KEY }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
 
+      # SMI-7306 / ADR-186: classify the lane from event data and unlock or
+      # acknowledge the lock; a trusted lane without the key fails here.
+      - name: Declare git-crypt lane
+        id: lane
+        uses: ./.github/actions/declare-git-crypt-lane-inline
+        with:
+          git-crypt-key: ${{ secrets.GIT_CRYPT_KEY }}
+
       - name: Setup Node.js
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: ${{ env.NODE_VERSION }}
 
-      # SMI-2159 pattern (ci.yml): fork PRs do not receive secrets.GIT_CRYPT_KEY.
-      - name: Unlock git-crypt
-        if: ${{ env.GIT_CRYPT_KEY != '' }}
-        uses: ./.github/actions/unlock-git-crypt
-        with:
-          git-crypt-key: ${{ secrets.GIT_CRYPT_KEY }}
-
       - name: Install root dependencies
-        if: ${{ env.GIT_CRYPT_KEY != '' }}
+        if: ${{ steps.lane.outputs.decision == 'run' }}
         run: npm ci
 
       - name: Resolve Supabase CLI pin
-        if: ${{ env.GIT_CRYPT_KEY != '' }}
+        if: ${{ steps.lane.outputs.decision == 'run' }}
         id: supabase-pin
         run: |
           PIN=$(node -p "require('./package.json').devDependencies.supabase")
@@ -103,13 +107,13 @@ jobs:
           printf 'version=%s\n' "$PIN" >> "$GITHUB_OUTPUT"
 
       - name: Install Supabase CLI
-        if: ${{ env.GIT_CRYPT_KEY != '' }}
+        if: ${{ steps.lane.outputs.decision == 'run' }}
         uses: supabase/setup-cli@689adcfb80d947100a1eab127289b97d1fb07b13 # v3.2.0
         with:
           version: ${{ steps.supabase-pin.outputs.version }}
 
       - name: Verify installed Supabase CLI matches the pin
-        if: ${{ env.GIT_CRYPT_KEY != '' }}
+        if: ${{ steps.lane.outputs.decision == 'run' }}
         run: |
           ACTUAL=$(supabase --version | tr -d '[:space:]')
           EXPECTED="${{ steps.supabase-pin.outputs.version }}"
@@ -120,12 +124,12 @@ jobs:
           fi
 
       - name: Start local Supabase (leaner service set)
-        if: ${{ env.GIT_CRYPT_KEY != '' }}
+        if: ${{ steps.lane.outputs.decision == 'run' }}
         run: |
           supabase start -x storage-api,realtime,imgproxy,mailpit,studio,edge-runtime,logflare,vector,postgres-meta,supavisor
 
       - name: Capture service-role key
-        if: ${{ env.GIT_CRYPT_KEY != '' }}
+        if: ${{ steps.lane.outputs.decision == 'run' }}
         run: |
           KEY=$(supabase status -o json | jq -er '.SERVICE_ROLE_KEY')
           echo "::add-mask::$KEY"
@@ -136,13 +140,13 @@ jobs:
           } >> "$GITHUB_ENV"
 
       - name: Run concurrency test
-        if: ${{ env.GIT_CRYPT_KEY != '' }}
+        if: ${{ steps.lane.outputs.decision == 'run' }}
         run: npx vitest run tests/integration/grant-reactivate-concurrency.test.ts
 
-      - name: Skip summary (no git-crypt key)
-        if: ${{ env.GIT_CRYPT_KEY == '' }}
+      - name: Skip summary (lane acknowledged locked)
+        if: ${{ steps.lane.outputs.decision == 'ack' }}
         run: |
-          echo "::notice::Live-DB coverage skipped -- no GIT_CRYPT_KEY secret available (fork/Dependabot PR). supabase/migrations/** stays encrypted for this run, so the concurrency test cannot execute. This is expected and not a failure."
+          echo "::notice::Live-DB coverage skipped -- the git-crypt lane is acknowledged locked (fork or Dependabot PR without the key; see Declare git-crypt lane). supabase/migrations/** stays encrypted for this run, so the concurrency test cannot execute."
 
       - name: Stop local Supabase
         if: always()

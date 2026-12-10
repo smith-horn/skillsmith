@@ -260,13 +260,11 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      # SMI-3606: Decrypt enterprise source + supabase functions for Docker build context
-      # SMI-4770: composite action implements install-first-then-update for git-crypt.
-      - name: Unlock git-crypt
-        if: ${{ env.GIT_CRYPT_KEY != '' }}
-        env:
-          GIT_CRYPT_KEY: ${{ secrets.GIT_CRYPT_KEY }}
-        uses: ./.github/actions/unlock-git-crypt
+      # SMI-7306 / ADR-186: classify the lane from event data and unlock or
+      # acknowledge the lock; a trusted lane without the key fails here.
+      - name: Declare git-crypt lane
+        id: lane
+        uses: ./.github/actions/declare-git-crypt-lane-inline
         with:
           git-crypt-key: ${{ secrets.GIT_CRYPT_KEY }}
 
@@ -356,13 +354,11 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      # SMI-3606: Decrypt enterprise source for build/test/typecheck/lint
-      # SMI-4770: composite action implements install-first-then-update for git-crypt.
-      - name: Unlock git-crypt
-        if: ${{ env.GIT_CRYPT_KEY != '' }}
-        env:
-          GIT_CRYPT_KEY: ${{ secrets.GIT_CRYPT_KEY }}
-        uses: ./.github/actions/unlock-git-crypt
+      # SMI-7306 / ADR-186: classify the lane from event data and unlock or
+      # acknowledge the lock; a trusted lane without the key fails here.
+      - name: Declare git-crypt lane
+        id: lane
+        uses: ./.github/actions/declare-git-crypt-lane-inline
         with:
           git-crypt-key: ${{ secrets.GIT_CRYPT_KEY }}
 
@@ -506,13 +502,11 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      # SMI-3606: Decrypt for workspace build resolution
-      # SMI-4770: composite action implements install-first-then-update for git-crypt.
-      - name: Unlock git-crypt
-        if: ${{ env.GIT_CRYPT_KEY != '' }}
-        env:
-          GIT_CRYPT_KEY: ${{ secrets.GIT_CRYPT_KEY }}
-        uses: ./.github/actions/unlock-git-crypt
+      # SMI-7306 / ADR-186: classify the lane from event data and unlock or
+      # acknowledge the lock; a trusted lane without the key fails here.
+      - name: Declare git-crypt lane
+        id: lane
+        uses: ./.github/actions/declare-git-crypt-lane-inline
         with:
           git-crypt-key: ${{ secrets.GIT_CRYPT_KEY }}
 
@@ -636,13 +630,11 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      # SMI-3606: Decrypt for workspace build resolution
-      # SMI-4770: composite action implements install-first-then-update for git-crypt.
-      - name: Unlock git-crypt
-        if: ${{ env.GIT_CRYPT_KEY != '' }}
-        env:
-          GIT_CRYPT_KEY: ${{ secrets.GIT_CRYPT_KEY }}
-        uses: ./.github/actions/unlock-git-crypt
+      # SMI-7306 / ADR-186: classify the lane from event data and unlock or
+      # acknowledge the lock; a trusted lane without the key fails here.
+      - name: Declare git-crypt lane
+        id: lane
+        uses: ./.github/actions/declare-git-crypt-lane-inline
         with:
           git-crypt-key: ${{ secrets.GIT_CRYPT_KEY }}
 
@@ -836,13 +828,11 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      # SMI-3606: Decrypt for workspace build resolution
-      # SMI-4770: composite action implements install-first-then-update for git-crypt.
-      - name: Unlock git-crypt
-        if: ${{ env.GIT_CRYPT_KEY != '' }}
-        env:
-          GIT_CRYPT_KEY: ${{ secrets.GIT_CRYPT_KEY }}
-        uses: ./.github/actions/unlock-git-crypt
+      # SMI-7306 / ADR-186: classify the lane from event data and unlock or
+      # acknowledge the lock; a trusted lane without the key fails here.
+      - name: Declare git-crypt lane
+        id: lane
+        uses: ./.github/actions/declare-git-crypt-lane-inline
         with:
           git-crypt-key: ${{ secrets.GIT_CRYPT_KEY }}
 
@@ -1095,13 +1085,11 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      # SMI-3606: Decrypt enterprise source for build + publish
-      # SMI-4770: composite action implements install-first-then-update for git-crypt.
-      - name: Unlock git-crypt
-        if: ${{ env.GIT_CRYPT_KEY != '' }}
-        env:
-          GIT_CRYPT_KEY: ${{ secrets.GIT_CRYPT_KEY }}
-        uses: ./.github/actions/unlock-git-crypt
+      # SMI-7306 / ADR-186: classify the lane from event data and unlock or
+      # acknowledge the lock; a trusted lane without the key fails here.
+      - name: Declare git-crypt lane
+        id: lane
+        uses: ./.github/actions/declare-git-crypt-lane-inline
         with:
           git-crypt-key: ${{ secrets.GIT_CRYPT_KEY }}
 

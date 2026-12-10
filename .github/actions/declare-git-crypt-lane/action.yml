@@ -17,6 +17,11 @@ inputs:
     description: needs.detect-changes.outputs.encrypted_touched
     required: true
 
+outputs:
+  decision:
+    description: run or ack (SMI-7306). Absent when the decide step failed.
+    value: ${{ steps.decide.outputs.decision }}
+
 runs:
   using: composite
   steps:

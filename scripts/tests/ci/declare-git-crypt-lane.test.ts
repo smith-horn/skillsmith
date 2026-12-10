@@ -29,6 +29,11 @@ const TABLE: Array<[string, string, boolean, Decision]> = [
   ['trusted-pr', 'false', true, 'run'],
   ['trusted-pr', 'true', false, 'fail'],
   ['trusted-pr', 'false', false, 'fail'],
+  // SMI-7306: workflow_dispatch and release (write access only).
+  ['trusted-manual', 'true', true, 'run'],
+  ['trusted-manual', 'false', true, 'run'],
+  ['trusted-manual', 'true', false, 'fail'],
+  ['trusted-manual', 'false', false, 'fail'],
   ['exempt-fork', 'true', true, 'run'],
   ['exempt-fork', 'false', true, 'run'],
   ['exempt-fork', 'false', false, 'ack'],
@@ -44,6 +49,7 @@ const INVALID: Array<[string, string]> = [
   ['', 'false'],
   ['unclassified', 'false'],
   ['Trusted-PR', 'false'],
+  ['Trusted-Manual', 'false'],
   ['exempt-dependabot ', 'false'],
   ['exempt-fork', ''],
   ['exempt-fork', 'TRUE'],
@@ -93,6 +99,7 @@ describe('declare-git-crypt-lane.sh decide', () => {
 
   it('names an infrastructure fault for a trusted lane with no key', () => {
     expect(decide('trusted-pr', 'false', false).stderr).toContain('infrastructure fault')
+    expect(decide('trusted-manual', 'false', false).stderr).toContain('infrastructure fault')
   })
 })
 
@@ -176,6 +183,19 @@ describe('declare-git-crypt-lane.sh classify', () => {
     ['push to main', { EVENT_NAME: 'push', REF: 'refs/heads/main' }, 'trusted-main'],
     ['push elsewhere', { EVENT_NAME: 'push', REF: 'refs/heads/other' }, 'unclassified'],
     ['schedule', { EVENT_NAME: 'schedule' }, 'unclassified'],
+    // SMI-7306: manual and release runs are trusted on any ref.
+    [
+      'dispatch on main',
+      { EVENT_NAME: 'workflow_dispatch', REF: 'refs/heads/main' },
+      'trusted-manual',
+    ],
+    [
+      'dispatch on a branch',
+      { EVENT_NAME: 'workflow_dispatch', REF: 'refs/heads/x' },
+      'trusted-manual',
+    ],
+    ['release', { EVENT_NAME: 'release', REF: 'refs/tags/v1.0.0' }, 'trusted-manual'],
+    ['Release (wrong case)', { EVENT_NAME: 'Release' }, 'unclassified'],
     ['empty event', { EVENT_NAME: '' }, 'unclassified'],
     [
       'fork PR',

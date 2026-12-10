@@ -1,0 +1,65 @@
+name: Declare git-crypt lane (inline)
+description: >-
+  SMI-7306 / ADR-186. For a workflow with no detection job: classify the lane
+  from event data and find whether the PR touches an encrypted path, inside the
+  job that needs the tree, then run the declare action. Any failure fails this
+  job at a named step; there is no producer job whose failure could skip it.
+
+inputs:
+  git-crypt-key:
+    description: Base64-encoded git-crypt key. Empty on lanes that receive no secrets.
+    required: false
+    default: ''
+
+outputs:
+  decision:
+    description: run or ack, from the declare action.
+    value: ${{ steps.declare.outputs.decision }}
+
+runs:
+  using: composite
+  steps:
+    # No fallback: if the classifier cannot run, this job fails here.
+    - name: Classify git-crypt lane
+      id: classify
+      shell: bash
+      env:
+        EVENT_NAME: ${{ github.event_name }}
+        REF: ${{ github.ref }}
+        HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+        THIS_REPO: ${{ github.repository }}
+        PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+      run: bash scripts/ci/declare-git-crypt-lane.sh classify
+
+    # Git mode (token ''): diffs the event's base SHA against this run's
+    # checked-out merge commit, which every job of the run shares. The API mode
+    # would list the PR's files as they are when each job starts.
+    - name: Filter encrypted paths
+      id: filter
+      if: ${{ github.event_name == 'pull_request' }}
+      uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4
+      with:
+        token: ''
+        base: ${{ github.event.pull_request.base.sha }}
+        filters: |
+          encrypted_touched:
+            - 'supabase/functions/**'
+            - 'supabase/migrations/**'
+            - '**/.gitattributes'
+            - '.git-crypt/**'
+
+    # decide reads encrypted_touched only for exempt-dependabot, which only
+    # pull_request produces.
+    - name: Default encrypted paths
+      id: default
+      if: ${{ github.event_name != 'pull_request' }}
+      shell: bash
+      run: echo "encrypted_touched=false" >> "$GITHUB_OUTPUT"
+
+    - name: Declare git-crypt lane
+      id: declare
+      uses: ./.github/actions/declare-git-crypt-lane
+      with:
+        git-crypt-key: ${{ inputs.git-crypt-key }}
+        lane-class: ${{ steps.classify.outputs.lane_class }}
+        encrypted-touched: ${{ steps.filter.outputs.encrypted_touched || steps.default.outputs.encrypted_touched }}
