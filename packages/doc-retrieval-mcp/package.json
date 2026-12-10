@@ -25,7 +25,7 @@
     "@skillsmith/core": "^0.15.0",
     "better-sqlite3": "11.10.0",
     "glob": "14.0.6",
-    "minimatch": "11.0.10",
+    "minimatch": "11.0.11",
     "zod": "4.6.7"
   },
   "devDependencies": {
