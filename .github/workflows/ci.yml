@@ -1510,6 +1510,9 @@ jobs:
           lane-class: ${{ needs.detect-changes.outputs.lane_class }}
           encrypted-touched: ${{ needs.detect-changes.outputs.encrypted_touched }}
 
+      - name: SMI-7316 evidence - record job start (TEMPORARY)
+        run: echo "SMI7316_T0=$(date +%s)" >> "$GITHUB_ENV"
+
       - name: Download Docker image
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         id: download-docker
@@ -1626,6 +1629,14 @@ jobs:
           fail_ci_if_error: false
           token: ${{ secrets.CODECOV_TOKEN }}
 
+      - name: SMI-7316 evidence - run past the old 10-minute limit (TEMPORARY)
+        run: |
+          now=$(date +%s)
+          wait_s=$(( SMI7316_T0 + 10 * 60 + 30 - now ))
+          echo "elapsed $(( now - SMI7316_T0 ))s; sleeping ${wait_s}s to pass the old limit by 30s"
+          if [ "$wait_s" -gt 0 ]; then sleep "$wait_s"; fi
+          echo "done at elapsed $(( $(date +%s) - SMI7316_T0 ))s"
+
   # Run root-level tests (scripts/tests, supabase/functions) when affected
   # These tests don't belong to any package but need to run
   test-root:
@@ -1654,6 +1665,9 @@ jobs:
 
       # Note: No npm ci fallback for test-root - these tests require Docker environment
       # for consistent behavior with root-level scripts and supabase functions
+      - name: SMI-7316 evidence - record job start (TEMPORARY)
+        run: echo "SMI7316_T0=$(date +%s)" >> "$GITHUB_ENV"
+
       - name: Download Docker image
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
@@ -1711,6 +1725,14 @@ jobs:
             skillsmith-ci:${{ github.sha }} \
             npx vitest run scripts/tests supabase/functions --passWithNoTests
 
+      - name: SMI-7316 evidence - run past the old 15-minute limit (TEMPORARY)
+        run: |
+          now=$(date +%s)
+          wait_s=$(( SMI7316_T0 + 15 * 60 + 30 - now ))
+          echo "elapsed $(( now - SMI7316_T0 ))s; sleeping ${wait_s}s to pass the old limit by 30s"
+          if [ "$wait_s" -gt 0 ]; then sleep "$wait_s"; fi
+          echo "done at elapsed $(( $(date +%s) - SMI7316_T0 ))s"
+
   # SMI-4652: parallel job covering colocated `packages/*/src/**/*.test.ts`
   # tests that were silently skipped by the original `Test (root)` positional
   # globs. SMI-4549, SMI-4640, and the 2026-05-02 install.test.ts hotfix
@@ -1742,6 +1764,9 @@ jobs:
           git-crypt-key: ${{ secrets.GIT_CRYPT_KEY }}
           lane-class: ${{ needs.detect-changes.outputs.lane_class }}
           encrypted-touched: ${{ needs.detect-changes.outputs.encrypted_touched }}
+
+      - name: SMI-7316 evidence - record job start (TEMPORARY)
+        run: echo "SMI7316_T0=$(date +%s)" >> "$GITHUB_ENV"
 
       - name: Download Docker image
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
@@ -1841,6 +1866,14 @@ jobs:
           fi
           exit 0
 
+      - name: SMI-7316 evidence - run past the old 15-minute limit (TEMPORARY)
+        run: |
+          now=$(date +%s)
+          wait_s=$(( SMI7316_T0 + 15 * 60 + 30 - now ))
+          echo "elapsed $(( now - SMI7316_T0 ))s; sleeping ${wait_s}s to pass the old limit by 30s"
+          if [ "$wait_s" -gt 0 ]; then sleep "$wait_s"; fi
+          echo "done at elapsed $(( $(date +%s) - SMI7316_T0 ))s"
+
   # SMI-5262: gate the mcp-server integration suite (packages/mcp-server/tests/
   # integration/**) so it cannot silently rot again (the whole suite previously ran
   # in NO CI job — `packages/mcp-server/vitest.config.ts` excludes tests/integration).
@@ -1879,6 +1912,9 @@ jobs:
           git-crypt-key: ${{ secrets.GIT_CRYPT_KEY }}
           lane-class: ${{ needs.detect-changes.outputs.lane_class }}
           encrypted-touched: ${{ needs.detect-changes.outputs.encrypted_touched }}
+
+      - name: SMI-7316 evidence - record job start (TEMPORARY)
+        run: echo "SMI7316_T0=$(date +%s)" >> "$GITHUB_ENV"
 
       - name: Download Docker image
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
@@ -1940,6 +1976,14 @@ jobs:
             echo ""
             echo "SMI-6343: this is the only job that runs packages/mcp-server/tests/integration/*.integration.test.ts, including the two files whose unmocked manifest path leaked fixture rows into a real user's ~/.skillsmith/manifest.json. It must stay required — a regression here has no other gate."
           } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: SMI-7316 evidence - run past the old 15-minute limit (TEMPORARY)
+        run: |
+          now=$(date +%s)
+          wait_s=$(( SMI7316_T0 + 15 * 60 + 30 - now ))
+          echo "elapsed $(( now - SMI7316_T0 ))s; sleeping ${wait_s}s to pass the old limit by 30s"
+          if [ "$wait_s" -gt 0 ]; then sleep "$wait_s"; fi
+          echo "done at elapsed $(( $(date +%s) - SMI7316_T0 ))s"
 
   # Security audit always runs regardless of change classification.
   # Rationale: Security vulnerabilities can be introduced by any change type,
@@ -2080,6 +2124,9 @@ jobs:
 
       # Note: No npm ci fallback for website-build - Astro build requires consistent
       # Node environment provided by Docker
+      - name: SMI-7316 evidence - record job start (TEMPORARY)
+        run: echo "SMI7316_T0=$(date +%s)" >> "$GITHUB_ENV"
+
       - name: Download Docker image
         if: steps.changes.outputs.website == 'true'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
@@ -2183,6 +2230,14 @@ jobs:
           else
             echo "Build Failed - dist/ directory not created" >> $GITHUB_STEP_SUMMARY
           fi
+
+      - name: SMI-7316 evidence - run past the old 10-minute limit (TEMPORARY)
+        run: |
+          now=$(date +%s)
+          wait_s=$(( SMI7316_T0 + 10 * 60 + 30 - now ))
+          echo "elapsed $(( now - SMI7316_T0 ))s; sleeping ${wait_s}s to pass the old limit by 30s"
+          if [ "$wait_s" -gt 0 ]; then sleep "$wait_s"; fi
+          echo "done at elapsed $(( $(date +%s) - SMI7316_T0 ))s"
 
   build:
     name: Build

@@ -1,3 +1,4 @@
+// SMI-7316 TEMPORARY: marks every package affected so the evidence run executes the full test matrix. Reverted before merge.
 import { defineConfig } from 'vitest/config'
 import { sharedTestConfig, coverageDefaults, coverageThresholds } from './vitest.preset'
 import { encryptedTestExcludes } from './vitest.git-crypt-excludes'
