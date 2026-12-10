@@ -11,7 +11,9 @@ All notable changes to `@skillsmith/mcp-server` are documented here.
   `client_error` or `unknown`) and a `suggestion` that names the cause and the fix instead of
   blaming the query, even when the page has results. A search with a `category` filter now
   returns an error when the registry call fails, because the local database can't answer a
-  category filter; in offline mode it still answers locally.
+  category filter; in offline mode it still answers locally, and an empty page says the local
+  database matches categories on tags only. The tool description now points agents at `source`
+  as well as `suggestion`.
 
 - **Added**: SMI-7334 -- `search` accepts `category: "science"`. The registry now matches the
   category filter ignoring case, surrounding whitespace, `/` versus `-`, and one trailing `s`,

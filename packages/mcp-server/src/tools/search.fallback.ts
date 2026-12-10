@@ -20,9 +20,10 @@ import {
  * - SkillsmithError carries `code` (quota and invalid-response cases).
  * - The client's timeout is an `AbortError`.
  * - Node's fetch reports a network failure as `TypeError: fetch failed` (refused
- *   connection and DNS failure both, measured on Node 22; only DNS sets
- *   `cause.code`). Any other TypeError is a bug in the code around the call,
- *   not a network problem, so it stays `unknown`.
+ *   connection and DNS failure both, measured on Node 22 against a local
+ *   closed port and an unresolvable host; in that probe only the DNS failure
+ *   set `cause.code`). Any other TypeError is a bug, not a network problem,
+ *   so it stays `unknown`.
  */
 const NETWORK_CAUSE_CODES = new Set([
   'ECONNREFUSED',
@@ -57,6 +58,9 @@ export function classifySearchApiError(error: unknown): SearchApiErrorClass {
     if (status >= 400) return 'client_error'
   }
 
+  // A body that isn't JSON (a captive portal or proxy answering 200 with HTML)
+  // reaches here as the SyntaxError from response.json().
+  if (e.name === 'SyntaxError') return 'invalid_response'
   if (e.name === 'AbortError') return 'network'
   if (e.name === 'TypeError' && e.message === 'fetch failed') return 'network'
   if (typeof e.cause?.code === 'string' && NETWORK_CAUSE_CODES.has(e.cause.code)) return 'network'
@@ -65,8 +69,9 @@ export function classifySearchApiError(error: unknown): SearchApiErrorClass {
 
 const CAUSE_TEXT: Record<SearchApiErrorClass, string> = {
   unauthorized:
-    "the registry rejected this client's credentials (HTTP 401/403). Run `skillsmith login` " +
-    '(or set SKILLSMITH_API_KEY), then restart or reconnect the Skillsmith MCP server.',
+    "the registry rejected this client's credentials (HTTP 401/403). If SKILLSMITH_API_KEY " +
+    'is set, fix or unset it (it takes precedence over a login); otherwise run ' +
+    '`skillsmith login`. Then restart or reconnect the Skillsmith MCP server.',
   rate_limited: 'the registry rate-limited this client (HTTP 429). Wait a minute and retry.',
   quota_exceeded:
     "this account's monthly API quota is used up. See https://skillsmith.app/pricing, or retry after the quota resets.",
@@ -102,15 +107,28 @@ export function buildFallbackSuggestion(
 }
 
 /**
- * Lead-in for an empty offline-mode page, where the API was never called. The
- * caller appends the usual empty-result guidance after it.
+ * Suggestion for an empty offline-mode page, where the API was never called.
+ * With a category filter it explains that the local DB can't answer one, and
+ * keeps the keyword hint only when there is a query for it to be about.
  */
-export function buildOfflineSuggestion(): string {
-  return (
+export function buildOfflineEmptySuggestion(context: {
+  category?: string
+  hasQuery: boolean
+  keywordHint: string
+}): string {
+  const lines = [
     'Offline mode is on (SKILLSMITH_OFFLINE_MODE or the offlineMode setting), so only the ' +
-    'local database was searched. It is a partial copy and may be missing skills the ' +
-    'registry has; turn offline mode off to search the registry.'
-  )
+      'local database was searched. It is a partial copy and may be missing skills the ' +
+      'registry has; turn offline mode off to search the registry.',
+  ]
+  if (context.category) {
+    lines.push(
+      `The local database matches category "${context.category}" on tags only, so an empty ` +
+        'result does not mean the registry has no skills in it.'
+    )
+  }
+  if (context.hasQuery || !context.category) lines.push(context.keywordHint)
+  return lines.join(' ')
 }
 
 /**
@@ -130,6 +148,9 @@ export function categoryUnavailableError(
       `the local database, so no results were returned for category "${category}". ` +
       `Cause: ${CAUSE_TEXT[errorClass]}`,
     {
+      // Without this, SkillsmithError fills in the generic SEARCH_INDEX_UNAVAILABLE
+      // hint ("the index is being updated, try again"), contradicting the message.
+      suggestion: CAUSE_TEXT[errorClass],
       details: { errorClass, category },
       ...(cause instanceof Error && { cause }),
     }

@@ -38,7 +38,7 @@ import {
 import {
   classifySearchApiError,
   buildFallbackSuggestion,
-  buildOfflineSuggestion,
+  buildOfflineEmptySuggestion,
   categoryUnavailableError,
 } from './search.fallback.js'
 // SMI-5929: DEFAULT_SEARCH_LIMIT/MIN_SEARCH_LIMIT/MAX_SEARCH_LIMIT moved with
@@ -211,11 +211,15 @@ async function executeSearchImpl(
 
   // SMI-1183: Try API first, fall back to local DB
   if (!context.apiClient.isOffline()) {
+    // SMI-7337: the try guards ONLY the registry call. Code after it runs on
+    // a successful registry answer, so a throw there is a bug, not a registry
+    // failure, and must surface as an error rather than as a marked fallback.
+    let apiResponse: Awaited<ReturnType<typeof context.apiClient.search>> | undefined
     try {
       // SMI-5929: forward wanted compat slugs so the edge fn can rank+widen
       // its DB fetch BEFORE its own LIMIT/OFFSET (see sortByCompatRank doc).
       const wantedCompat = [...compatibilityWantedSlugs(filters.compatibleWith)]
-      const apiResponse = await context.apiClient.search({
+      apiResponse = await context.apiClient.search({
         query: hasQuery ? input.query!.trim() : '',
         limit,
         offset: 0,
@@ -224,7 +228,24 @@ async function executeSearchImpl(
         category: filters.category,
         compatibility: wantedCompat.length > 0 ? wantedCompat : undefined,
       })
+    } catch (error) {
+      // SMI-7337: classify, then fail loudly for a category filter (the local
+      // DB can't answer it) or fall through to a MARKED local answer.
+      fallbackErrorClass = classifySearchApiError(error)
+      if (filters.category) {
+        console.warn(
+          `[skillsmith] API search failed (${fallbackErrorClass}); a category filter can't use the local database, returning an error:`,
+          (error as Error).message
+        )
+        throw categoryUnavailableError(fallbackErrorClass, filters.category, error)
+      }
+      console.warn(
+        `[skillsmith] API search failed (${fallbackErrorClass}), using local database:`,
+        (error as Error).message
+      )
+    }
 
+    if (apiResponse) {
       const searchEnd = performance.now()
 
       // SMI-5563: API row → SkillSearchResult (mapApiSkillToSearchResult, search.helpers.ts).
@@ -314,17 +335,6 @@ async function executeSearchImpl(
       }
 
       return response
-    } catch (error) {
-      // SMI-7337: classify, then fail loudly for a category filter (the local
-      // DB can't answer it) or fall through to a MARKED local answer.
-      fallbackErrorClass = classifySearchApiError(error)
-      console.warn(
-        `[skillsmith] API search failed (${fallbackErrorClass}), using local database:`,
-        (error as Error).message
-      )
-      if (filters.category) {
-        throw categoryUnavailableError(fallbackErrorClass, filters.category, error)
-      }
     }
   }
 
@@ -399,7 +409,11 @@ async function executeSearchImpl(
       ? buildFallbackSuggestion(fallbackErrorClass, { discoveryOnlyHidden })
       : pageResults.length
         ? undefined
-        : `${buildOfflineSuggestion()} ${buildEmptySearchSuggestion({ discoveryOnlyHidden })}`,
+        : buildOfflineEmptySuggestion({
+            category: filters.category,
+            hasQuery: Boolean(hasQuery),
+            keywordHint: buildEmptySearchSuggestion({ discoveryOnlyHidden }),
+          }),
     source: fallbackErrorClass ? 'local-fallback' : 'local-offline',
     ...(fallbackErrorClass && { errorClass: fallbackErrorClass }),
     timing: {

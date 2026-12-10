@@ -16,6 +16,7 @@ import { executeSearch } from '../tools/search.js'
 import { classifySearchApiError } from '../tools/search.fallback.js'
 import { createSeededTestContext, disposeTestContext, type ToolContext } from './test-utils.js'
 import * as LocalSkillSearchModule from '../tools/LocalSkillSearch.js'
+import * as SearchHelpersModule from '../tools/search.helpers.js'
 
 /** Prod's response to a bad device-login JWT once the per-IP trial is used up. */
 const PROD_BAD_JWT_401 = {
@@ -101,6 +102,8 @@ describe('SMI-7337: search marks a local answer and names the cause', () => {
     expect(result.results.length).toBeGreaterThan(0)
     expect(result.suggestion).toContain('Registry search failed')
     expect(result.suggestion).toContain('skillsmith login')
+    // A bad SKILLSMITH_API_KEY outranks a login, so the advice must cover it.
+    expect(result.suggestion).toContain('fix or unset it')
     expect(result.suggestion).not.toContain('keyword-based')
     expect(warn).toHaveBeenCalledWith(
       expect.stringContaining('(unauthorized)'),
@@ -160,6 +163,56 @@ describe('SMI-7337: search marks a local answer and names the cause', () => {
     expect(result.suggestion).not.toContain('single-topic query')
   })
 
+  it('a 200 whose body is not JSON (captive portal) is marked invalid_response', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => new Response('<html>Sign in to the Wi-Fi</html>', { status: 200 }))
+    )
+    const result = await executeSearch({ query: 'commit' }, contextWith())
+
+    expect(result.source).toBe('local-fallback')
+    expect(result.errorClass).toBe('invalid_response')
+  })
+
+  it('a throw AFTER a successful registry answer is an error, not a marked fallback', async () => {
+    vi.stubGlobal('fetch', respond(200, { data: [registryRow], meta: { total: 1 } }))
+    vi.spyOn(SearchHelpersModule, 'mapApiSkillToSearchResult').mockImplementation(() => {
+      throw new TypeError('mapping bug')
+    })
+
+    await expect(executeSearch({ query: 'commit' }, contextWith())).rejects.toThrow('mapping bug')
+    // With a category filter it must not be reported as a registry failure either.
+    await expect(
+      executeSearch({ query: 'commit', category: 'ai-ml' }, contextWith())
+    ).rejects.toThrow('mapping bug')
+  })
+
+  it('a fallback page reports discovery-only rows it hid', async () => {
+    vi.stubGlobal('fetch', respond(503, { error: 'unavailable' }))
+    const ctx = contextWith()
+    const discoveryOnly = {
+      skill: {
+        id: 'someone/discovery-only',
+        name: 'discovery-only',
+        description: 'No repository, so not installable',
+        author: 'someone',
+        tags: ['commit'],
+        trustTier: 'community',
+        qualityScore: 0.5,
+        repoUrl: null,
+      },
+    }
+    vi.spyOn(ctx.searchService, 'search').mockReturnValue({
+      items: [discoveryOnly],
+      total: 1,
+    } as never)
+    const result = await executeSearch({ query: 'commit' }, ctx)
+
+    expect(result.source).toBe('local-fallback')
+    expect(result.discoveryOnlyHidden).toBe(1)
+    expect(result.suggestion).toContain('1 discovery-only result(s)')
+  })
+
   it('offline mode: source "local-offline", no errorClass, API never called', async () => {
     const fetchStub = respond(200, { data: [registryRow], meta: { total: 1 } })
     vi.stubGlobal('fetch', fetchStub)
@@ -180,12 +233,24 @@ describe('SMI-7337: search marks a local answer and names the cause', () => {
     expect(result.source).toBe('local-offline')
     expect(result.suggestion).toContain('Offline mode is on')
   })
+
+  it('offline mode with an empty category page explains the category limit, not the query', async () => {
+    vi.stubGlobal('fetch', respond(200, { data: [], meta: { total: 0 } }))
+    const result = await executeSearch({ category: 'science' }, contextWith({ offlineMode: true }))
+
+    expect(result.results).toHaveLength(0)
+    expect(result.source).toBe('local-offline')
+    expect(result.suggestion).toContain('matches category "science" on tags only')
+    expect(result.suggestion).not.toContain('single-topic query')
+  })
 })
 
 describe('SMI-7337: a category-filtered search fails loudly when the API fails', () => {
+  let warn: ReturnType<typeof vi.spyOn>
+
   beforeEach(() => {
     vi.spyOn(LocalSkillSearchModule, 'searchLocalSkills').mockResolvedValue([])
-    vi.spyOn(console, 'warn').mockImplementation(() => {})
+    warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
   })
 
   afterEach(() => {
@@ -210,7 +275,38 @@ describe('SMI-7337: a category-filtered search fails loudly when the API fails',
       category: 'ai-ml',
     })
     expect((error as Error).message).toContain('category "ai-ml"')
+    // The suggestion names the same cause as the message (not the generic
+    // "index is being updated" default), and the API error is kept as the cause.
+    expect((error as SkillsmithError).suggestion).toContain('skillsmith login')
+    expect((error as Error).cause).toMatchObject({ statusCode: 401 })
+    // The log must not claim the local DB was used.
+    const logged = warn.mock.calls.map((c: unknown[]) => String(c[0])).join('\n')
+    expect(logged).toContain("can't use the local database")
+    expect(logged).not.toContain('using local database')
     expect(localSearch).not.toHaveBeenCalled()
+  })
+
+  it('also fails loudly when the category search has a query', async () => {
+    vi.stubGlobal('fetch', respond(PROD_BAD_JWT_401.status, PROD_BAD_JWT_401.body))
+    const error = await executeSearch({ query: 'commit', category: 'ai-ml' }, contextWith()).then(
+      () => null,
+      (e: unknown) => e
+    )
+
+    expect(error).toBeInstanceOf(SkillsmithError)
+    expect((error as SkillsmithError).code).toBe(ErrorCodes.SEARCH_INDEX_UNAVAILABLE)
+  })
+
+  it('fails loudly for every failure class, not just 401 (503 here)', async () => {
+    vi.stubGlobal('fetch', respond(503, { error: 'unavailable' }))
+    const error = await executeSearch({ category: 'ai-ml' }, contextWith()).then(
+      () => null,
+      (e: unknown) => e
+    )
+
+    expect(error).toBeInstanceOf(SkillsmithError)
+    expect((error as SkillsmithError).code).toBe(ErrorCodes.SEARCH_INDEX_UNAVAILABLE)
+    expect((error as SkillsmithError).details).toMatchObject({ errorClass: 'server' })
   })
 
   it('offline mode still answers a category search locally, marked', async () => {
@@ -231,19 +327,29 @@ describe('SMI-7337: classifySearchApiError', () => {
     ['429', { name: 'ApiClientError', statusCode: 429 }, 'rate_limited'],
     ['500', { name: 'ApiClientError', statusCode: 500 }, 'server'],
     ['404', { name: 'ApiClientError', statusCode: 404 }, 'client_error'],
+    ['400', { name: 'ApiClientError', statusCode: 400 }, 'client_error'],
     ['quota', { code: ErrorCodes.NETWORK_QUOTA_EXCEEDED }, 'quota_exceeded'],
     ['invalid', { code: ErrorCodes.NETWORK_INVALID_RESPONSE }, 'invalid_response'],
+    ['non-JSON body', new SyntaxError('Unexpected token < in JSON'), 'invalid_response'],
     ['timeout', { name: 'AbortError' }, 'network'],
     ['fetch failed', new TypeError('fetch failed'), 'network'],
     // Node 22 DNS failure shape: TypeError('fetch failed') with cause.code ENOTFOUND;
     // the cause code alone is enough.
     ['cause ENOTFOUND', new Error('wrapped', { cause: { code: 'ENOTFOUND' } }), 'network'],
+    ['cause ECONNREFUSED', new Error('wrapped', { cause: { code: 'ECONNREFUSED' } }), 'network'],
+    // undici's mid-body socket failure: TypeError('terminated'), cause UND_ERR_SOCKET.
+    [
+      'socket terminated',
+      new TypeError('terminated', { cause: { code: 'UND_ERR_SOCKET' } }),
+      'network',
+    ],
     // A bug in the code around the call is NOT a network problem.
     [
       'bug TypeError',
       new TypeError("Cannot read properties of undefined (reading 'x')"),
       'unknown',
     ],
+    ['fetch-named bug', new TypeError('fetchUser is not a function'), 'unknown'],
     ['plain Error', new Error('boom'), 'unknown'],
     ['non-object', 'boom', 'unknown'],
   ]
