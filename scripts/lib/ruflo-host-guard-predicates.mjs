@@ -296,6 +296,9 @@ const H4B_NAMES = new Set(['ruflo', 'claude-flow', 'claude-flow-mcp'])
  * `ruflo` as the CONTAINER's overridden entrypoint command, with no such
  * label flag anywhere in front of it) must still deny, which is exactly
  * why this is keyed by flag, not by blanket-exempting `docker` itself.
+ * One subcommand-scoped extension (SMI-7338 D-1): for docker BUILD argv
+ * only, `--target` also names a label (a build stage). See
+ * `isDockerBuildArgv` and `DOCKER_BUILD_LABEL_FLAGS` below.
  */
 const H4B_LABEL_VALUE_FLAGS = new Map(
   [['docker', ['--profile', '--project-name', '--project-directory', '-p', '-f', '--file']]].map(
@@ -356,11 +359,29 @@ const NON_EXECUTING_VERBS = new Set([
   'whereis',
 ])
 
+/**
+ * SMI-7338 D-1 (1b): true for `docker build`, and `docker buildx|image|builder
+ * build`, read ONLY at argv[1]/argv[2]. A global option before the
+ * subcommand (`docker --context x build`, P47) does not match and keeps
+ * today's H4b denial — fail-closed by fall-through.
+ * @param {string[]} argvLower
+ */
+function isDockerBuildArgv(argvLower) {
+  if (basenameOf(argvLower[0] ?? '') !== 'docker') return false
+  if (argvLower[1] === 'build') return true
+  return ['buildx', 'image', 'builder'].includes(argvLower[1]) && argvLower[2] === 'build'
+}
+
+const DOCKER_BUILD_LABEL_FLAGS = new Set([...H4B_LABEL_VALUE_FLAGS.get('docker'), '--target'])
+
 export function checkBareNameInversion(argvLower) {
   if (argvLower.length < 2) return null
   const base = basenameOf(argvLower[0])
   if (NON_EXECUTING_VERBS.has(base)) return null
-  const labelFlags = H4B_LABEL_VALUE_FLAGS.get(base)
+  // SMI-7338 D-1: `--target <stage>` names a build stage, for build only.
+  const labelFlags = isDockerBuildArgv(argvLower)
+    ? DOCKER_BUILD_LABEL_FLAGS
+    : H4B_LABEL_VALUE_FLAGS.get(base)
   for (let i = 1; i < argvLower.length; i++) {
     if (labelFlags && labelFlags.has(argvLower[i - 1])) continue
     if (H4B_NAMES.has(argvLower[i])) {
