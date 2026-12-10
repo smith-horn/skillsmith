@@ -61,7 +61,7 @@ jobs:
         id: lane
         uses: ./.github/actions/declare-git-crypt-lane-inline
         with:
-          git-crypt-key: ${{ secrets.GIT_CRYPT_KEY }}
+          git-crypt-key: '' # SMI-7306 EVIDENCE ONLY -- reverted before merge
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4

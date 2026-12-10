@@ -84,7 +84,7 @@ jobs:
         id: lane
         uses: ./.github/actions/declare-git-crypt-lane-inline
         with:
-          git-crypt-key: ${{ secrets.GIT_CRYPT_KEY }}
+          git-crypt-key: '' # SMI-7306 EVIDENCE ONLY -- reverted before merge
 
       - name: Setup Node.js
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
