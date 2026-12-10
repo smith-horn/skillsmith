@@ -59,8 +59,9 @@ const sitesIn = (f: string) =>
   )
 
 // --- 1. no bare gate or direct unlock -----------------------------------------
-// Code lines (comments dropped) that gate on the key or unlock outside the lane.
-const BARE = /env\.GIT_CRYPT_KEY|actions\/unlock-git-crypt/
+// Code lines (comments dropped) that gate on the key, or call the unlock action
+// directly. A trigger path naming the action is not a call.
+const BARE = /env\.GIT_CRYPT_KEY|uses:\s*\.\/\.github\/actions\/unlock-git-crypt\b/
 const bareLines = (text: string) =>
   text
     .split('\n')
@@ -85,13 +86,17 @@ const scanTargets = () => [
 ]
 
 describe('no bare key-presence gate or direct unlock under .github', () => {
-  it('CONTROL: the scan finds a gate and a direct unlock in a fixture, and not in a comment', () => {
+  it('CONTROL: the scan finds a gate and a direct unlock, not a comment or a trigger path', () => {
     const fixture = [
       "        if: ${{ env.GIT_CRYPT_KEY != '' }}",
       '        uses: ./.github/actions/unlock-git-crypt',
       '      # env.GIT_CRYPT_KEY in a comment is fine',
+      "      - '.github/actions/unlock-git-crypt/**'",
     ].join('\n')
-    expect(bareLines(fixture)).toHaveLength(2)
+    expect(bareLines(fixture)).toEqual([
+      "        if: ${{ env.GIT_CRYPT_KEY != '' }}",
+      '        uses: ./.github/actions/unlock-git-crypt',
+    ])
   })
 
   it('CONTROL: the scan covers the three migrated workflows and every action', () => {
@@ -154,6 +159,25 @@ describe('grant-reactivate-concurrency tail', () => {
       ['Skip summary (lane acknowledged locked)', ACK],
       ['Stop local Supabase', 'always()'],
     ])
+  })
+
+  it('both path-filtered triggers re-run on every lane input', () => {
+    const on = (
+      parseYaml(read('.github/workflows/grant-reactivate-concurrency.yml')) as {
+        on: Record<'pull_request' | 'push', { paths: string[] }>
+      }
+    ).on
+    for (const trigger of ['pull_request', 'push'] as const) {
+      expect(on[trigger].paths).toEqual(
+        expect.arrayContaining([
+          '.github/actions/unlock-git-crypt/**',
+          '.github/actions/declare-git-crypt-lane*/**',
+          'scripts/ci/declare-git-crypt-lane.sh',
+          'scripts/ci/git-crypt-tree-state.mjs',
+          '.github/workflows/grant-reactivate-concurrency.yml',
+        ])
+      )
+    }
   })
 
   it('the job no longer carries the key in its env', () => {
