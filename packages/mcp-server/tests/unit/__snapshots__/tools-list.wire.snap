@@ -247,6 +247,27 @@
         "suggestion": {
           "type": "string"
         },
+        "source": {
+          "type": "string",
+          "enum": [
+            "registry",
+            "local-fallback",
+            "local-offline"
+          ]
+        },
+        "errorClass": {
+          "type": "string",
+          "enum": [
+            "unauthorized",
+            "rate_limited",
+            "quota_exceeded",
+            "network",
+            "server",
+            "invalid_response",
+            "client_error",
+            "unknown"
+          ]
+        },
         "timing": {
           "type": "object",
           "properties": {

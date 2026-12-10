@@ -4,6 +4,11 @@ All notable changes to `@skillsmith/core` are documented here.
 
 ## [Unreleased]
 
+- **Added**: SMI-7337 -- `SearchResponse` (exported as `MCPSearchResponse`) gains optional
+  `source` and `errorClass` fields, typed by the new `MCPSearchSource` and
+  `MCPSearchApiErrorClass` exports, so a search response can say whether the registry answered
+  and why it didn't. Both are optional; existing builders of the type still compile.
+
 - **Docs**: SMI-7284 -- the `ApiSearchResult` and search-response schema comments no longer say
   skills-search omits `categories`. It returns them, and the MCP `search` tool now uses them.
   No type or runtime change.

@@ -164,6 +164,21 @@ export const searchToolSchema = {
       compatibilityDeprioritized: { type: 'number' },
       discoveryOnlyHidden: { type: 'number' },
       suggestion: { type: 'string' },
+      // SMI-7337: where the results came from, and why the API failed if it did.
+      source: { type: 'string', enum: ['registry', 'local-fallback', 'local-offline'] },
+      errorClass: {
+        type: 'string',
+        enum: [
+          'unauthorized',
+          'rate_limited',
+          'quota_exceeded',
+          'network',
+          'server',
+          'invalid_response',
+          'client_error',
+          'unknown',
+        ],
+      },
       timing: {
         type: 'object',
         properties: {

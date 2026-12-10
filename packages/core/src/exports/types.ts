@@ -95,6 +95,8 @@ export {
   type SearchFilters,
   type CompatibilityFilter,
   type SearchResponse as MCPSearchResponse,
+  type SearchSource as MCPSearchSource,
+  type SearchApiErrorClass as MCPSearchApiErrorClass,
   type GetSkillResponse,
   type AlsoInstalledSkill,
   type SecuritySummary,

@@ -10,6 +10,7 @@ import {
   type MCPSearchResponse as SearchResponse,
   type SkillCategory,
   type MCPTrustTier as TrustTier,
+  type MCPSearchApiErrorClass as SearchApiErrorClass,
   SkillsmithError,
   ErrorCodes,
   trackSkillSearch,
@@ -33,6 +34,13 @@ import {
   buildEmptySearchSuggestion,
   resolveSearchLimit,
 } from './search.helpers.js'
+// SMI-7337: mark local answers and say why the registry wasn't used.
+import {
+  classifySearchApiError,
+  buildFallbackSuggestion,
+  buildOfflineSuggestion,
+  categoryUnavailableError,
+} from './search.fallback.js'
 // SMI-5929: DEFAULT_SEARCH_LIMIT/MIN_SEARCH_LIMIT/MAX_SEARCH_LIMIT moved with
 // the schema to search.schema.ts (only referenced in this file's own JSDoc).
 export { formatSearchResults } from './search.formatter.js'
@@ -74,6 +82,9 @@ export interface SearchInput {
  * SMI-1183: Uses API as primary source with local DB fallback.
  * - Tries live API first (api.skillsmith.app)
  * - Falls back to local SearchService if API is offline or fails
+ * - SMI-7337: the response's `source` says which happened, `errorClass` says
+ *   why the API failed, and a category-filtered search fails loudly instead of
+ *   falling back (the local DB can't answer category filters).
  *
  * @param input - Search parameters including query and optional filters
  * @param context - Tool context with API client and local services
@@ -195,6 +206,9 @@ async function executeSearchImpl(
 
   const searchStart = performance.now()
 
+  // SMI-7337: set when the API call failed and the local DB answers instead.
+  let fallbackErrorClass: SearchApiErrorClass | undefined
+
   // SMI-1183: Try API first, fall back to local DB
   if (!context.apiClient.isOffline()) {
     try {
@@ -266,6 +280,7 @@ async function executeSearchImpl(
         suggestion: pageResults.length
           ? undefined
           : buildEmptySearchSuggestion({ discoveryOnlyHidden }),
+        source: 'registry',
         timing: {
           searchMs: Math.round(searchEnd - searchStart),
           totalMs: Math.round(endTime - startTime),
@@ -300,11 +315,16 @@ async function executeSearchImpl(
 
       return response
     } catch (error) {
-      // Log and fall through to local search
+      // SMI-7337: classify, then fail loudly for a category filter (the local
+      // DB can't answer it) or fall through to a MARKED local answer.
+      fallbackErrorClass = classifySearchApiError(error)
       console.warn(
-        '[skillsmith] API search failed, using local database:',
+        `[skillsmith] API search failed (${fallbackErrorClass}), using local database:`,
         (error as Error).message
       )
+      if (filters.category) {
+        throw categoryUnavailableError(fallbackErrorClass, filters.category, error)
+      }
     }
   }
 
@@ -370,10 +390,18 @@ async function executeSearchImpl(
     filters,
     compatibilityDeprioritized,
     discoveryOnlyHidden,
-    // SMI-5556: guidance for the calling agent when results are empty.
-    suggestion: pageResults.length
-      ? undefined
-      : buildEmptySearchSuggestion({ discoveryOnlyHidden }),
+    // SMI-7337: a fallback answer always carries a suggestion, even with
+    // results (a partial local page must not read as the registry's answer),
+    // and never blames the query. Offline mode keeps SMI-5556's empty-only
+    // contract: `source` marks it, and the user chose offline, so on an empty
+    // page the keyword hint still applies after the offline note.
+    suggestion: fallbackErrorClass
+      ? buildFallbackSuggestion(fallbackErrorClass, { discoveryOnlyHidden })
+      : pageResults.length
+        ? undefined
+        : `${buildOfflineSuggestion()} ${buildEmptySearchSuggestion({ discoveryOnlyHidden })}`,
+    source: fallbackErrorClass ? 'local-fallback' : 'local-offline',
+    ...(fallbackErrorClass && { errorClass: fallbackErrorClass }),
     timing: {
       searchMs: Math.round(searchEnd - searchStart),
       totalMs: Math.round(endTime - startTime),
