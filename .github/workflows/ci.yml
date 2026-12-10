@@ -1473,10 +1473,20 @@ jobs:
   # SMI-2192: Matrix-based test execution for affected packages
   # Runs tests in parallel per package, only for packages affected by changes
   # When affected_dirs is empty (docs-only), this job is skipped entirely
+  #
+  # SMI-7316: job time limits for jobs that download the docker-image artifact.
+  # The download time varies with shared artifact-service load and no job can
+  # control it. Rule: each such job's limit is at least its worst observed work
+  # (job time minus download) plus the worst observed download, rounded up to
+  # the next 5 minutes. Measured values and exceptions:
+  # docs/internal/implementation/smi-7316-test-root-timeout.md. This job and
+  # Test (root) sit above the rule (25) because both have timed out and their
+  # suites are still growing (SMI-7277, SMI-7339). Re-derive from fresh run data
+  # before lowering any of these limits.
   test:
     name: Test (${{ matrix.package }})
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 25
     needs: [docker-build, classify, detect-changes]
     # Skip tests if classifier determines no code changes OR no affected packages
     if: |
@@ -1621,11 +1631,8 @@ jobs:
   test-root:
     name: Test (root)
     runs-on: ubuntu-latest
-    # SMI-7025: 15, not 10. The test step takes ~2.5 min; the docker-image
-    # artifact download ahead of it varied 21s to 4m09s across six measured
-    # attempts and twice pushed the job past 10 min with no failing test.
-    # Matches Test (root colocated) below. Contention itself: SMI-7052.
-    timeout-minutes: 15
+    # SMI-7316: see the rule above the `test` job. Contention itself: SMI-7052.
+    timeout-minutes: 25
     needs: [docker-build, classify, detect-changes]
     # Run when code/deps tier and changes include non-package files
     if: |
@@ -1714,7 +1721,8 @@ jobs:
   test-root-colocated:
     name: Test (root colocated)
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    # SMI-7316: see the rule above the `test` job.
+    timeout-minutes: 20
     needs: [docker-build, classify, detect-changes]
     # Match `Test (root)` gate exactly so the two jobs ungate/skip together.
     if: |
@@ -1848,7 +1856,8 @@ jobs:
   test-mcp-server-integration:
     name: Test (mcp-server integration)
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    # SMI-7316: see the rule above the `test` job.
+    timeout-minutes: 20
     needs: [docker-build, classify, detect-changes]
     # Match the `Test (root colocated)` tier gate so this ungates/skips alongside the
     # other test jobs, AND additionally require mcp-server to be affected (mirror the
@@ -2040,7 +2049,8 @@ jobs:
   website-build:
     name: Website Build
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    # SMI-7316: see the rule above the `test` job.
+    timeout-minutes: 15
     needs: [docker-build, detect-changes]
     # Only run when website files change (PRs only)
     if: github.event_name == 'pull_request'
@@ -2287,7 +2297,11 @@ jobs:
   fresh-install-test:
     name: Fresh Install Test
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    # SMI-7316: an exception to the rule above the `test` job. This job's work
+    # time has never been measured (it runs only for release and deps commits on
+    # main), so 20 is an allowance, not a derived limit. Re-derive from its first
+    # real run.
+    timeout-minutes: 20
     needs: [build, classify]
     # Only run on main/tags AND (release commits OR dependency changes)
     if: |
