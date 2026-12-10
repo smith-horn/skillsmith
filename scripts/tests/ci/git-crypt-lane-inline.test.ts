@@ -67,7 +67,7 @@ const sitesIn = (f: string) =>
 // path naming the unlock action is not a call.
 const HANDOFF = /^\s+git-crypt-key: \$\{\{ secrets\.GIT_CRYPT_KEY \}\}$/
 const UNLOCK_CALL = /uses:\s*['"]?\.\/\.github\/actions\/unlock-git-crypt\b/
-const INDEXED = /\b(secrets|env)\s*\[/
+const INDEXED = /\b(secrets|env)\s*\[/i
 const bareLines = (text: string) =>
   text
     .split('\n')
@@ -118,6 +118,7 @@ describe('no bare key-presence gate or direct unlock under .github', () => {
       "        if: ${{ secrets.GIT_CRYPT_KEY != '' }}",
       "        if: env['GIT_CRYPT_KEY'] != ''",
       "        if: ${{ secrets[format('GIT_{0}_KEY', 'CRYPT')] != '' }}",
+      "        if: ${{ SECRETS[format('GIT_{0}_KEY', 'CRYPT')] != '' }}",
       '      GIT_CRYPT_KEY: ${{ secrets.GIT_CRYPT_KEY }}',
       '        uses: ./.github/actions/unlock-git-crypt',
       '        uses: "./.github/actions/unlock-git-crypt"',
@@ -131,6 +132,7 @@ describe('no bare key-presence gate or direct unlock under .github', () => {
       "if: ${{ secrets.GIT_CRYPT_KEY != '' }}",
       "if: env['GIT_CRYPT_KEY'] != ''",
       "if: ${{ secrets[format('GIT_{0}_KEY', 'CRYPT')] != '' }}",
+      "if: ${{ SECRETS[format('GIT_{0}_KEY', 'CRYPT')] != '' }}",
       'GIT_CRYPT_KEY: ${{ secrets.GIT_CRYPT_KEY }}',
       'uses: ./.github/actions/unlock-git-crypt',
       'uses: "./.github/actions/unlock-git-crypt"',
