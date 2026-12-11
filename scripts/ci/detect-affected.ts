@@ -135,6 +135,7 @@ export const TEST_HARNESS_FILES: readonly string[] = [
   'scripts/ci/declare-git-crypt-lane.sh',
   'scripts/ci/git-crypt-tree-state.mjs',
   'Dockerfile',
+  'scripts/lib/linux-optional-packages.mjs',
   '.dockerignore',
   'turbo.json',
   '.gitattributes',

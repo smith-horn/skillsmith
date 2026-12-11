@@ -7,9 +7,13 @@
  *
  * Derived: local `uses: ./...` actions, recursively; `scripts/...` paths in a
  * `run:` block; `$GITHUB_ACTION_PATH/x` and `${{ github.action_path }}/x`
- * inside an action; `scripts/...` and `$SCRIPT_DIR/x` inside a script.
+ * inside an action; `scripts/...` and `$SCRIPT_DIR/x` inside a script; the
+ * Dockerfile the docker-build step names, and `scripts/...` paths in a `RUN`
+ * of its target stage or any stage that one builds on (`FROM`, `COPY --from`).
  * Not derived: a path built from any other shell variable, or a `source` of a
  * computed name. None exist today. Add a new one to SEMANTIC_DEPENDENCIES.
+ * CI mounts the checkout over /app, so a file the Dockerfile only COPYs is
+ * shadowed at test time; only what a RUN executes at build time counts.
  */
 import { readFileSync } from 'node:fs'
 import { join, posix } from 'node:path'
@@ -26,6 +30,7 @@ import { REPO_ROOT } from './git-crypt-lane.helpers'
 interface Step {
   uses?: string
   run?: string
+  with?: { target?: string; file?: string }
 }
 type Reader = (path: string) => string
 
@@ -35,7 +40,6 @@ const JOBS = ['test', 'test-mcp-server-integration', 'docker-build']
 
 // Dependencies no parse of ci.yml can find, each with the reason it is one.
 const SEMANTIC_DEPENDENCIES: Record<string, string> = {
-  Dockerfile: 'docker-build builds target dev, and the tests run in that image',
   '.dockerignore': "that image's build context, and part of its cache key",
   'turbo.json': 'every matrix job runs npm run build',
   '.gitattributes': 'decides which files git-crypt unlock decrypts in all three jobs',
@@ -52,6 +56,7 @@ const EXPECTED = [
   'Dockerfile',
   'scripts/ci/declare-git-crypt-lane.sh',
   'scripts/ci/git-crypt-tree-state.mjs',
+  'scripts/lib/linux-optional-packages.mjs',
   'turbo.json',
 ]
 
@@ -59,8 +64,60 @@ const SCRIPT_REF = /(?<![\w./-])scripts\/[\w./-]+\.(?:sh|mjs|cjs|js|ts)\b/g
 const ACTION_PATH_REF =
   /(?:\$\{?GITHUB_ACTION_PATH\}?|\$\{\{\s*github\.action_path\s*\}\})\/([\w./-]+)/g
 const SCRIPT_DIR_REF = /\$\{?SCRIPT_DIR\}?\/([\w./-]+)/g
+const RELATIVE_IMPORT =
+  /\bfrom\s+['"](\.{1,2}\/[^'"]+)['"]|\bimport\(\s*['"](\.{1,2}\/[^'"]+)['"]\s*\)/g
+
+// Comments name files they do not run (callers, examples), so strip them.
+const JS_LIKE = /\.(?:mjs|cjs|js|ts)$/
+function stripComments(path: string, text: string): string {
+  if (JS_LIKE.test(path))
+    return text.replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|\s)\/\/.*$/gm, '$1')
+  return text.replace(/^\s*#.*$/gm, '')
+}
 
 const readRepo: Reader = (p) => readFileSync(join(REPO_ROOT, p), 'utf8')
+
+interface Stage {
+  bases: string[]
+  runs: string[]
+}
+
+// `scripts/...` paths a RUN executes in `target` or any stage it builds on.
+function dockerfileScripts(text: string, target: string): string[] {
+  const instructions = text
+    .split(/\r?\n/)
+    .filter((l) => !l.trim().startsWith('#'))
+    .join('\n')
+    .replace(/\\\r?\n/g, ' ')
+    .split('\n')
+    .map((l) => l.trim())
+  const stages = new Map<string, Stage>()
+  let current: Stage | null = null
+  for (const ins of instructions) {
+    const from = /^FROM\s+(?:--\S+\s+)*(\S+)(?:\s+AS\s+(\S+))?/i.exec(ins)
+    if (from) {
+      current = { bases: [from[1]], runs: [] }
+      if (from[2]) stages.set(from[2], current)
+      continue
+    }
+    if (!current) continue
+    const copyFrom = /^COPY\s.*--from=(\S+)/i.exec(ins)
+    if (copyFrom) current.bases.push(copyFrom[1])
+    if (/^RUN\s/i.test(ins)) current.runs.push(ins)
+  }
+  if (!stages.has(target)) throw new Error(`Dockerfile has no stage ${target}`)
+  const seen = new Set<string>()
+  const scripts: string[] = []
+  const walk = (name: string): void => {
+    const stage = stages.get(name)
+    if (!stage || seen.has(name)) return
+    seen.add(name)
+    for (const run of stage.runs) for (const m of run.matchAll(SCRIPT_REF)) scripts.push(m[0])
+    for (const base of stage.bases) walk(base)
+  }
+  walk(target)
+  return scripts
+}
 
 function derive(read: Reader): string[] {
   const out = new Set<string>([CI, ...Object.keys(SEMANTIC_DEPENDENCIES)])
@@ -68,15 +125,18 @@ function derive(read: Reader): string[] {
   const addScript = (path: string): void => {
     if (out.has(path)) return
     out.add(path)
-    const text = read(path)
+    const text = stripComments(path, read(path))
+    const dir = posix.dirname(path)
     for (const m of text.matchAll(SCRIPT_REF)) addScript(m[0])
-    for (const m of text.matchAll(SCRIPT_DIR_REF)) addScript(posix.join(posix.dirname(path), m[1]))
+    for (const m of text.matchAll(SCRIPT_DIR_REF)) addScript(posix.join(dir, m[1]))
+    if (!JS_LIKE.test(path)) return
+    for (const m of text.matchAll(RELATIVE_IMPORT)) addScript(posix.join(dir, m[1] ?? m[2]))
   }
   const visit = (steps: Step[], actionDir: string | null): void => {
     for (const step of steps) {
       if (step.uses?.startsWith('./')) addAction(step.uses.slice(2).replace(/\/$/, ''))
       if (!step.run) continue
-      for (const m of step.run.matchAll(SCRIPT_REF)) addScript(m[0])
+      for (const m of stripComments('run.sh', step.run).matchAll(SCRIPT_REF)) addScript(m[0])
       if (actionDir === null) continue
       for (const m of step.run.matchAll(ACTION_PATH_REF)) addScript(posix.join(actionDir, m[1]))
     }
@@ -95,6 +155,14 @@ function derive(read: Reader): string[] {
     if (!steps) throw new Error(`ci.yml has no steps for job ${job}`)
     visit(steps, null)
   }
+
+  const builds = (workflow.jobs['docker-build']?.steps ?? []).filter((s) => s.with?.target)
+  if (builds.length !== 1) {
+    throw new Error(`docker-build needs exactly one step with a target, found ${builds.length}`)
+  }
+  const dockerfile = builds[0].with?.file ?? 'Dockerfile'
+  out.add(dockerfile)
+  for (const s of dockerfileScripts(read(dockerfile), builds[0].with?.target ?? '')) addScript(s)
   return [...out].sort()
 }
 
@@ -143,6 +211,20 @@ describe('SMI-7342: files the per-package matrix depends on', () => {
     expect(result.reason).toBe(`Test harness changed: ${CI}`)
   })
 
+  it('a harness file alongside a package file still widens, naming the harness file', () => {
+    expect(requiresAllPackages(['packages/core/src/index.ts', CI])).toEqual({
+      required: true,
+      reason: `Test harness changed: ${CI}`,
+    })
+  })
+
+  it('a root config change takes precedence in the reason over a harness file', () => {
+    expect(requiresAllPackages([CI, 'package.json'])).toEqual({
+      required: true,
+      reason: 'Root config changed: package.json',
+    })
+  })
+
   it.each([
     'README.md',
     'packages/core/src/index.ts',
@@ -170,6 +252,44 @@ describe('SMI-7342: the derivation follows new dependencies', () => {
     const helper = '.github/actions/declare-git-crypt-lane/helper.sh'
     const read = withOverrides({ [DECLARE]: action, [helper]: '' })
     expect(derive(read)).toContain(helper)
+  })
+
+  it('picks up a script a RUN executes in a stage the dev image builds on', () => {
+    const dockerfile = readRepo('Dockerfile').replace(
+      /^FROM base AS deps$/m,
+      'FROM base AS deps\nRUN node scripts/lib/new-build-step.mjs \\\n  --flag'
+    )
+    expect(dockerfile).toContain('new-build-step')
+    const read = withOverrides({ Dockerfile: dockerfile, 'scripts/lib/new-build-step.mjs': '' })
+    expect(derive(read)).toContain('scripts/lib/new-build-step.mjs')
+  })
+
+  it('ignores a script a RUN executes only in a stage the dev image does not build on', () => {
+    const dockerfile = readRepo('Dockerfile').replace(
+      /^FROM base AS prod-deps$/m,
+      'FROM base AS prod-deps\nRUN node scripts/lib/prod-only-step.mjs'
+    )
+    expect(dockerfile).toContain('prod-only-step')
+    const read = withOverrides({ Dockerfile: dockerfile, 'scripts/lib/prod-only-step.mjs': '' })
+    expect(derive(read)).not.toContain('scripts/lib/prod-only-step.mjs')
+    expect(derive(read)).toContain('scripts/lib/linux-optional-packages.mjs')
+  })
+
+  it('follows a relative import, and ignores paths named only in comments', () => {
+    const LOP = 'scripts/lib/linux-optional-packages.mjs'
+    const LANE = 'scripts/ci/declare-git-crypt-lane.sh'
+    const read = withOverrides({
+      [LOP]: `${readRepo(LOP)}\n// see scripts/lib/js-comment-only.mjs\nimport { x } from './imported-dep.mjs'\n`,
+      [LANE]: `${readRepo(LANE)}\n# called by scripts/ci/sh-comment-only.sh\n`,
+      'scripts/lib/js-comment-only.mjs': '',
+      'scripts/lib/imported-dep.mjs': '',
+      'scripts/ci/sh-comment-only.sh': '',
+    })
+    const got = derive(read)
+    expect(got).toContain('scripts/lib/imported-dep.mjs')
+    expect(got).toContain(LANE)
+    expect(got).not.toContain('scripts/lib/js-comment-only.mjs')
+    expect(got).not.toContain('scripts/ci/sh-comment-only.sh')
   })
 
   it('fails loudly when one of the three jobs disappears', () => {
