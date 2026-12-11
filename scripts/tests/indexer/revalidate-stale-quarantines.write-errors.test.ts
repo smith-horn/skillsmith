@@ -14,6 +14,7 @@ import type { SupabaseClient } from '@supabase/supabase-js'
 import {
   writeSiblingRecovery,
   writeSiblingRequarantine,
+  retagUnreachable,
   describeDbError,
   type SiblingRescanResult,
 } from '../../indexer/revalidate-stale-quarantines.sibling.ts'
@@ -43,8 +44,8 @@ const PG_ERROR = {
 }
 
 /** Chainable fake: every builder method returns the builder; `.select()` resolves to `result`. */
-function fakeDb(result: { data: unknown; error: unknown }) {
-  const auditInsert = vi.fn().mockResolvedValue({ error: null })
+function fakeDb(result: { data: unknown; error: unknown }, auditError: unknown = null) {
+  const auditInsert = vi.fn().mockResolvedValue({ error: auditError })
   const builder: Record<string, unknown> = {}
   builder.update = vi.fn(() => builder)
   builder.eq = vi.fn(() => builder)
@@ -112,6 +113,76 @@ describe('writeSiblingRequarantine logs the DB error (SMI-7335)', () => {
     const out = await writeSiblingRequarantine(db, ROW, SIB, 'sibling malicious')
 
     expect(out).toBe('ok')
+    expect(spy).not.toHaveBeenCalled()
+  })
+})
+
+describe('audit_logs insert failure after a committed write (SMI-7335)', () => {
+  it('writeSiblingRecovery still returns ok but logs the failed audit insert', async () => {
+    const spy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const { db, auditInsert } = fakeDb({ data: [{ id: ROW.id }], error: null }, PG_ERROR)
+
+    const out = await writeSiblingRecovery(db, ROW, SIB, 0)
+
+    expect(out).toBe('ok')
+    expect(auditInsert).toHaveBeenCalledTimes(1)
+    expect(spy).toHaveBeenCalledTimes(1)
+    const line = String(spy.mock.calls[0][0])
+    expect(line).toContain('audit_logs insert failed (quarantine:cleared)')
+    expect(line).toContain('code=57014')
+    expect(line).toContain('(row-7335-a)')
+  })
+})
+
+describe('audit_logs insert failure on the other two writers (SMI-7335)', () => {
+  it('writeSiblingRequarantine still returns ok but logs the failed audit insert', async () => {
+    const spy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const { db } = fakeDb({ data: [{ id: ROW.id }], error: null }, PG_ERROR)
+
+    const out = await writeSiblingRequarantine(db, ROW, SIB, 'sibling malicious')
+
+    expect(out).toBe('ok')
+    expect(spy).toHaveBeenCalledTimes(1)
+    expect(String(spy.mock.calls[0][0])).toContain(
+      'audit_logs insert failed (quarantine:requarantined)'
+    )
+  })
+
+  it('retagUnreachable logs the failed audit insert after a successful retag', async () => {
+    const spy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const { db } = fakeDb({ data: [{ id: ROW.id }], error: null }, PG_ERROR)
+
+    await retagUnreachable(ROW, 'Repository deleted or not found: x', 'quarantine:repo_gone', db)
+
+    expect(spy).toHaveBeenCalledTimes(1)
+    expect(String(spy.mock.calls[0][0])).toContain(
+      'audit_logs insert failed (quarantine:repo_gone)'
+    )
+  })
+})
+
+describe('retagUnreachable logs the DB error (SMI-7335)', () => {
+  it('logs the update error and writes no audit row', async () => {
+    const spy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const { db, auditInsert } = fakeDb({ data: null, error: PG_ERROR })
+
+    await retagUnreachable(ROW, 'Repository deleted or not found: x', 'quarantine:repo_gone', db)
+
+    expect(spy).toHaveBeenCalledTimes(1)
+    const line = String(spy.mock.calls[0][0])
+    expect(line).toContain('DB error (retag)')
+    expect(line).toContain('code=57014')
+    expect(line).toContain('(row-7335-a)')
+    expect(auditInsert).not.toHaveBeenCalled()
+  })
+
+  it('presence pair: on success it writes the audit row and logs nothing', async () => {
+    const spy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const { db, auditInsert } = fakeDb({ data: [{ id: ROW.id }], error: null })
+
+    await retagUnreachable(ROW, 'Repository deleted or not found: x', 'quarantine:repo_gone', db)
+
+    expect(auditInsert).toHaveBeenCalledTimes(1)
     expect(spy).not.toHaveBeenCalled()
   })
 })
