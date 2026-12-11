@@ -31,6 +31,42 @@ import type { EdgeScanResult, SecurityFinding } from './_shared/security-scanner
 import type { RateLimitTelemetry } from './_shared/rate-limit.ts'
 import type { StaleQuarantinedRow } from './revalidate-stale-quarantines.ts'
 
+/** SMI-7335: `author/name (id)` for an error line, so a failed write is traceable to its row. */
+export function describeRow(row: Pick<StaleQuarantinedRow, 'id' | 'author' | 'name'>): string {
+  return `${row.author ?? '?'}/${row.name} (${row.id})`
+}
+
+/**
+ * SMI-7335: render a PostgREST/Postgres error with every diagnostic field it carries
+ * (`code`, `message`, `details`, `hint`), so a failed write is classifiable from the log.
+ */
+export function describeDbError(err: {
+  code?: string | null
+  message?: string | null
+  details?: string | null
+  hint?: string | null
+}): string {
+  const parts = [`code=${err.code ?? 'none'}`, `message=${err.message ?? 'none'}`]
+  if (err.details) parts.push(`details=${err.details}`)
+  if (err.hint) parts.push(`hint=${err.hint}`)
+  return parts.join(' ')
+}
+
+/**
+ * SMI-7335: the audit row follows a write that already committed, so its failure
+ * does not change the helper's outcome -- but it must be visible, not swallowed.
+ */
+function logAuditInsertError(
+  err: Parameters<typeof describeDbError>[0] | null,
+  eventType: string,
+  row: Pick<StaleQuarantinedRow, 'id' | 'author' | 'name'>
+): void {
+  if (err)
+    console.error(
+      `  audit_logs insert failed (${eventType}) ${describeRow(row)}: ${describeDbError(err)}`
+    )
+}
+
 // ---------------------------------------------------------------------------
 // Types
 // ---------------------------------------------------------------------------
@@ -266,10 +302,14 @@ export async function writeSiblingRequarantine(
     .eq('id', row.id)
     .select('id')
 
-  if (updateErr) return 'error'
+  if (updateErr) {
+    // SMI-7335: never swallow the DB error -- the caller only prints "ERROR updating".
+    console.error(`  DB error (requarantine) ${describeRow(row)}: ${describeDbError(updateErr)}`)
+    return 'error'
+  }
   if (!updated || updated.length === 0) return 'no-op'
 
-  await db.from('audit_logs').insert({
+  const { error: auditErr } = await db.from('audit_logs').insert({
     event_type: 'quarantine:requarantined',
     actor: 'system',
     resource: row.id,
@@ -286,6 +326,7 @@ export async function writeSiblingRequarantine(
       new_reason: sibReason,
     },
   })
+  logAuditInsertError(auditErr, 'quarantine:requarantined', row)
   return 'ok'
 }
 
@@ -346,10 +387,14 @@ export async function writeSiblingRecovery(
     .eq('quarantined', true)
     .select('id')
 
-  if (error) return 'error'
+  if (error) {
+    // SMI-7335: never swallow the DB error -- the caller only prints "ERROR updating".
+    console.error(`  DB error (recovery clear) ${describeRow(row)}: ${describeDbError(error)}`)
+    return 'error'
+  }
   if (!updated || updated.length === 0) return 'cas-skipped'
 
-  await db.from('audit_logs').insert({
+  const { error: auditErr } = await db.from('audit_logs').insert({
     event_type: 'quarantine:cleared',
     actor: 'system',
     resource: row.id,
@@ -372,6 +417,7 @@ export async function writeSiblingRecovery(
       was_security_quarantine: wasSecurityQuarantine,
     },
   })
+  logAuditInsertError(auditErr, 'quarantine:cleared', row)
   return 'ok'
 }
 
@@ -401,16 +447,21 @@ export async function retagUnreachable(
   const now = new Date().toISOString()
   // SMI-5166 E9: CAS-gate on quarantined=true — a 404 on a live row must NOT retag
   // it (maintenance ages it out). Audit insert gated on rows-affected.
-  const { data: retagged } = await db
+  const { data: retagged, error: retagErr } = await db
     .from('skills')
     .update({ quarantine_reason: reason, last_seen_at: now })
     .eq('id', row.id)
     .eq('quarantined', true)
     .select('id')
 
+  if (retagErr) {
+    // SMI-7335: a failed retag must not read as a CAS no-op. The row keeps its prior reason.
+    console.error(`  DB error (retag) ${describeRow(row)}: ${describeDbError(retagErr)}`)
+    return
+  }
   if (!retagged || retagged.length === 0) return
 
-  await db.from('audit_logs').insert({
+  const { error: auditErr } = await db.from('audit_logs').insert({
     event_type: eventType,
     actor: 'system',
     resource: row.id,
@@ -428,4 +479,5 @@ export async function retagUnreachable(
       new_reason: reason,
     },
   })
+  logAuditInsertError(auditErr, eventType, row)
 }
