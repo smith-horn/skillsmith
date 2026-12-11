@@ -60,21 +60,33 @@ afterEach(() => {
   vi.restoreAllMocks()
 })
 
+/**
+ * Every error-log path must carry the full context the PR promises: which site
+ * (prefix), which row (author/name and id) and every PostgREST diagnostic field.
+ */
+function expectFullErrorLine(spy: { mock: { calls: unknown[][] } }, prefix: string): void {
+  expect(spy.mock.calls).toHaveLength(1)
+  const line = String(spy.mock.calls[0][0])
+  for (const part of [
+    prefix,
+    'example-owner/example-skill (row-7335-a)',
+    'code=57014',
+    'message=canceling statement due to statement timeout',
+    'details=detail-7335',
+    'hint=hint-7335',
+  ])
+    expect(line).toContain(part)
+}
+
 describe('writeSiblingRecovery logs the DB error (SMI-7335)', () => {
-  it('returns error and logs code, message, details, hint and the row id; writes no audit row', async () => {
+  it('returns error and logs the full error line; writes no audit row', async () => {
     const spy = vi.spyOn(console, 'error').mockImplementation(() => {})
     const { db, auditInsert } = fakeDb({ data: null, error: PG_ERROR })
 
     const out = await writeSiblingRecovery(db, ROW, SIB, 0)
 
     expect(out).toBe('error')
-    expect(spy).toHaveBeenCalledTimes(1)
-    const line = String(spy.mock.calls[0][0])
-    expect(line).toContain('code=57014')
-    expect(line).toContain('message=canceling statement due to statement timeout')
-    expect(line).toContain('details=detail-7335')
-    expect(line).toContain('hint=hint-7335')
-    expect(line).toContain('(row-7335-a)')
+    expectFullErrorLine(spy, 'DB error (recovery clear)')
     expect(auditInsert).not.toHaveBeenCalled()
   })
 
@@ -91,18 +103,14 @@ describe('writeSiblingRecovery logs the DB error (SMI-7335)', () => {
 })
 
 describe('writeSiblingRequarantine logs the DB error (SMI-7335)', () => {
-  it('returns error and logs code, message and the row id; writes no audit row', async () => {
+  it('returns error and logs the full error line; writes no audit row', async () => {
     const spy = vi.spyOn(console, 'error').mockImplementation(() => {})
     const { db, auditInsert } = fakeDb({ data: null, error: PG_ERROR })
 
     const out = await writeSiblingRequarantine(db, ROW, SIB, 'sibling malicious')
 
     expect(out).toBe('error')
-    expect(spy).toHaveBeenCalledTimes(1)
-    const line = String(spy.mock.calls[0][0])
-    expect(line).toContain('code=57014')
-    expect(line).toContain('message=canceling statement due to statement timeout')
-    expect(line).toContain('(row-7335-a)')
+    expectFullErrorLine(spy, 'DB error (requarantine)')
     expect(auditInsert).not.toHaveBeenCalled()
   })
 
@@ -126,11 +134,7 @@ describe('audit_logs insert failure after a committed write (SMI-7335)', () => {
 
     expect(out).toBe('ok')
     expect(auditInsert).toHaveBeenCalledTimes(1)
-    expect(spy).toHaveBeenCalledTimes(1)
-    const line = String(spy.mock.calls[0][0])
-    expect(line).toContain('audit_logs insert failed (quarantine:cleared)')
-    expect(line).toContain('code=57014')
-    expect(line).toContain('(row-7335-a)')
+    expectFullErrorLine(spy, 'audit_logs insert failed (quarantine:cleared)')
   })
 })
 
@@ -142,10 +146,7 @@ describe('audit_logs insert failure on the other two writers (SMI-7335)', () => 
     const out = await writeSiblingRequarantine(db, ROW, SIB, 'sibling malicious')
 
     expect(out).toBe('ok')
-    expect(spy).toHaveBeenCalledTimes(1)
-    expect(String(spy.mock.calls[0][0])).toContain(
-      'audit_logs insert failed (quarantine:requarantined)'
-    )
+    expectFullErrorLine(spy, 'audit_logs insert failed (quarantine:requarantined)')
   })
 
   it('retagUnreachable logs the failed audit insert after a successful retag', async () => {
@@ -154,10 +155,7 @@ describe('audit_logs insert failure on the other two writers (SMI-7335)', () => 
 
     await retagUnreachable(ROW, 'Repository deleted or not found: x', 'quarantine:repo_gone', db)
 
-    expect(spy).toHaveBeenCalledTimes(1)
-    expect(String(spy.mock.calls[0][0])).toContain(
-      'audit_logs insert failed (quarantine:repo_gone)'
-    )
+    expectFullErrorLine(spy, 'audit_logs insert failed (quarantine:repo_gone)')
   })
 })
 
@@ -168,11 +166,7 @@ describe('retagUnreachable logs the DB error (SMI-7335)', () => {
 
     await retagUnreachable(ROW, 'Repository deleted or not found: x', 'quarantine:repo_gone', db)
 
-    expect(spy).toHaveBeenCalledTimes(1)
-    const line = String(spy.mock.calls[0][0])
-    expect(line).toContain('DB error (retag)')
-    expect(line).toContain('code=57014')
-    expect(line).toContain('(row-7335-a)')
+    expectFullErrorLine(spy, 'DB error (retag)')
     expect(auditInsert).not.toHaveBeenCalled()
   })
 
