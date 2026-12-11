@@ -31,6 +31,27 @@ import type { EdgeScanResult, SecurityFinding } from './_shared/security-scanner
 import type { RateLimitTelemetry } from './_shared/rate-limit.ts'
 import type { StaleQuarantinedRow } from './revalidate-stale-quarantines.ts'
 
+/** SMI-7335: `author/name (id)` for an error line, so a failed write is traceable to its row. */
+export function describeRow(row: Pick<StaleQuarantinedRow, 'id' | 'author' | 'name'>): string {
+  return `${row.author ?? '?'}/${row.name} (${row.id})`
+}
+
+/**
+ * SMI-7335: render a PostgREST/Postgres error with every diagnostic field it carries
+ * (`code`, `message`, `details`, `hint`), so a failed write is classifiable from the log.
+ */
+export function describeDbError(err: {
+  code?: string | null
+  message?: string | null
+  details?: string | null
+  hint?: string | null
+}): string {
+  const parts = [`code=${err.code ?? 'none'}`, `message=${err.message ?? 'none'}`]
+  if (err.details) parts.push(`details=${err.details}`)
+  if (err.hint) parts.push(`hint=${err.hint}`)
+  return parts.join(' ')
+}
+
 // ---------------------------------------------------------------------------
 // Types
 // ---------------------------------------------------------------------------
@@ -266,7 +287,11 @@ export async function writeSiblingRequarantine(
     .eq('id', row.id)
     .select('id')
 
-  if (updateErr) return 'error'
+  if (updateErr) {
+    // SMI-7335: never swallow the DB error -- the caller only prints "ERROR updating".
+    console.error(`  DB error (requarantine) ${describeRow(row)}: ${describeDbError(updateErr)}`)
+    return 'error'
+  }
   if (!updated || updated.length === 0) return 'no-op'
 
   await db.from('audit_logs').insert({
@@ -346,7 +371,11 @@ export async function writeSiblingRecovery(
     .eq('quarantined', true)
     .select('id')
 
-  if (error) return 'error'
+  if (error) {
+    // SMI-7335: never swallow the DB error -- the caller only prints "ERROR updating".
+    console.error(`  DB error (recovery clear) ${describeRow(row)}: ${describeDbError(error)}`)
+    return 'error'
+  }
   if (!updated || updated.length === 0) return 'cas-skipped'
 
   await db.from('audit_logs').insert({
