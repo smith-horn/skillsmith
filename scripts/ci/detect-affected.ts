@@ -121,6 +121,26 @@ export function findPackageForFile(file: string, packages: PackageInfo[]): Packa
 }
 
 /**
+ * SMI-7342: files the per-package matrix (`test`), `test-mcp-server-integration`
+ * and the `docker-build` image they run in depend on. A PR touching only these
+ * used to select no package, so the required jobs skipped, which passes.
+ * Exact paths, not globs: other composite actions feed none of these jobs.
+ * scripts/tests/ci/matrix-harness-files.test.ts derives this set from ci.yml
+ * and fails if the two drift.
+ */
+export const TEST_HARNESS_FILES: readonly string[] = [
+  '.github/workflows/ci.yml',
+  '.github/actions/declare-git-crypt-lane/action.yml',
+  '.github/actions/unlock-git-crypt/action.yml',
+  'scripts/ci/declare-git-crypt-lane.sh',
+  'scripts/ci/git-crypt-tree-state.mjs',
+  'Dockerfile',
+  '.dockerignore',
+  'turbo.json',
+  '.gitattributes',
+]
+
+/**
  * Check if changes require all packages to be affected
  */
 export function requiresAllPackages(changedFiles: string[]): { required: boolean; reason: string } {
@@ -141,6 +161,11 @@ export function requiresAllPackages(changedFiles: string[]): { required: boolean
         return { required: true, reason: `Root config changed: ${file}` }
       }
     }
+  }
+
+  const harnessFile = changedFiles.find((f) => TEST_HARNESS_FILES.includes(f))
+  if (harnessFile !== undefined) {
+    return { required: true, reason: `Test harness changed: ${harnessFile}` }
   }
 
   // SMI-2217: Supabase changes affect all packages

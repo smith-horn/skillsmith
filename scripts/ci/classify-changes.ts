@@ -179,13 +179,18 @@ const TIER_PATTERNS: Record<Tier, string[]> = {
 // run the required `Test (root)` job, which exercises the workflow's own
 // native-module-rebuild guard test (SMI-5547). post-merge-verify-report.yml is
 // included for the same reason: the structural tests that pin its issue-write
-// boundary live in that same `Test (root)` job (SMI-7298).
+// boundary live in that same `Test (root)` job (SMI-7298). The root
+// .gitattributes decides which files git-crypt unlock decrypts in the test
+// matrix, so it must reach the `code` tier, where detect-affected.ts runs and
+// widens to every package; otherwise it lands in `config` and every package
+// test skips (SMI-7342).
 const ALWAYS_FULL_CI: string[] = [
   '.github/workflows/ci.yml',
   '.github/workflows/post-merge-verify.yml',
   '.github/workflows/post-merge-verify-report.yml',
   'Dockerfile',
   'package-lock.json',
+  '.gitattributes',
 ]
 
 /**
