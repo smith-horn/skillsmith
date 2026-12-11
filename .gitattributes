@@ -1,4 +1,5 @@
 # git-crypt encryption -- minimal scope
+# SMI-7342 E2 evidence: temporary comment, reverted before merge.
 # Internal docs moved to private submodule (docs/internal/)
 # Only encrypt proprietary code and business logic
 # WARNING: Do NOT add a broad docs/** pattern -- docs/internal/ is a private submodule
