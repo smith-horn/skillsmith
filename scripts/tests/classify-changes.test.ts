@@ -243,6 +243,14 @@ describe('SMI-2187: CI Change Classifier', () => {
         )
       })
 
+      it('should require full CI for root .gitattributes changes (SMI-7342)', () => {
+        const result = classifyChanges(['.gitattributes'])
+        expect(result.tier).toBe('code')
+        expect(result.skipDocker).toBe(false)
+        expect(result.skipTests).toBe(false)
+        expect(result.reason).toContain('Critical file changed: .gitattributes')
+      })
+
       it('should override other classifications for critical files', () => {
         const result = classifyChanges(['README.md', '.github/workflows/ci.yml'])
         expect(result.tier).toBe('code')
