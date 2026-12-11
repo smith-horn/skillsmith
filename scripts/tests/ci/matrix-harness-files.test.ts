@@ -67,12 +67,20 @@ const SCRIPT_DIR_REF = /\$\{?SCRIPT_DIR\}?\/([\w./-]+)/g
 const RELATIVE_IMPORT =
   /\bfrom\s+['"](\.{1,2}\/[^'"]+)['"]|\bimport\(\s*['"](\.{1,2}\/[^'"]+)['"]\s*\)/g
 
-// Comments name files they do not run (callers, examples), so strip them.
+// Comments name files they do not run (callers, examples), so drop them.
+// Whole comment lines only: a line that starts with code is kept entire, so
+// nothing inside a string, and nothing after code, is ever dropped. Trailing
+// comments are kept too, which can only add a path, never lose one. A heredoc
+// or template-literal line that starts like a comment is dropped.
 const JS_LIKE = /\.(?:mjs|cjs|js|ts)$/
+const JS_COMMENT_LINE = /^\s*(?:\/\/|\/\*|\*)/
+const SH_COMMENT_LINE = /^\s*#/
 function stripComments(path: string, text: string): string {
-  if (JS_LIKE.test(path))
-    return text.replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|\s)\/\/.*$/gm, '$1')
-  return text.replace(/^\s*#.*$/gm, '')
+  const comment = JS_LIKE.test(path) ? JS_COMMENT_LINE : SH_COMMENT_LINE
+  return text
+    .split('\n')
+    .filter((line) => !comment.test(line))
+    .join('\n')
 }
 
 const readRepo: Reader = (p) => readFileSync(join(REPO_ROOT, p), 'utf8')
@@ -290,6 +298,36 @@ describe('SMI-7342: the derivation follows new dependencies', () => {
     expect(got).toContain(LANE)
     expect(got).not.toContain('scripts/lib/js-comment-only.mjs')
     expect(got).not.toContain('scripts/ci/sh-comment-only.sh')
+  })
+
+  it('keeps a path on a code line even when it looks like a comment inside a string', () => {
+    const LOP = 'scripts/lib/linux-optional-packages.mjs'
+    const LANE = 'scripts/ci/declare-git-crypt-lane.sh'
+    const code = [
+      "const a = 'x // node scripts/lib/after-slashes-dep.mjs'",
+      "const b = 'docs/*'; run('node scripts/lib/between-marks-dep.mjs'); const c = '*/'",
+    ].join('\n')
+    const read = withOverrides({
+      [LOP]: `${readRepo(LOP)}\n${code}\n`,
+      [LANE]: `${readRepo(LANE)}\nbash scripts/ci/trailing-dep.sh # run it\n`,
+      'scripts/lib/after-slashes-dep.mjs': '',
+      'scripts/lib/between-marks-dep.mjs': '',
+      'scripts/ci/trailing-dep.sh': '',
+    })
+    const got = derive(read)
+    expect(got).toContain('scripts/lib/after-slashes-dep.mjs')
+    expect(got).toContain('scripts/lib/between-marks-dep.mjs')
+    expect(got).toContain('scripts/ci/trailing-dep.sh')
+  })
+
+  it('follows a stage the dev image reaches only through COPY --from', () => {
+    const dockerfile = readRepo('Dockerfile').replace(
+      /^FROM deps AS dev$/m,
+      'FROM base AS helper\nRUN node scripts/lib/copy-from-dep.mjs\n\nFROM deps AS dev\nCOPY --from=helper /tmp/out /tmp/out'
+    )
+    expect(dockerfile).toContain('COPY --from=helper')
+    const read = withOverrides({ Dockerfile: dockerfile, 'scripts/lib/copy-from-dep.mjs': '' })
+    expect(derive(read)).toContain('scripts/lib/copy-from-dep.mjs')
   })
 
   it('fails loudly when one of the three jobs disappears', () => {
