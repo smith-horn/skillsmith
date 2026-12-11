@@ -1,5 +1,7 @@
 name: CI
 
+# SMI-7342 E1 evidence: temporary comment, reverted before merge.
+
 # SMI-3999: Triggers unconditionally on every PR/push. The detect-changes job
 # (below) classifies doc-only vs non-doc commits, and MOST required-check jobs
 # gate on `needs: [detect-changes]` + an `outputs.code == 'true'` test so that a
