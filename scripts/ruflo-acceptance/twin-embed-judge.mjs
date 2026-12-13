@@ -5,7 +5,12 @@
 // Evidence, all from the same embed run's traces (twin-trace-hook.mjs):
 //   - model files opened (fs hook and 1 ms /proc/self/fd sampler), each against --root;
 //   - InferenceSession.create records: the Transformers pipeline loaded only when a create
-//     for .../all-MiniLM-L6-v2/onnx/model.onnx resolved;
+//     for .../all-MiniLM-L6-v2/onnx/model.onnx resolved. The instrument is faulty only when
+//     onnxruntime resolved and the patch was never installed; patched with zero creates is
+//     a pipeline that failed before creating a session (measured: the r6 profile);
+//   - lookups that missed (fs.existsSync): a config.json or model.onnx looked for in an
+//     all-MiniLM-L6-v2 directory outside --root is hard evidence for R-6 that the chain
+//     looked for the model elsewhere;
 //   - the ruvector/onnx fallback: a resolved module under ruvector's dist/core/onnx or
 //     ruvector-onnx-embeddings-wasm (FALLBACK_RE). Resolving is not answering: it FAILs
 //     V-2b (b), but for R-6 it is only a suspicion and ends INVALID;
@@ -67,6 +72,19 @@ export function cmdEmbed(o) {
   const fallbackModules = modules.filter((u) => FALLBACK_RE.test(u))
   const bridgeBackend = reply(ev, 'memory-bridge-status')?.parsed?.agentdb?.embeddingBackend ?? null
   const fallbackSuspected = fallbackModules.length > 0 && !pipeline && bridgeBackend === 'onnx'
+  const missedOutside = [
+    ...new Set(
+      procs
+        .flatMap((t) => t.misses ?? [])
+        .map((m) => m.path)
+        .filter(
+          (p) =>
+            ['config.json', 'model.onnx'].includes(path.basename(p)) &&
+            p.includes('/all-MiniLM-L6-v2/') &&
+            !under(p, o.root)
+        )
+    ),
+  ]
   const scan = scanOnnx()
   const embedder = pipeline
     ? `transformers ${pipeline.arg}`
@@ -84,6 +102,7 @@ export function cmdEmbed(o) {
     ortResolved,
     ortPatched,
     creates,
+    missedOutside,
     fallbackModules,
     producingEmbedder: {
       embedder,
@@ -105,21 +124,25 @@ export function cmdEmbed(o) {
           ? tree.health
           : scan.errors.length
             ? `stray-onnx scan incomplete: ${scan.errors.join(', ')}`
-            : ortResolved && (!ortPatched || creates.length === 0)
-              ? 'onnxruntime resolved but no InferenceSession.create record'
+            : ortResolved && !ortPatched
+              ? 'onnxruntime resolved but the InferenceSession patch was never installed'
               : o.bridge === 'off' && digestUnknown
                 ? 'a model file could not be hashed or has no Dockerfile digest'
                 : null
   if (o.profile === 'r6') {
-    // PASS only on hard evidence that the forced local chain missed the warmed root: an open outside
-    // it, or a digest mismatch. A resolved fallback module alone is not proof the fallback answered,
-    // so it ends INVALID and D-4 goes to the owner (SMI-7320 plan § Twin runner).
+    // PASS only on hard evidence that the forced local chain missed the warmed root: an open
+    // outside it, a digest mismatch, or a lookup of the model's own files outside it that
+    // missed while no model session was created. A resolved fallback module alone is not
+    // proof the fallback answered, so it ends INVALID and D-4 goes to the owner; so does a
+    // pipeline that failed for an unobserved reason (SMI-7320 plan § Twin runner).
     const evidence =
       outside.length > 0
         ? `model opened outside the root: ${outside.join(',')}`
         : digestFail
           ? 'a model file digest mismatch'
-          : null
+          : !pipeline && missedOutside.length > 0
+            ? `looked for the model outside the root and missed: ${missedOutside[0]}`
+            : null
     const bPasses = pipeline && !pathFail && !digestFail && fallbackModules.length === 0
     if (invalid) verdict('R-6', 'INVALID', invalid)
     else if (evidence) verdict('R-6', 'PASS', `expected-failure-observed: ${evidence}`)

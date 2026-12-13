@@ -265,8 +265,10 @@ export function cmdOffline(o) {
   const modules = tree.procs.flatMap((t) => t.modules ?? [])
   const answered =
     ev?.outcome === 'ok' && ev.responses?.length === 3 && ev.responses.every((r) => replyOk(r))
-  // Only agentic-flow is required: fallback natives load lazily, and V-3 already proves
-  // each listed native imports offline. The full resolved list is COLLECTED for the owner.
+  // No module is required: 3.84.0 imports agentic-flow and the fallback natives lazily (none
+  // on this plan), V-3 proves the natives import offline, and the r6 embed run shows
+  // agentic-flow resolving offline. agentic-flow's presence is recorded as data, and the full
+  // resolved list is COLLECTED for the owner (SMI-7320 plan § Twin runner).
   const all = [...new Set(modules)].sort()
   const agenticFlow = all.some((u) => u.includes('/node_modules/agentic-flow/'))
   const data = {
@@ -280,17 +282,13 @@ export function cmdOffline(o) {
   if (control <= 0) verdict('V-12', 'INVALID', `loopback control counted ${control} packets`)
   else if (tree.health) verdict('V-12', 'INVALID', tree.health)
   else if (modules.length === 0) verdict('V-12', 'INVALID', 'no module trace from the CLI')
-  else if (session > 0 || !answered || !agenticFlow)
-    verdict(
-      'V-12',
-      'FAIL',
-      `session packets ${session}, three results ${answered}, agentic-flow ${agenticFlow}`
-    )
+  else if (session > 0 || !answered)
+    verdict('V-12', 'FAIL', `session packets ${session}, three results ${answered}`)
   else
     verdict(
       'V-12',
       'PASS',
-      `0 session packets (control ${control}); 3 results; agentic-flow offline`
+      `0 session packets (control ${control}); 3 results; agentic-flow resolved ${agenticFlow}`
     )
   emit('COLLECTED', 'V-12-modules', null, `${all.length} module URLs resolved: ${all.join(' ')}`)
   finish('offline', data)

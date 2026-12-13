@@ -1,14 +1,19 @@
 // twin-trace-hook.mjs -- SMI-7320 twin-runner preload (plan § Twin runner, M-3, M-7).
 //
-// Loaded with NODE_OPTIONS=--import=/twin/twin-trace-hook.mjs on the one docker exec
-// that starts the CLI under mcp-probe (embed, offline, probe's negative-control run).
-// It records, into /twin/out/trace-<pid>.json and NEVER on stdout (stdout is the MCP
-// stream):
+// Loaded with NODE_OPTIONS=--import=/twin/twin-trace-hook.mjs on the docker exec that
+// starts the CLI under mcp-probe (embed, offline, probe's negative-control run) and on
+// contend's A and B processes. It records, into <its own dir>/out/trace-<pid>.json
+// (/twin/out in a twin) and NEVER on stdout (stdout is the MCP stream):
 //   - successful opens of model files (the four basenames and any *.onnx) through fs;
+//   - fs.existsSync lookups of those files that missed (transformers checks its cache
+//     this way), so a chain that looked for the model elsewhere leaves evidence;
 //   - every InferenceSession.create argument (path or buffer) and whether it resolved;
 //   - a 1 ms /proc/self/fd sample of the same files (catches native opens, M-3);
-//   - every module URL resolved, via module.registerHooks.
-// The file is rewritten synchronously on 'exit' and on SIGTERM/SIGINT/SIGHUP. Every
+//   - every module URL resolved, via module.registerHooks;
+//   - every console.log/console.error call starting `[AgentDB]`, appended live to
+//     out/agentdb-<pid>.log. The registry filters these lines out of every stream at
+//     both served versions, so they are recorded at the call site (see below).
+// The trace is rewritten synchronously on 'exit' and on SIGTERM/SIGINT/SIGHUP. Every
 // hook body is wrapped: a hook failure is counted in hookErrors, never thrown into
 // the process under test.
 import fs from 'node:fs'
@@ -16,7 +21,11 @@ import module from 'node:module'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-const OUT = `/twin/out/trace-${process.pid}.json`
+// The out directory sits beside this file (/twin/out in a twin); no environment input.
+const OUT_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), 'out')
+const OUT = path.join(OUT_DIR, `trace-${process.pid}.json`)
+const AGENTDB_LOG = path.join(OUT_DIR, `agentdb-${process.pid}.log`)
+const MAX_MISSES = 200
 const MODEL_BASENAMES = new Set([
   'model.onnx',
   'config.json',
@@ -30,6 +39,8 @@ const trace = {
   argv: process.argv,
   startedAt: new Date(t0).toISOString(),
   opens: [],
+  misses: [],
+  agentdbLines: [],
   ortCreate: [],
   ortPatched: null,
   fdSamples: [],
@@ -53,6 +64,15 @@ function recordOpen(api, p) {
   try {
     const abs = toPath(p)
     if (abs && isModelPath(abs)) trace.opens.push({ api, path: abs, atMs: Date.now() - t0 })
+  } catch {
+    trace.hookErrors += 1
+  }
+}
+function recordMiss(api, p) {
+  try {
+    const abs = toPath(p)
+    if (abs && isModelPath(abs) && trace.misses.length < MAX_MISSES)
+      trace.misses.push({ api, path: abs, atMs: Date.now() - t0 })
   } catch {
     trace.hookErrors += 1
   }
@@ -101,7 +121,48 @@ fs.createReadStream = function (p, ...rest) {
   s.once('open', () => recordOpen('createReadStream', p))
   return s
 }
+const origExistsSync = fs.existsSync
+fs.existsSync = function (p) {
+  const r = origExistsSync.call(this, p)
+  if (!r) recordMiss('existsSync', p)
+  return r
+}
 module.syncBuiltinESMExports()
+
+// [AgentDB] lines: @claude-flow/memory's ControllerRegistry replaces console.log/.error
+// during AgentDB init with a filter that drops every `[AgentDB]` message (3.4.2 both,
+// 3.0.2 console.log), and the CLI reassigns console.* elsewhere too. An accessor property
+// wraps whatever function is installed, now or later, so each call is recorded before the
+// installed function decides whether to print. The call is passed through unchanged.
+const RECORDER = Symbol('twinAgentdbRecorder')
+for (const name of ['log', 'error']) {
+  const wrap = (fn) => {
+    if (typeof fn !== 'function' || fn[RECORDER]) return fn
+    const rec = function (...args) {
+      try {
+        const first = String(args[0] ?? '')
+        if (first.startsWith('[AgentDB]')) {
+          fs.appendFileSync(AGENTDB_LOG, `${first.replace(/\n/g, ' ')}\n`)
+          trace.agentdbLines.push({ stream: name, line: first, atMs: Date.now() - t0 })
+        }
+      } catch {
+        trace.hookErrors += 1
+      }
+      return fn.apply(this, args)
+    }
+    rec[RECORDER] = true
+    return rec
+  }
+  let current = wrap(console[name])
+  Object.defineProperty(console, name, {
+    configurable: true,
+    enumerable: true,
+    get: () => current,
+    set: (fn) => {
+      current = wrap(fn)
+    },
+  })
+}
 
 // onnxruntime: patch the shared InferenceSession class once its module has loaded.
 function patchOrt(InferenceSession) {

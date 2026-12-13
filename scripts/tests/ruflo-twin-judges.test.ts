@@ -1,14 +1,9 @@
 /**
- * scripts/tests/ruflo-twin-judges.test.ts -- SMI-7320 twin judges (plan § Twin runner).
- *
- * The judges normally run inside a twin against /twin/out and /srv/ruflo. Here the four
- * judge files are copied into a temp "/twin" layout (with ruflo-bridge-verdict.mjs and
- * is-main-module.mjs beside them, as the runner copies them) and run with the test-only
- * --out-dir/--srv-dir/--scan-dirs roots over fixture probe, trace and store JSON.
- *
- * Each row has a PASS, a FAIL and an INVALID case, and each asserts the row's recorded
- * status and the exit code -- the property the runner consumes -- never the reason text.
- * TWIN_JUDGES_DIR points the copy at a scratch directory of mutated judges (red-tests).
+ * scripts/tests/ruflo-twin-judges.test.ts -- SMI-7320 twin judges and trace hook (plan § Twin
+ * runner). The judge files and the hook are copied into a temp "/twin" layout, as the runner
+ * copies them, and run with the test-only --out-dir/--srv-dir/--scan-dirs roots over fixture
+ * probe, trace and store JSON. Each case asserts the recorded row status and exit code, never
+ * the reason text. TWIN_JUDGES_DIR points the copy at mutated judges (red-tests).
  */
 import { spawnSync } from 'node:child_process'
 import crypto from 'node:crypto'
@@ -26,13 +21,19 @@ const EXPECTED = fs
   .readFileSync(path.join(REPO, 'scripts/ruflo-acceptance/expected-added-tools-3.84.0.txt'), 'utf8')
   .split('\n')
   .filter(Boolean)
+const COPIED = [
+  'twin-harness.mjs',
+  'twin-judges.mjs',
+  'twin-embed-judge.mjs',
+  'twin-trace-hook.mjs',
+]
 let TWIN = ''
 let n = 0
 
 beforeAll(() => {
   TWIN = fs.mkdtempSync(path.join(os.tmpdir(), 'twin-judges-'))
-  for (const f of ['twin-harness.mjs', 'twin-judges.mjs', 'twin-embed-judge.mjs'])
-    fs.copyFileSync(path.join(SRC, f), path.join(TWIN, f))
+  for (const f of COPIED) fs.copyFileSync(path.join(SRC, f), path.join(TWIN, f))
+  fs.mkdirSync(path.join(TWIN, 'out'))
   fs.copyFileSync(
     path.join(REPO, 'scripts/ruflo-acceptance/expected-added-tools-3.84.0.txt'),
     path.join(TWIN, 'expected-added-tools-3.84.0.txt')
@@ -273,15 +274,15 @@ describe('embed: V-2b (a), V-2b (b), R-6', () => {
     expect([f.status('R-6'), f.code]).toEqual(['FAIL', 1])
     const none = embedCase({ bridge: 'off', r6: true, cli: () => ({}) })
     expect([none.status('R-6'), none.code]).toEqual(['INVALID', 3])
-    // The outside-root open would make it PASS: only the "onnxruntime resolved, no create
-    // record" branch holds it INVALID.
+    // The outside-root open would make it PASS: only the "onnxruntime resolved, patch never
+    // installed" branch holds it INVALID.
     const outsideOpen = { path: '/twin/out/r6-empty-home/.cache/ruflo/models/x.onnx' }
-    const noCreate = embedCase({
+    const unpatched = embedCase({
       bridge: 'off',
       r6: true,
-      cli: (dir) => ({ ...loaded(dir), ortCreate: [], opens: [outsideOpen] }),
+      cli: (dir) => ({ ...loaded(dir), ortPatched: null, opens: [outsideOpen] }),
     })
-    expect([noCreate.status('R-6'), noCreate.code]).toEqual(['INVALID', 3])
+    expect([unpatched.status('R-6'), unpatched.code]).toEqual(['INVALID', 3])
     const badTrace = embedCase({
       bridge: 'off',
       r6: true,
@@ -289,6 +290,29 @@ describe('embed: V-2b (a), V-2b (b), R-6', () => {
       cli: (dir) => ({ ...loaded(dir), opens: [outsideOpen] }),
     })
     expect([badTrace.status('R-6'), badTrace.code]).toEqual(['INVALID', 3])
+  })
+  it('R-6: a patched pipeline that created no session PASSes only on a miss outside the root', () => {
+    // The measured r6 shape: onnxruntime resolved and patched, zero creates, no opens.
+    // `dir` is the case's own warmed model directory, under its --root.
+    const failedPipeline = (misses: (dir: string) => { path: string }[]) => (dir: string) => ({
+      modules: [ORT],
+      ortPatched: { atMs: 1 },
+      ortCreate: [],
+      misses: misses(dir),
+    })
+    const away = '/twin/out/r6-empty-home/.cache/ruflo/models/Xenova/all-MiniLM-L6-v2/config.json'
+    const p = embedCase({ bridge: 'off', r6: true, cli: failedPipeline(() => [{ path: away }]) })
+    expect([p.status('R-6'), p.code]).toEqual(['PASS', 0])
+    // A miss under --root is not evidence that the chain looked elsewhere.
+    const under = embedCase({
+      bridge: 'off',
+      r6: true,
+      cli: failedPipeline((dir) => [{ path: path.join(dir, 'missing/config.json') }]),
+    })
+    expect([under.status('R-6'), under.code]).toEqual(['INVALID', 3])
+    // Patched, zero creates, no miss: the pipeline failed for an unobserved reason.
+    const silent = embedCase({ bridge: 'off', r6: true, cli: failedPipeline(() => []) })
+    expect([silent.status('R-6'), silent.code]).toEqual(['INVALID', 3])
   })
 })
 
@@ -363,16 +387,22 @@ describe('rehearse: step 5c, V-11 (a)/(b)', () => {
 })
 
 describe('offline: V-12', () => {
-  function offlineCase(session: string, control: string) {
+  function offlineCase(session: string, control: string, cli: Record<string, unknown> = {}) {
     const d = dirs()
     put(
       d,
       'offline-probe.json',
       probe('ok', [tools(BASE), ok('memory-bridge-status', {}, bridge('onnx'))])
     )
-    traces(d, 'offline-probe.json', 500, {})
+    traces(d, 'offline-probe.json', 500, cli)
     return judge(d, 'offline', '--session-packets', session, '--control-packets', control)
   }
+  it('PASS without agentic-flow: 3.84.0 imports it lazily, never on this plan', () => {
+    const noAf = offlineCase('0', '2', {
+      modules: ['file:///opt/ruflo-seed/node_modules/agentdb/dist/src/index.js'],
+    })
+    expect([noAf.status('V-12'), noAf.code]).toEqual(['PASS', 0])
+  })
   it('PASS at 0 packets with a live control; FAIL on session packets; INVALID on a dead control', () => {
     const p = offlineCase('0', '2')
     expect([p.status('V-12'), p.code]).toEqual(['PASS', 0])
@@ -410,5 +440,60 @@ describe('contendVerdict: V-13', () => {
     expect(contendVerdict(rvf, true).status).toBe('PASS')
     expect(contendVerdict({ ...pass, aBeforeB: false }, false).status).toBe('INVALID')
     expect(contendVerdict({ ...pass, negativeHeld: undefined }, false).status).toBe('INVALID')
+  })
+})
+
+// The preload, run for real in a child node (it writes beside itself, to <TWIN>/out).
+describe('twin-trace-hook: [AgentDB] recorder and model-lookup misses', () => {
+  function runHook(script: string) {
+    const r = spawnSync(
+      process.execPath,
+      ['--import', path.join(TWIN, 'twin-trace-hook.mjs'), '-e', script],
+      { encoding: 'utf8' }
+    )
+    const pid = r.stdout.split('\n')[0]
+    const log = path.join(TWIN, 'out', `agentdb-${pid}.log`)
+    const lines = fs.existsSync(log) ? fs.readFileSync(log, 'utf8').split('\n').filter(Boolean) : []
+    const trace = JSON.parse(fs.readFileSync(path.join(TWIN, 'out', `trace-${pid}.json`), 'utf8'))
+    return { r, lines, trace }
+  }
+  const PID = "process.stdout.write(process.pid + '\\n');"
+  it('records each [AgentDB] line once under a console.error filter (3.84.0 shape)', () => {
+    // The registry's shape: replace console.error with a filter, call, restore.
+    const { r, lines } = runHook(
+      `${PID} const o = console.error;` +
+        "console.error = (...a) => { if (!String(a[0]).includes('[AgentDB]')) o(...a) };" +
+        "console.error('[AgentDB] Using RuVector backend (native)');" +
+        "console.error = o; console.error('[AgentDB] Using RVF backend (N-API native)')"
+    )
+    expect(lines).toEqual([
+      '[AgentDB] Using RuVector backend (native)',
+      '[AgentDB] Using RVF backend (N-API native)',
+    ])
+    // The filter still filters; after the restore the line prints (positive pair).
+    expect(r.stderr.includes('Using RuVector')).toBe(false)
+    expect(r.stderr.includes('Using RVF backend')).toBe(true)
+  })
+  it('records a line under a console.log filter (3.56.1 shape) and leaves stdout clean', () => {
+    const { r, lines } = runHook(
+      `${PID} const o = console.log;` +
+        "console.log = (...a) => { if (!String(a[0]).includes('[AgentDB]')) o(...a) };" +
+        "console.log('[AgentDB] Using RuVector backend (native)'); console.log = o"
+    )
+    expect(lines).toEqual(['[AgentDB] Using RuVector backend (native)'])
+    expect(r.stdout.split('\n').filter(Boolean)).toHaveLength(1)
+  })
+  it('records existsSync misses of model files, and nothing for hits or other names', () => {
+    const dir = path.join(TWIN, 'hook-model', 'Xenova', 'all-MiniLM-L6-v2')
+    fs.mkdirSync(dir, { recursive: true })
+    fs.writeFileSync(path.join(dir, 'config.json'), '{}')
+    const missing = path.join(TWIN, 'hook-elsewhere', 'Xenova', 'all-MiniLM-L6-v2', 'config.json')
+    const { trace } = runHook(
+      `${PID} const fs = require('fs');` +
+        `fs.existsSync(${JSON.stringify(path.join(dir, 'config.json'))});` +
+        `fs.existsSync(${JSON.stringify(missing)});` +
+        `fs.existsSync(${JSON.stringify(path.join(TWIN, 'nope', 'other.json'))})`
+    )
+    expect(trace.misses.map((m: { path: string }) => m.path)).toEqual([missing])
   })
 })

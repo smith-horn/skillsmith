@@ -1,14 +1,12 @@
 #!/usr/bin/env node
-// twin-harness.mjs -- SMI-7320 twin-runner container side (plan § Twin runner). Runs
-// INSIDE a twin (copied to /twin with twin-judges.mjs by scripts/ruflo-twin.sh), never on
-// the host: dispatch, resolution of the image's packages the way the CLI resolves them
-// (@claude-flow/cli's package.json, then @claude-flow/memory's; every path recorded), and
-// natives/contend/store orchestration. Judging lives in twin-judges.mjs and twin-embed-judge.mjs.
-// Each subcommand writes /twin/out/<subcommand>[-<phase>].json; exit 0 ok, 1 FAIL, 3 INVALID, 2 usage.
+// twin-harness.mjs -- SMI-7320 twin-runner container side (plan § Twin runner), run INSIDE a
+// twin: dispatch, package resolution as the CLI does it (@claude-flow/cli, then
+// @claude-flow/memory; paths recorded), natives/contend/store. Judges: twin-judges.mjs,
+// twin-embed-judge.mjs. Writes /twin/out/<sub>[-<phase>].json; exit 0 ok/1 FAIL/3 INVALID/2 usage.
 //   xdg --phase before|after | compare | rehearse | store --phase before|after
 //   embed --bridge on|off [--profile r6] --root <dir> --digest <name>=<hex> x4
 //   offline --session-packets N --control-packets N | natives
-//   contend --target <path> [--control]   (A/B sequencing, fd-watch, redb magic)
+//   contend --target <path> [--control]   (A/B under the trace hook, fd-watch, redb)
 import { spawn, spawnSync } from 'node:child_process'
 import fs from 'node:fs'
 import { createRequire } from 'node:module'
@@ -291,6 +289,14 @@ async function cmdContend(o) {
   if (!o.target) usage('contend needs --target')
   const row = o.control ? 'V-13-control' : 'V-13'
   const f = (n) => path.join(OUT, `contend-${n}`)
+  const pid = (t) =>
+    fs.existsSync(f(`${t}.pid`)) ? fs.readFileSync(f(`${t}.pid`), 'utf8').trim() : null
+  // The backend line never reaches a stream (the registry filters it); the trace hook
+  // records it at the call site into agentdb-<pid>.log (sh `exec` keeps the pid).
+  const agentdbLog = (t) => {
+    const file = pid(t) && path.join(OUT, `agentdb-${pid(t)}.log`)
+    return file && fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : ''
+  }
   const start = (tag) => {
     const c = spawn(
       'node',
@@ -313,17 +319,17 @@ async function cmdContend(o) {
         f(`${tag}.stderr`),
         CLI,
       ],
-      { stdio: 'ignore' }
+      {
+        stdio: 'ignore',
+        env: { ...process.env, NODE_OPTIONS: '--import=/twin/twin-trace-hook.mjs' },
+      }
     )
     const s = {
       exited: false,
       line: () =>
-        fs.existsSync(f(`${tag}.stderr`))
-          ? (fs
-              .readFileSync(f(`${tag}.stderr`), 'utf8')
-              .split('\n')
-              .find((l) => /\[AgentDB\] Using .* backend/.test(l)) ?? null)
-          : null,
+        agentdbLog(tag)
+          .split('\n')
+          .find((l) => /^\[AgentDB\] Using .* backend/.test(l)) ?? null,
     }
     c.on('exit', () => (s.exited = true))
     return s
@@ -363,7 +369,7 @@ async function cmdContend(o) {
       'INVALID',
       `A never held the session with a backend line (exited ${A.exited}); rerun`
     )
-    finish('contend', { target: o.target, lineA: A.line() })
+    finish('contend', { target: o.target, lineA: A.line(), agentdbLogA: agentdbLog('A') })
   }
   const w1 = watch(1)
   await sleep(500)
@@ -380,8 +386,6 @@ async function cmdContend(o) {
   const o2 = await w2()
   fs.writeFileSync(f('A.hold.go'), '')
   await waitFor(() => A.exited, 60000)
-  const pid = (t) =>
-    fs.existsSync(f(`${t}.pid`)) ? fs.readFileSync(f(`${t}.pid`), 'utf8').trim() : null
   const [pa, pb] = [pid('A'), pid('B')]
   const sleepPids = cliPidsBy((cmd) => cmd[0] === 'sleep' || cmd.includes('infinity'))
   const holds = (obs, p) => (obs ?? []).some((x) => x.pid === p && x.path === o.target)
@@ -402,6 +406,7 @@ async function cmdContend(o) {
     bLineSeen: Boolean(bLineSeen),
     pids: { A: pa, B: pb, negative: ['1', ...sleepPids] },
     lines: { A: A.line(), B: B.line() },
+    agentdbLogs: { A: agentdbLog('A'), B: agentdbLog('B') },
     aBeforeB: holds(o1, pa),
     aAfterBLine: holds(o3, pa),
     bOpened: holds(o2, pb) || holds(o3, pb),
