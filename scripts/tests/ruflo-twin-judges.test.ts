@@ -455,34 +455,58 @@ describe('offline: V-12', () => {
 })
 
 describe('contendVerdict: V-13', () => {
+  const CLEAN = [
+    '[AgentDB] Using RuVector backend (native)',
+    '[AgentDB] Initialized with better-sqlite3 + ruvector vector backend',
+  ].join('\n')
   const pass = {
-    lines: {
-      A: '[AgentDB] Using RuVector backend (native)',
-      B: '[AgentDB] Using RuVector backend (native)',
-    },
+    agentdbLogs: { A: CLEAN, B: CLEAN },
     aBeforeB: true,
     aAfterBLine: true,
     bOpened: true,
     negativeHeld: [],
-    magic: '7265646200',
+    magic: '726564621a0aa90d0a02000000100000',
     redb: true,
   }
-  it('PASS when contended on redb; FAIL on a persistent fallback; INVALID without the known-positive', async () => {
-    const { contendVerdict } = await import(pathToFileURL(path.join(TWIN, 'twin-judges.mjs')).href)
+  // The real process-B logs (runs 20261213T231657Z-3194d6c3 and 20261213T231704Z-e4dbdde6),
+  // with each run's own observations: a first-line reading called the 3.84.0 one PASS.
+  const B_3840 = [
+    '[AgentDB] Using RuVector backend (native)',
+    '[AgentDB] RuVector initialization failed, trying RVF backend',
+    '[AgentDB] Reason: RuVector initialization failed. Please install: npm install ruvector',
+    '[AgentDB] Falling back to sql.js RVF backend',
+    '[AgentDB] Using sql.js RVF backend (built-in fallback)',
+    '[AgentDB] Using RuVector backend (native)',
+    '[AgentDB] Initialized with better-sqlite3 + ruvector vector backend',
+  ].join('\n')
+  const B_3561 = [
+    '[AgentDB] Using RuVector backend (native)',
+    '[AgentDB] RuVector initialization failed, trying RVF backend',
+    '[AgentDB] Reason: RuVector initialization failed. Please install: npm install ruvector',
+    '[AgentDB] Using RVF backend (N-API fallback)',
+    '[AgentDB] Initialized with better-sqlite3 + rvf vector backend',
+  ].join('\n')
+  const judgeV13 = async () =>
+    (await import(pathToFileURL(path.join(TWIN, 'twin-judges.mjs')).href)).contendVerdict
+  it('FAIL on the real logs: a later RuVector init does not undo a fallback, control included', async () => {
+    const contendVerdict = await judgeV13()
+    const cand = { ...pass, agentdbLogs: { A: CLEAN, B: B_3840 } }
+    expect(contendVerdict(cand, false).status).toBe('FAIL')
+    // The control's B never held the shared path: the fallback FAIL still wins.
+    const ctl = { ...pass, agentdbLogs: { A: CLEAN, B: B_3561 }, bOpened: false }
+    expect(contendVerdict(ctl, true).status).toBe('FAIL')
+  })
+  it('PASS on a clean pair; INVALID without the known-positive or known-negative', async () => {
+    const contendVerdict = await judgeV13()
     expect(contendVerdict(pass, false).status).toBe('PASS')
-    const rvf = {
-      ...pass,
-      lines: { ...pass.lines, B: '[AgentDB] Using RVF backend (N-API native)' },
-    }
-    expect(contendVerdict(rvf, false).status).toBe('FAIL')
-    expect(contendVerdict(rvf, true).status).toBe('PASS')
+    expect(contendVerdict(pass, true).status).toBe('PASS')
     expect(contendVerdict({ ...pass, aBeforeB: false }, false).status).toBe('INVALID')
     expect(contendVerdict({ ...pass, negativeHeld: undefined }, false).status).toBe('INVALID')
   })
   it('INVALID when either backend line is missing, or contention was not established', async () => {
-    const { contendVerdict } = await import(pathToFileURL(path.join(TWIN, 'twin-judges.mjs')).href)
-    const noA = { ...pass, lines: { ...pass.lines, A: null } }
-    const noB = { ...pass, lines: { ...pass.lines, B: null } }
+    const contendVerdict = await judgeV13()
+    const noA = { ...pass, agentdbLogs: { A: '', B: CLEAN } }
+    const noB = { ...pass, agentdbLogs: { A: CLEAN, B: '' } }
     expect(contendVerdict(noA, false).status).toBe('INVALID')
     expect(contendVerdict(noB, false).status).toBe('INVALID')
     expect(contendVerdict({ ...pass, aAfterBLine: false }, false).status).toBe('INVALID')

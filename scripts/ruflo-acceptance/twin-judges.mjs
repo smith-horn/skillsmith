@@ -360,14 +360,37 @@ export function cmdRehearse() {
   finish('rehearse', { before, after, swarmBefore: sb?.swarm, swarmAfter: sa?.swarm })
 }
 
-// V-13 from the recorded observations (twin-harness.mjs cmdContend gathers them).
-// Unmet preconditions are INVALID (contention not established: rerun); the plan's Fail
-// list (persistent fallback for the shared path, file gone or not redb) is FAIL on the
-// candidate and recorded only for the 3.56.1 control.
+// A persistent fallback selection anywhere in a process's [AgentDB] log. agentdb 3.10.1
+// hands every backend in its auto chain the same `${dbPath}.ruvector` storage path
+// (core/AgentDB.js:49-53); the log never names the path, so any such line fails closed.
+export const PERSISTENT_FALLBACK_RE =
+  /^\[AgentDB\] (Using RVF backend|Falling back to sql\.js RVF backend|Using sql\.js RVF backend)/
+const logLines = (log) =>
+  String(log ?? '')
+    .split('\n')
+    .filter(Boolean)
+
+// V-13 from the recorded observations (twin-harness.mjs cmdContend gathers them). Each
+// process is judged on its WHOLE [AgentDB] log, not its first line: a process can select a
+// fallback and later initialize RuVector (measured, 3.84.0 process B). A persistent fallback
+// in either process is FAIL, for the candidate and the 3.56.1 control alike, and is checked
+// before the preconditions so an unmet precondition cannot hide it. Unmet preconditions are
+// otherwise INVALID (contention not established: rerun); a missing or non-redb file is FAIL
+// on the candidate only.
 export function contendVerdict(d, control) {
+  const logs = { A: logLines(d.agentdbLogs?.A), B: logLines(d.agentdbLogs?.B) }
+  for (const p of ['A', 'B']) {
+    const hit = logs[p].find((l) => PERSISTENT_FALLBACK_RE.test(l))
+    if (hit)
+      return {
+        status: 'FAIL',
+        reason: `process ${p} selected a persistent fallback: "${hit}" (the log does not name its storage path; failing closed)`,
+      }
+  }
+  const backend = (p) => logs[p].some((l) => /^\[AgentDB\] Using .* backend/.test(l))
   const pre =
-    !d.lines?.A || !d.lines?.B
-      ? 'a backend line is missing'
+    !backend('A') || !backend('B')
+      ? 'a backend line is missing from an [AgentDB] log'
       : !d.aBeforeB
         ? 'known-positive failed: A not seen holding the file before B'
         : d.negativeHeld?.length !== 0
@@ -378,14 +401,10 @@ export function contendVerdict(d, control) {
               ? 'B never seen holding the shared path'
               : null
   if (pre) return { status: 'INVALID', reason: `${pre}; rerun` }
-  const persistent = [d.lines.A, d.lines.B].filter((l) => /RVF|sql\.js/.test(l))
-  if (!control && (persistent.length || !d.magic || !d.redb))
-    return {
-      status: 'FAIL',
-      reason: `persistent fallback ${persistent.join(' | ') || 'none'}; file present ${Boolean(d.magic)}; redb ${d.redb}`,
-    }
+  if (!control && (!d.magic || !d.redb))
+    return { status: 'FAIL', reason: `file present ${Boolean(d.magic)}; redb ${d.redb}` }
   return {
     status: 'PASS',
-    reason: `A ${d.lines.A} | B ${d.lines.B}; both held the file; redb ${d.redb}`,
+    reason: `A [${logs.A.join(' / ')}] | B [${logs.B.join(' / ')}]; both held the file; redb ${d.redb}`,
   }
 }
