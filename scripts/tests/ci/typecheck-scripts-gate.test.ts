@@ -159,8 +159,8 @@ function runGate(
  * The ONLY way a fixture test runs the gate (SMI-7339). It never takes a gate
  * path: prepareFixtureRun resolves <fx.root>/scripts/ci/typecheck-scripts.sh,
  * checks its realpath, launches it through a fixed mode, builds its
- * environment from scratch (PATH and VITEST captured at import, plus only the
- * gate's test seams from extraEnv), and refuses a redirecting stub directory
+ * environment from scratch (a fixed PATH, VITEST=true, plus only the gate's
+ * test seams from extraEnv), and refuses a redirecting stub directory
  * -- all before spawnGate counts and spawns it.
  */
 function runFixtureGate(fx: GateFixture, opts: FixtureRunOptions = {}): GateRun {
