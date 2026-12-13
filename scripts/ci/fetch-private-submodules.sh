@@ -1,0 +1,303 @@
+#!/usr/bin/env bash
+# fetch-private-submodules.sh -- SMI-7345 (ADR-186 shape). Subcommands:
+#
+#   resolve : which requested paths have a gitlink at HEAD and are touched.
+#             Nothing touched -> decision=none, and the run stops there.
+#   decide  : lane_class + touched + token presence -> run | ack | none, or fail.
+#   fetch   : (decision=run) auth probe per remote, submodule update, verify.
+#   cleanup : remove the persisted credential rewrite from global git config.
+#   classes : print the lane classes `decide` accepts (the classifier contract).
+#
+# A trusted run that cannot fetch FAILS with a message naming the fault. Only a
+# fork PR, or a Dependabot PR that touches no requested mount, may run without
+# the submodules. Nothing passes by inference from a missing directory.
+#
+# The token is never printed (stderr is scrubbed) and this file never runs
+# with `set -x`. The credential rewrite is keyed on each private remote's full
+# URL from .gitmodules, so no other GitHub URL ever carries the token.
+# Fetch-only mode passes it as `git -c url...` on the probe and fetch commands
+# and writes it nowhere; persisted mode writes the same rewrites to global git
+# config until `cleanup` removes them.
+#
+# Test seams (the action sets none of these): FETCH_REWRITE_FROM,
+# FETCH_REWRITE_TO ("{token}" is substituted), FETCH_RETRY_WAIT (seconds).
+set -uo pipefail
+shopt -u patsub_replacement 2>/dev/null || true
+
+LOG='[submodule-fetch]'
+REWRITE_FROM="${FETCH_REWRITE_FROM:-https://github.com/}"
+RETRY_WAIT="${FETCH_RETRY_WAIT:-5}"
+export GIT_TERMINAL_PROMPT=0
+
+fail() {
+  printf '%s FAIL: %s\n' "$LOG" "$1" >&2
+  exit 1
+}
+
+emit_output() { # name value
+  if [[ -n "${GITHUB_OUTPUT:-}" ]]; then
+    printf '%s=%s\n' "$1" "$2" >>"$GITHUB_OUTPUT"
+  fi
+}
+
+# Replace every occurrence of the token in $1 with ***.
+scrub() {
+  local s="$1"
+  if [[ -n "${TOKEN:-}" ]]; then s="${s//"$TOKEN"/***}"; fi
+  printf '%s' "$s"
+}
+
+rewrite_to() {
+  local default='https://x-access-token:{token}@github.com/'
+  local t="${FETCH_REWRITE_TO:-$default}"
+  printf '%s' "${t//\{token\}/${TOKEN:-}}"
+}
+
+# The credentialed form of one private remote URL. The rewrite is keyed on that
+# full URL, never on the https://github.com/ prefix, so the token is sent only
+# to the private repos this run fetches, not with every GitHub request a later
+# step makes.
+cred_url() { # url
+  local u="$1"
+  [[ "$u" == "$REWRITE_FROM"* ]] || return 1
+  printf '%s%s' "$(rewrite_to)" "${u#"$REWRITE_FROM"}"
+}
+
+# REMOTES: the distinct private remote URLs this run fetches (set by cmd_fetch).
+REMOTES=()
+
+# git with the credential rewrites for this one command (fetch-only), or plain
+# git when the rewrites were persisted to global config.
+gitc() {
+  local -a cfg=()
+  local u
+  if [[ "${PERSIST:-false}" != "true" ]]; then
+    for u in ${REMOTES[@]+"${REMOTES[@]}"}; do cfg+=(-c "url.$(cred_url "$u").insteadOf=$u"); done
+  fi
+  git ${cfg[@]+"${cfg[@]}"} "$@"
+}
+
+gitlink_sha() { # rev path -> sha of a 160000 entry, empty otherwise
+  git ls-tree "$1" -- "$2" 2>/dev/null | awk '$1 == "160000" { print $3 }'
+}
+
+mount_url() { # path -> url from .gitmodules
+  local key
+  key="$(git config -f .gitmodules --get-regexp '^submodule\..*\.path$' 2>/dev/null |
+    awk -v p="$1" '$2 == p { print $1; exit }')"
+  [[ -n "$key" ]] || return 0
+  git config -f .gitmodules --get "${key%.path}.url" 2>/dev/null
+}
+
+slug_of() { printf '%s' "$1" | sed -E 's#^[a-zA-Z]+://[^/]+/##; s#\.git$##'; }
+
+cmd_resolve() {
+  case "${TOUCHED_MODE:-}" in
+    always | diff) ;;
+    *) fail "touched-mode '${TOUCHED_MODE:-}' is outside the closed set (always diff); refusing to guess." ;;
+  esac
+  [[ -n "${PATHS:-}" ]] || fail "paths is empty; nothing was requested."
+  local present="" touched="" p sha base
+  set -f
+  for p in $PATHS; do
+    sha="$(gitlink_sha HEAD "$p")"
+    if [[ -z "$sha" ]]; then
+      printf '%s skipping %s: no gitlink at HEAD\n' "$LOG" "$p"
+      continue
+    fi
+    present="$present $p"
+  done
+  if [[ "$TOUCHED_MODE" == "diff" && -n "$present" ]]; then
+    [[ -n "${BASE_SHA:-}" ]] || fail "touched-mode diff needs base-sha, which is empty."
+    if ! git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null; then
+      git fetch --depth=1 origin "$BASE_SHA" >/dev/null 2>&1 ||
+        fail "base-sha $BASE_SHA is not in the clone and could not be fetched from origin."
+    fi
+  fi
+  for p in $present; do
+    if [[ "$TOUCHED_MODE" == "always" ]]; then
+      touched="$touched $p"
+      continue
+    fi
+    sha="$(gitlink_sha HEAD "$p")"
+    base="$(gitlink_sha "$BASE_SHA" "$p")"
+    [[ "$sha" != "$base" ]] && touched="$touched $p"
+  done
+  set +f
+  touched="${touched# }"
+  printf '%s resolve: mode=%s requested=[%s] touched=[%s]\n' "$LOG" "$TOUCHED_MODE" "$PATHS" "$touched"
+  emit_output touched "$touched"
+  if [[ -z "$touched" ]]; then
+    printf '%s decision=none (no requested path is touched; no token needed)\n' "$LOG"
+    emit_output decision none
+  fi
+}
+
+CLASSES="trusted-main trusted-pr trusted-manual exempt-fork exempt-dependabot unclassified"
+
+cmd_classes() {
+  local c
+  for c in $CLASSES; do printf '%s\n' "$c"; done
+}
+
+cmd_decide() {
+  local cls="${LANE_CLASS:-}" touched="${TOUCHED:-}" token_present=false decision=""
+  [[ -n "${TOKEN:-}" ]] && token_present=true
+  if [[ -z "$touched" ]]; then
+    printf '%s lane=%s touched=[] token_present=%s decision=none\n' "$LOG" "$cls" "$token_present"
+    emit_output decision none
+    return 0
+  fi
+  case "$cls" in
+    trusted-main | trusted-pr | trusted-manual)
+      if [[ "$token_present" == true ]]; then decision=run; else
+        printf '%s lane=%s touched=[%s] token_present=false decision=fail\n' "$LOG" "$cls" "$touched"
+        fail "this trusted run needs a private submodule ($touched) but STRATEGY_SUBMODULE_PAT is not available. The secret is missing, renamed or not exposed to this run. Restore it; a re-run does not supply it."
+      fi
+      ;;
+    exempt-fork) decision=ack ;; # never fetch for fork code, even with a token (intentional departure from ADR-186 section 2)
+    exempt-dependabot)
+      printf '%s lane=%s touched=[%s] token_present=%s decision=fail\n' "$LOG" "$cls" "$touched" "$token_present"
+      fail "Dependabot changed a private submodule mount ($touched). Review the dependency change first, then recreate it on a maintainer-owned branch. A re-run does not change this."
+      ;;
+    unclassified)
+      printf '%s lane=%s touched=[%s] token_present=%s decision=fail\n' "$LOG" "$cls" "$touched" "$token_present"
+      fail "this run is unclassified (event data did not identify a trusted or exempt lane) and it touches $touched. Refusing to guess."
+      ;;
+    *) fail "lane_class '$cls' is outside the closed set ($CLASSES); refusing to guess." ;;
+  esac
+  printf '%s lane=%s touched=[%s] token_present=%s decision=%s\n' "$LOG" "$cls" "$touched" "$token_present" "$decision"
+  emit_output decision "$decision"
+}
+
+# Returns 0 ok, 1 credential rejected, 2 anything else. Output in PROBE_ERR.
+probe_once() {
+  local rc=0
+  PROBE_ERR="$(gitc ls-remote "$1" HEAD 2>&1 >/dev/null)" || rc=$?
+  [[ "$rc" -eq 0 ]] && return 0
+  if printf '%s' "$PROBE_ERR" | grep -qE 'Invalid username or token|Authentication failed for|Repository not found'; then
+    return 1
+  fi
+  return 2
+}
+
+probe_remote() { # url
+  local url="$1" slug rc=0
+  slug="$(slug_of "$url")"
+  probe_once "$url" || rc=$?
+  if [[ "$rc" -eq 2 ]]; then
+    printf '%s probe of %s failed (not a credential rejection); retrying once in %ss\n' "$LOG" "$slug" "$RETRY_WAIT" >&2
+    sleep "$RETRY_WAIT"
+    rc=0
+    probe_once "$url" || rc=$?
+  fi
+  case "$rc" in
+    0) printf '%s probe ok: %s\n' "$LOG" "$slug" ;;
+    1)
+      printf '%s\n' "$(scrub "$PROBE_ERR")" >&2
+      fail "STRATEGY_SUBMODULE_PAT was rejected by $slug (expired, revoked, or missing access). Rotate it; see SMI-7345."
+      ;;
+    *)
+      printf '%s\n' "$(scrub "$PROBE_ERR")" >&2
+      fail "could not reach $slug (network or GitHub error; the token was not judged). Re-run the job."
+      ;;
+  esac
+}
+
+verify_path() { # path
+  local p="$1" want url slug head
+  want="$(gitlink_sha HEAD "$p")"
+  url="$(mount_url "$p")"
+  slug="$(slug_of "$url")"
+  [[ -e "$p/.git" ]] || fail "$p was not checked out after the fetch (see the output above)."
+  if [[ "${VERIFY:-}" == "checkout" ]]; then
+    head="$(git -C "$p" rev-parse HEAD 2>/dev/null)"
+    [[ "$head" == "$want" ]] ||
+      fail "$p points at $want, which $slug does not have. Push that commit, or fix the pointer."
+  else
+    git -C "$p" remote get-url origin >/dev/null 2>&1 ||
+      fail "$p has a .git entry but no origin remote; the clone is unusable."
+  fi
+  printf '%s verified %s (%s)\n' "$LOG" "$p" "$VERIFY"
+}
+
+cmd_fetch() {
+  case "${VERIFY:-}" in
+    checkout | remote) ;;
+    *) fail "verify '${VERIFY:-}' is outside the closed set (checkout remote); refusing to guess." ;;
+  esac
+  case "${PERSIST:-false}" in
+    true | false) ;;
+    *) fail "persist-credential '${PERSIST:-}' is outside the closed set (true false)." ;;
+  esac
+  [[ -n "${TOUCHED:-}" ]] || fail "fetch was called with nothing touched."
+  [[ -n "${TOKEN:-}" ]] || fail "fetch was called without a token."
+  local p url seen="" rc i out=""
+  local -a paths_arr
+  read -r -a paths_arr <<<"$TOUCHED"
+  set -f
+  for p in $TOUCHED; do
+    url="$(mount_url "$p")"
+    [[ -n "$url" ]] || fail "$p has no url in .gitmodules."
+    cred_url "$url" >/dev/null || fail "$p's url ($url) does not start with $REWRITE_FROM; refusing to send the token to it."
+    case " $seen " in *" $url "*) continue ;; esac
+    seen="$seen $url"
+    REMOTES+=("$url")
+  done
+  if [[ "$PERSIST" == "true" ]]; then
+    for url in "${REMOTES[@]}"; do
+      git config --global "url.$(cred_url "$url").insteadOf" "$url" ||
+        fail "could not write the credential rewrite to global git config."
+    done
+  fi
+  for url in "${REMOTES[@]}"; do probe_remote "$url"; done
+  rc=1
+  for i in 1 2; do
+    if out="$(gitc submodule update --init -- "${paths_arr[@]}" 2>&1)"; then rc=0; fi
+    printf '%s\n' "$(scrub "$out")"
+    [[ "$rc" -eq 0 ]] && break
+    [[ "$i" -eq 1 ]] && printf '%s submodule update failed; retrying once\n' "$LOG" >&2
+  done
+  # In checkout mode a failed update is attributed before verify runs: only
+  # git's own "the remote lacks this commit" wording earns the content message.
+  # Anything else after an accepted credential (a dropped connection, a 5xx) is
+  # reported as an update failure, never as a missing commit.
+  if [[ "$rc" -ne 0 && "$VERIFY" == "checkout" ]] &&
+    ! printf '%s' "$out" | grep -qE 'not our ref|did not contain|unadvertised object'; then
+    fail "git submodule update failed for [$TOUCHED] although the credential was accepted, and git did not report a missing commit (network or GitHub error?). Re-run the job; see the output above."
+  fi
+  for p in $TOUCHED; do verify_path "$p"; done
+  set +f
+  if [[ "$rc" -ne 0 && "$VERIFY" == "checkout" ]]; then
+    fail "git submodule update failed for [$TOUCHED] although the credential was accepted (see the output above)."
+  fi
+  if [[ "$rc" -ne 0 ]]; then
+    printf '%s submodule update exited non-zero; tolerated in verify=remote so the pointer script can report it\n' "$LOG"
+  fi
+}
+
+cmd_cleanup() {
+  local url c
+  # Every submodule URL in .gitmodules, not only the touched ones: cleanup does
+  # not know which were fetched, and removing an absent section is a no-op.
+  while read -r _ url; do
+    c="$(cred_url "$url")" || continue
+    git config --global --remove-section "url.$c" 2>/dev/null || true
+  done < <(git config -f .gitmodules --get-regexp '^submodule\..*\.url$' 2>/dev/null)
+  # Property check, not a re-read of what was just removed: no global url.*
+  # entry may still carry the token in any form.
+  if [[ -n "${TOKEN:-}" ]] &&
+    git config --global --get-regexp '^url\.' 2>/dev/null | grep -qF -- "$TOKEN"; then
+    fail "a credential rewrite carrying the token is still in global git config after cleanup."
+  fi
+  printf '%s cleanup: no persisted credential rewrite remains\n' "$LOG"
+}
+
+case "${1:-}" in
+  resolve) cmd_resolve ;;
+  decide) cmd_decide ;;
+  fetch) cmd_fetch ;;
+  cleanup) cmd_cleanup ;;
+  classes) cmd_classes ;;
+  *) fail "usage: fetch-private-submodules.sh resolve|decide|fetch|cleanup|classes" ;;
+esac

@@ -654,6 +654,101 @@ describe('check-submodule-pointer.sh — evaluation order, gating, and mode sema
     expect(r.stdout).toContain('not initialized')
   })
 
+  // SMI-7345: CI passes --require-initialized when its fetch step decided to
+  // fetch, so a missing checkout can never read as a pass.
+  describe('--require-initialized (SMI-7345)', () => {
+    const R_UNINIT_MESSAGE =
+      'FAIL [docs/internal]: R-UNINIT: docs/internal is not checked out, but this run was expected to fetch it. Check the fetch step above.'
+
+    function uninitializedBump(): { f: Fixture; c1: string } {
+      const f = track(buildFixture())
+      const c1 = commitGitlink(f.parentDir, f.base, 'B = base (target)')
+      rmSync(f.mountDir, { recursive: true, force: true })
+      mkdirSync(f.mountDir, { recursive: true })
+      git(f.parentDir, 'update-index', '--add', '--cacheinfo', `160000,${f.T},docs/internal`)
+      git(f.parentDir, 'commit', '-q', '-m', 'bump while mount uninitialized on disk')
+      return { f, c1 }
+    }
+
+    it('touched and not initialized: exit 1 with the exact R-UNINIT message; without the flag it is the existing SKIP', () => {
+      const { f, c1 } = uninitializedBump()
+      const base = ['--mode=block', '--ref=HEAD', `--target=${c1}`]
+
+      const control = runScript(f.parentDir, base)
+      expect(control.status).toBe(0)
+      expect(control.stdout).toContain('SKIP [docs/internal]')
+      expect(control.stdout).not.toContain('R-UNINIT')
+
+      const r = runScript(f.parentDir, [...base, '--require-initialized'])
+      expect(r.status).toBe(1)
+      expect(r.stdout.split('\n')).toContain(R_UNINIT_MESSAGE)
+      expect(r.stdout).not.toContain('SKIP [docs/internal]')
+    })
+
+    it('an initialized mount is evaluated as usual with the flag', () => {
+      const f = track(buildFixture())
+      const c1 = commitGitlink(f.parentDir, f.base, 'B = base (target)')
+      commitGitlink(f.parentDir, f.T, 'S = T')
+      const r = runScript(f.parentDir, [
+        '--mode=block',
+        '--ref=HEAD',
+        `--target=${c1}`,
+        '--require-initialized',
+      ])
+      expect(r.status).toBe(0)
+      expect(r.stdout).toContain('PASS [docs/internal]')
+      expect(r.stdout).not.toContain('R-UNINIT')
+    })
+
+    it('an untouched mount that is not initialized is still R0, not R-UNINIT', () => {
+      const { f } = uninitializedBump()
+      const head = git(f.parentDir, 'rev-parse', 'HEAD')
+      commitUnrelated(f.parentDir)
+      const r = runScript(f.parentDir, [
+        '--mode=block',
+        '--ref=HEAD',
+        `--target=${head}`,
+        '--require-initialized',
+      ])
+      expect(r.status).toBe(0)
+      expect(r.stdout).toContain('SKIP-PASS (R0)')
+      expect(r.stdout).not.toContain('R-UNINIT')
+    })
+
+    it('a non-blocking mount prints WARN and exits 0 with the flag, as for every other rule', () => {
+      const f = track(buildFixture())
+      const gitmodulesPath = join(f.parentDir, '.gitmodules')
+      writeFileSync(
+        gitmodulesPath,
+        `${readFileSync(gitmodulesPath, 'utf8')}\n[submodule ".claude/skills"]\n\tpath = .claude/skills\n\turl = https://example.invalid/s.git\n\tbranch = skills\n`
+      )
+      git(f.parentDir, 'add', '.gitmodules')
+      git(f.parentDir, 'commit', '-q', '-m', 'register strategy mount')
+      const c1 = git(f.parentDir, 'rev-parse', 'HEAD')
+      git(
+        f.parentDir,
+        'update-index',
+        '--add',
+        '--cacheinfo',
+        `160000,${FAKE_SHA_1},.claude/skills`
+      )
+      git(f.parentDir, 'commit', '-q', '-m', 'bump an uninitialized non-blocking mount')
+
+      const r = runScript(f.parentDir, [
+        '--mode=block',
+        '--ref=HEAD',
+        `--target=${c1}`,
+        '--require-initialized',
+      ])
+      expect(r.status).toBe(0)
+      expect(r.stdout).toContain(
+        'WARN (non-blocking mount) [.claude/skills]: R-UNINIT: .claude/skills is not checked out'
+      )
+      // Presence control: the blocking mount takes the FAIL path for the same shape.
+      expect(r.stdout).not.toContain('FAIL [.claude/skills]')
+    })
+  })
+
   it('--before overrides --target as the source of B (post-merge B_prev reconstruction, Wave 2 usage)', () => {
     const f = track(buildFixture())
     // --target points at a commit registering an UNRESOLVABLE B (would

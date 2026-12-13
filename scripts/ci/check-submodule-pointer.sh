@@ -32,6 +32,12 @@
 #                  mount's remote (R8/R9). Default: true (a local
 #                  --mode=warn run uses the developer's own git
 #                  credentials, not a CI-issued PAT).
+#   --require-initialized  (SMI-7345) A touched mount that is not checked out is
+#                  a FAIL (R-UNINIT) instead of a SKIP. CI passes it when the
+#                  fetch step decided to fetch, so a missing checkout can never
+#                  read as a pass. A non-blocking mount prints WARN and exits 0,
+#                  as for every other rule. Default: off (a developer's local
+#                  push is never blocked by an uninitialized submodule).
 #
 # Generic over every .gitmodules entry (parse_gitmodules_mounts /
 # get_mount_field in check-submodule-pointer.helpers.sh mirror
@@ -111,6 +117,7 @@ REF="HEAD"
 TARGET="origin/main"
 BEFORE=""
 PAT_AVAILABLE="true"
+REQUIRE_INITIALIZED=0
 
 for arg in "$@"; do
     case "$arg" in
@@ -119,6 +126,7 @@ for arg in "$@"; do
         --target=*) TARGET="${arg#*=}" ;;
         --before=*) BEFORE="${arg#*=}" ;;
         --pat-available=*) PAT_AVAILABLE="${arg#*=}" ;;
+        --require-initialized) REQUIRE_INITIALIZED=1 ;;
         *)
             echo "check-submodule-pointer.sh: unknown argument: $arg" >&2
             exit 2
@@ -127,7 +135,7 @@ for arg in "$@"; do
 done
 
 if [ "$MODE" != "block" ] && [ "$MODE" != "warn" ]; then
-    echo "Usage: $0 --mode=<block|warn> [--ref=<ref>] [--target=<ref>] [--before=<sha>] [--pat-available=<true|false>]" >&2
+    echo "Usage: $0 --mode=<block|warn> [--ref=<ref>] [--target=<ref>] [--before=<sha>] [--pat-available=<true|false>] [--require-initialized]" >&2
     exit 2
 fi
 
@@ -176,7 +184,7 @@ while IFS= read -r MOUNT; do
     BLOCKING=0
     is_blocking_mount "$MOUNT" && BLOCKING=1
 
-    evaluate_mount "$REPO_ROOT" "$MOUNT" "$REF" "$DIFF_BASE" "$CHANGED_FILES" "$MODE" "$PAT_AVAILABLE" "$BLOCKING"
+    evaluate_mount "$REPO_ROOT" "$MOUNT" "$REF" "$DIFF_BASE" "$CHANGED_FILES" "$MODE" "$PAT_AVAILABLE" "$BLOCKING" "$REQUIRE_INITIALIZED"
     MOUNT_STATUS=$?
 
     if [ "$MOUNT_STATUS" -ne 0 ] && [ "$BLOCKING" -eq 1 ] && [ "$MODE" = "block" ]; then

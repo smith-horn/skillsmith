@@ -60,40 +60,41 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
 
-      - name: Fetch docs/internal submodule (best-effort)
-        # docs/internal is a private repo requiring STRATEGY_SUBMODULE_PAT.
-        # Mirrors docs-folder-index.yml:52-67's exact pattern: external-
-        # contributor (fork) PRs never receive repo secrets on the
-        # `pull_request` event, so STRATEGY_SUBMODULE_PAT is naturally empty
-        # there — pat_available=false below, which correctly routes those
-        # PRs to R8 ("external contributors cannot bump docs/internal") if
-        # they touch the mount, or R9 (skip) if they don't. Deliberately
-        # NOT pull_request_target (code-execution hazard for a job whose
-        # sibling job holds a write-scoped PAT) — R8's hard fail on fork
-        # PRs is the correct behavior, not a gap.
+      - name: Fetch private submodules
+        # SMI-7345: only the mounts this PR moves are fetched, so a PR that
+        # touches none needs no token (decision=none). A trusted run that
+        # cannot fetch fails here naming the fault; only a fork PR (ack) runs
+        # without the mounts, and then R8 fails it if it bumps one. The
+        # credential is persisted for the script's own `git fetch` and removed
+        # by the always() step at the end. Deliberately NOT pull_request_target
+        # (code-execution hazard for a job whose sibling holds a write PAT).
         id: fetch
-        env:
-          STRATEGY_SUBMODULE_PAT: ${{ secrets.STRATEGY_SUBMODULE_PAT }}
-        run: |
-          set -uo pipefail
-          if [ -n "${STRATEGY_SUBMODULE_PAT:-}" ]; then
-            git config --global url."https://x-access-token:${STRATEGY_SUBMODULE_PAT}@github.com/".insteadOf "https://github.com/"
-            echo "pat_available=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "pat_available=false" >> "$GITHUB_OUTPUT"
-          fi
-          git submodule update --init docs/internal || \
-            echo "::warning::docs/internal submodule fetch failed; check-submodule-pointer.sh will FAIL (R8) if this PR touches docs/internal, or SKIP otherwise"
+        uses: ./.github/actions/fetch-private-submodules
+        with:
+          paths: docs/internal .claude/skills .claude/plans .claude/hive-mind
+          token: ${{ secrets.STRATEGY_SUBMODULE_PAT }}
+          verify: remote
+          touched-mode: diff
+          persist-credential: 'true'
+          base-sha: ${{ github.event.pull_request.base.sha }}
 
       - name: Run ancestry check
         id: check
+        env:
+          # ack (fork PR, no secrets) -> false, so R8 fails a bump; otherwise
+          # true. --require-initialized only when the fetch step decided to
+          # fetch, so a missing checkout is R-UNINIT, never a SKIP.
+          PAT_AVAILABLE: ${{ steps.fetch.outputs.decision == 'ack' && 'false' || 'true' }}
+          REQUIRE_INITIALIZED: ${{ steps.fetch.outputs.decision == 'run' && '--require-initialized' || '' }}
         run: |
           set +e
+          # shellcheck disable=SC2086  # REQUIRE_INITIALIZED is a flag or empty
           ./scripts/ci/check-submodule-pointer.sh \
             --mode=block \
             --ref="${{ github.event.pull_request.head.sha }}" \
             --target="origin/${{ github.event.pull_request.base.ref }}" \
-            --pat-available="${{ steps.fetch.outputs.pat_available }}" \
+            --pat-available="$PAT_AVAILABLE" \
+            $REQUIRE_INITIALIZED \
             > /tmp/pointer-check-output.txt 2>&1
           EXIT_CODE=$?
           set -e
@@ -114,6 +115,12 @@ jobs:
           fi
 
           exit "$EXIT_CODE"
+
+      - name: Remove persisted submodule credential
+        if: always()
+        uses: ./.github/actions/fetch-private-submodules-cleanup
+        with:
+          token: ${{ secrets.STRATEGY_SUBMODULE_PAT }}
 
   pointer-autorepair:
     name: pointer-autorepair
@@ -166,30 +173,21 @@ jobs:
             echo "before_sha=$RAW_BEFORE" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Fetch docs/internal submodule (best-effort)
-        # Unlike pointer-check (a required check with no other recourse), a
-        # fetch failure here just skips this run — matching
-        # docs-folder-index.yml's continue-on-error + warn precedent for the
-        # identical fetch operation. The next push-triggered run gets a
-        # fresh attempt.
+      - name: Fetch private submodules
+        # SMI-7345 (owner decision B): a fetch failure fails this job, a red run
+        # on main naming the fault, instead of skipping it. The credential is
+        # persisted for the script's own fetch and removed by the always() step.
         id: fetch
-        continue-on-error: true
-        env:
-          STRATEGY_SUBMODULE_PAT: ${{ secrets.STRATEGY_SUBMODULE_PAT }}
-        run: |
-          set -euo pipefail
-          if [ -n "${STRATEGY_SUBMODULE_PAT:-}" ]; then
-            git config --global url."https://x-access-token:${STRATEGY_SUBMODULE_PAT}@github.com/".insteadOf "https://github.com/"
-          fi
-          git submodule update --init docs/internal
-
-      - name: Skip run — submodule fetch failed (R-FETCH)
-        if: steps.fetch.outcome == 'failure'
-        run: |
-          echo "::warning::docs/internal submodule fetch failed (R-FETCH) — skipping this pointer-autorepair run entirely; the next push-triggered run gets a fresh attempt."
+        uses: ./.github/actions/fetch-private-submodules
+        with:
+          paths: docs/internal
+          token: ${{ secrets.STRATEGY_SUBMODULE_PAT }}
+          verify: remote
+          touched-mode: always
+          persist-credential: 'true'
 
       - name: Evaluate and act
-        if: steps.fetch.outcome == 'success'
+        if: steps.fetch.outputs.decision == 'run'
         env:
           GITHUB_SHA: ${{ github.sha }}
           BEFORE_SHA: ${{ steps.before.outputs.before_sha }}
@@ -197,3 +195,9 @@ jobs:
           MAIN_PUSH_PAT: ${{ secrets.SKILLSMITH_MAIN_PUSH_PAT }}
           GITHUB_REPOSITORY: ${{ github.repository }}
         run: ./scripts/ci/submodule-pointer-autorepair.sh
+
+      - name: Remove persisted submodule credential
+        if: always()
+        uses: ./.github/actions/fetch-private-submodules-cleanup
+        with:
+          token: ${{ secrets.STRATEGY_SUBMODULE_PAT }}

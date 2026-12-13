@@ -1,0 +1,89 @@
+name: Fetch private submodules
+description: >-
+  SMI-7345 (ADR-186 shape). Fetch the private submodules a job needs, or fail
+  with a message naming the fault. Resolves which requested mounts are touched
+  first; a run that touches none needs no token and stops with decision=none.
+  Classifies the lane from event data (never github.actor), then decides run,
+  ack or fail. A trusted run that cannot fetch fails here; an expired token is
+  never read as "external contributor".
+
+inputs:
+  paths:
+    description: Space-separated submodule mount paths the job needs.
+    required: true
+  token:
+    description: STRATEGY_SUBMODULE_PAT. Empty on lanes that receive no secrets.
+    required: false
+    default: ''
+  verify:
+    description: >-
+      checkout (HEAD must equal the gitlink) or remote (the clone and its
+      origin must exist; a failed update is left to the pointer script).
+    required: true
+  touched-mode:
+    description: always (every path with a gitlink counts) or diff (gitlink differs from base-sha).
+    required: true
+  persist-credential:
+    description: >-
+      true writes the credential rewrite to global git config for later steps in
+      the job; the consumer must run fetch-private-submodules-cleanup in an
+      if: always() step. false (default) passes it to the fetch commands only.
+    required: false
+    default: 'false'
+  base-sha:
+    description: Base commit for touched-mode diff. Empty on push.
+    required: false
+    default: ''
+
+outputs:
+  decision:
+    description: run, ack or none. Absent when a step failed.
+    value: ${{ steps.decide.outputs.decision || steps.resolve.outputs.decision }}
+  touched:
+    description: Space-separated requested paths that are touched.
+    value: ${{ steps.resolve.outputs.touched }}
+
+runs:
+  using: composite
+  steps:
+    - name: Resolve touched submodule mounts
+      id: resolve
+      shell: bash
+      env:
+        PATHS: ${{ inputs.paths }}
+        TOUCHED_MODE: ${{ inputs.touched-mode }}
+        BASE_SHA: ${{ inputs.base-sha }}
+      run: bash scripts/ci/fetch-private-submodules.sh resolve
+
+    # No fallback: if the classifier cannot run, this job fails here.
+    - name: Classify lane
+      id: classify
+      if: ${{ steps.resolve.outputs.touched != '' }}
+      shell: bash
+      env:
+        EVENT_NAME: ${{ github.event_name }}
+        REF: ${{ github.ref }}
+        HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+        THIS_REPO: ${{ github.repository }}
+        PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+      run: bash scripts/ci/declare-git-crypt-lane.sh classify
+
+    - name: Decide private submodule fetch
+      id: decide
+      if: ${{ steps.resolve.outputs.touched != '' }}
+      shell: bash
+      env:
+        LANE_CLASS: ${{ steps.classify.outputs.lane_class }}
+        TOUCHED: ${{ steps.resolve.outputs.touched }}
+        TOKEN: ${{ inputs.token }}
+      run: bash scripts/ci/fetch-private-submodules.sh decide
+
+    - name: Fetch and verify private submodules
+      if: ${{ steps.decide.outputs.decision == 'run' }}
+      shell: bash
+      env:
+        TOUCHED: ${{ steps.resolve.outputs.touched }}
+        TOKEN: ${{ inputs.token }}
+        VERIFY: ${{ inputs.verify }}
+        PERSIST: ${{ inputs.persist-credential }}
+      run: bash scripts/ci/fetch-private-submodules.sh fetch

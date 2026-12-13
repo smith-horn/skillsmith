@@ -26,7 +26,15 @@
 
 import { describe, it, expect, afterEach } from 'vitest'
 import { execFileSync, spawnSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, writeFileSync, rmSync, chmodSync, readFileSync } from 'node:fs'
+import {
+  mkdirSync,
+  mkdtempSync,
+  writeFileSync,
+  rmSync,
+  chmodSync,
+  readFileSync,
+  copyFileSync,
+} from 'node:fs'
 import { join, resolve, dirname } from 'node:path'
 import { tmpdir } from 'node:os'
 import { fileURLToPath } from 'node:url'
@@ -429,5 +437,55 @@ describe('submodule-pointer-autorepair.sh — exit-code-2-vs-1 distinction (SMI-
     // either of the two calls that reference it.
     const calls = readLog(logFile)
     expect(calls).toEqual(['label create', 'issue list', 'issue create'])
+  })
+})
+
+// SMI-7345: the rule parser must extract R-FETCH and R-UNINIT, not only R<digits>.
+// An earlier `(R[0-9]+)` pattern did not match them, so sed echoed the WHOLE line.
+// The script is copied into a scratch tree beside a stub evaluator that prints a
+// chosen FAIL line, so the parser runs exactly as in production against any rule.
+describe('submodule-pointer-autorepair.sh — rule parser (SMI-7345)', () => {
+  function runWithStubFailLine(failLine: string): RunResult {
+    const root = makeFixtureTempDir('spa-parser-fixture')
+    createdRoots.push(root)
+    const ci = join(root, 'scripts', 'ci')
+    mkdirSync(ci, { recursive: true })
+    for (const f of ['submodule-pointer-autorepair.sh', 'git-env-sanitize.sh']) {
+      copyFileSync(join(REPO_ROOT, 'scripts', 'ci', f), join(ci, f))
+    }
+    const stub = join(ci, 'check-submodule-pointer.sh')
+    writeFileSync(stub, `#!/usr/bin/env bash\ncat <<'OUT'\n${failLine}\nOUT\nexit 1\n`)
+    chmodSync(stub, 0o755)
+    initRepo(root, 'main')
+    const fakeGhDir = makeFakeGhDir()
+    // Run the COPY (its REPO_ROOT is the scratch tree), not the real script.
+    const result = spawnSync('bash', [join(ci, 'submodule-pointer-autorepair.sh')], {
+      cwd: root,
+      encoding: 'utf8',
+      env: makeFixtureEnv({
+        PATH: `${fakeGhDir}:${process.env.PATH ?? ''}`,
+        GITHUB_SHA: FAKE_SHA_1,
+        BEFORE_SHA: FAKE_SHA_1,
+        GITHUB_REPOSITORY: 'smith-horn/skillsmith',
+        SHADOW: '1',
+        MAIN_PUSH_PAT: '',
+        SPA_TEST_GH_LOG: join(fakeGhDir, 'calls.log'),
+      }),
+    })
+    return { status: result.status ?? -1, stdout: result.stdout ?? '', stderr: result.stderr ?? '' }
+  }
+
+  it.each([
+    ['FAIL [docs/internal]: R1: `deadbeef` was never pushed', 'R1'],
+    ['FAIL [docs/internal]: R11: cannot be resolved', 'R11'],
+    ['FAIL [docs/internal]: R-FETCH: infra: fetch failed, not a content problem', 'R-FETCH'],
+    [
+      'FAIL [docs/internal]: R-UNINIT: docs/internal is not checked out, but this run was expected to fetch it. Check the fetch step above.',
+      'R-UNINIT',
+    ],
+  ])('%s -> matched rule %s', (failLine, rule) => {
+    const r = runWithStubFailLine(failLine)
+    expect(r.status).toBe(0)
+    expect(r.stdout.split('\n')).toContain(`[pointer-autorepair] matched rule: ${rule}`)
   })
 })

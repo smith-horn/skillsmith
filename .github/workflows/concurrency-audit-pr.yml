@@ -63,30 +63,23 @@ jobs:
           fetch-depth: 0
           # SMI-4902 retro: submodules: false here. The strategy submodule
           # (.claude/skills) and docs/internal are private repos requiring a
-          # PAT. actions/checkout treats submodule-fetch failure as fatal —
-          # external contributors and PRs without STRATEGY_SUBMODULE_PAT secret
-          # would hard-fail at this step instead of degrading to the "scripts
-          # not found, skip" branch below. We fetch the submodules in a
-          # separate continue-on-error step so the audit no-ops gracefully
-          # when the PAT is absent.
+          # PAT, and actions/checkout treats submodule-fetch failure as fatal.
+          # The "Fetch private submodules" step below fetches them with a
+          # named failure for trusted runs and a declared skip for forks
+          # (SMI-7345).
 
-      - name: Fetch submodules (best-effort)
-        # SMI-4902 retro: keep going on submodule-clone failure so the
-        # "Verify scanner scripts present" step can short-circuit cleanly.
-        # External-contributor PRs lacking STRATEGY_SUBMODULE_PAT land here.
-        # audit:allow-continue-on-error — see step comment.
-        continue-on-error: true
-        env:
-          STRATEGY_SUBMODULE_PAT: ${{ secrets.STRATEGY_SUBMODULE_PAT }}
-        run: |
-          set -euo pipefail
-          if [ -n "${STRATEGY_SUBMODULE_PAT:-}" ]; then
-            # Use the PAT to clone the private submodules. Rewrite the github.com URL
-            # for the duration of this step only.
-            git config --global url."https://x-access-token:${STRATEGY_SUBMODULE_PAT}@github.com/".insteadOf "https://github.com/"
-          fi
-          git submodule update --init --recursive .claude/skills docs/internal || \
-            echo "::warning::submodule fetch failed; subsequent audit will short-circuit"
+      - name: Fetch private submodules
+        # SMI-7345: a trusted run that cannot fetch fails here, naming the
+        # fault. Only a fork PR (decision=ack) runs without the submodules.
+        # Fetch-only credential: the scanner scripts fetched below are strategy
+        # repo code, so no later step may inherit the token.
+        id: fetch
+        uses: ./.github/actions/fetch-private-submodules
+        with:
+          paths: .claude/skills docs/internal
+          token: ${{ secrets.STRATEGY_SUBMODULE_PAT }}
+          verify: checkout
+          touched-mode: always
 
       - name: Unlock git-crypt
         # Required so that any encrypted plan content (none today, but future-
@@ -126,15 +119,22 @@ jobs:
 
       - name: Verify scanner scripts present
         id: scripts
+        env:
+          FETCH_DECISION: ${{ steps.fetch.outputs.decision }}
         run: |
           set -euo pipefail
           SCAN_DIFF=.claude/skills/concurrency-auditor/scripts/scan-diff.sh
           SCAN_PLAN=.claude/skills/concurrency-auditor/scripts/scan-plan.sh
-          if [[ ! -f "$SCAN_DIFF" || ! -f "$SCAN_PLAN" ]]; then
-            echo "::warning::concurrency-auditor scripts not found. The strategy submodule may not be checked out (external contributors lack PAT access). Skipping audit."
-            echo "present=false" >> "$GITHUB_OUTPUT"
-          else
+          if [[ -f "$SCAN_DIFF" && -f "$SCAN_PLAN" ]]; then
             echo "present=true" >> "$GITHUB_OUTPUT"
+          elif [[ "$FETCH_DECISION" == "run" ]]; then
+            # SMI-7345: the fetch succeeded and was verified, so absent scripts
+            # are a fault in the pointer or the strategy repo, never a skip.
+            echo "::error::concurrency-auditor scripts are missing although the private submodules were fetched and verified. Check the .claude/skills pointer."
+            exit 1
+          else
+            echo "::warning::concurrency-auditor scripts not available (fetch decision=${FETCH_DECISION}; fork PRs receive no secrets). Skipping audit."
+            echo "present=false" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Resolve PR base + diff
