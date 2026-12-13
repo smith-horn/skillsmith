@@ -376,7 +376,9 @@ row restore-tar-fails-no-twin "$(called run)" "a twin was started after the fail
 fresh && run natives $G
 nb=$(runtxt | grep -c '^blob ') || true
 ng=$(runtxt | grep -cE '^blob [0-9a-f]{40} ') || true
-row run-txt-blobs "$([ "$ng" = "$nb" ] && [ "$nb" -ge 10 ] && echo 0 || echo 1)" "$nb blob lines, $ng well-formed: $(runtxt | grep '^blob ' | tr '\n' ';' | cut -c1-300)"
+wantb=$({ printf '%s\n' $COPY_SET; printf '%s\n' ruflo-twin.sh ruflo-twin-stub-rows.sh ruflo-twin.test.ts ruflo-twin-judges.test.ts; } | LC_ALL=C sort | tr '\n' ' ')
+gotb=$(runtxt | awk '/^blob /{n=split($3,p,"/"); print p[n]}' | LC_ALL=C sort | tr '\n' ' ')
+row run-txt-blobs "$([ "$ng" = "$nb" ] && [ "$gotb" = "$wantb" ] && echo 0 || echo 1)" "$nb blob lines, $ng well-formed; files differ from the copy set plus runner and tests: got [$gotb] want [$wantb]"
 # ...and a file that can't be hashed, or a failed read of any other recorded value, stops the run.
 rm -f "$CO/sh/repo/scripts/tests/ruflo-twin.test.ts"
 fresh && run natives $G
