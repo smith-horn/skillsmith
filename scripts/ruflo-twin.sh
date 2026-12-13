@@ -218,13 +218,16 @@ DOCKER_USED=1 # from here on cleanup lists the label, even when a docker call it
 st=$(dk info --format '{{.SystemTime}}') || die 4 "docker info failed"
 [[ $st =~ $TS_RE ]] || die 4 "docker info SystemTime unparsable: $st"
 START="${BASH_REMATCH[1]}Z"
-{
-  printf 'runid=%s\nstarted=%s\nargv=%s\nhead=%s\npin=%s\nxdg=%s\ntransformers_cache=%s\n' \
-    "$RUNID" "$START" "$ARGV" "$HEAD_SHA" "$PIN" "$XDG" "$TCACHE"
-  for f in $RUNNER_FILES; do echo "blob $(git -C "$CHECKOUT" hash-object "$f") $f"; done
-} >"$OUT/RUN.txt"
-echo "docker_context=$(dk context show)" >>"$OUT/RUN.txt"
-echo "docker_server=$(dk version --format '{{.Server.Version}}')" >>"$OUT/RUN.txt"
+# Each recorded value is its own assignment: a substitution inside echo would hide a failure.
+printf 'runid=%s\nstarted=%s\nargv=%s\nhead=%s\npin=%s\nxdg=%s\ntransformers_cache=%s\n' \
+  "$RUNID" "$START" "$ARGV" "$HEAD_SHA" "$PIN" "$XDG" "$TCACHE" >"$OUT/RUN.txt"
+for f in $RUNNER_FILES; do
+  blob=$(git -C "$CHECKOUT" hash-object "$f") || die 4 "hash-object failed: $f"
+  echo "blob $blob $f" >>"$OUT/RUN.txt"
+done
+ctx=$(dk context show) || die 4 "docker context show failed"
+srv=$(dk version --format '{{.Server.Version}}') || die 4 "docker version failed"
+printf 'docker_context=%s\ndocker_server=%s\n' "$ctx" "$srv" >>"$OUT/RUN.txt"
 
 image_id() { # ref -> IMG_ID; refuses an image that declares volumes (an anonymous volume escapes the label)
   local out

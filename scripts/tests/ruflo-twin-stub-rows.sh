@@ -61,8 +61,8 @@ code_of() { # a helper's exit code: inspect_code, for the containers whose argv 
   echo "$c"
 }
 case "$1" in
-  context) echo default ;;
-  version) echo 99.0.0-stub ;;
+  context) [ -e "$S/context_fail" ] && exit 1; echo default ;;
+  version) [ -e "$S/version_fail" ] && exit 1; echo 99.0.0-stub ;;
   info) fx systemtime || date -u +%Y-%m-%dT%H:%M:%S.123456789Z ;;
   image)
     for r in "$@"; do :; done
@@ -142,6 +142,7 @@ mk() { # name [mutation-function] -> CO (checkout root holds sh/ = Smith-Horn, s
   cp "$REPO/docker-compose.yml" "$REPO/Dockerfile" "$r/"
   printf 'RUFLO_CLI_PIN=3.84.0\n' >"$r/scripts/mcp-ruflo-launcher.sh"
   for f in $COPY_SET; do : >"$r/scripts/ruflo-acceptance/$f"; done
+  for f in ruflo-twin-stub-rows.sh ruflo-twin.test.ts ruflo-twin-judges.test.ts; do : >"$r/scripts/tests/$f"; done
   mv "$r/scripts/ruflo-acceptance/ruflo-bridge-verdict.mjs" "$r/scripts/ruflo-acceptance/is-main-module.mjs" "$r/scripts/lib/"
   [ $# -ge 2 ] && "$2" "$r"
   git -C "$r" init -q && git -C "$r" add -A
@@ -176,6 +177,7 @@ called() { # subcommand [second word] -> count of such stub calls
   awk -v a="$1" -v b="${2:-}" '/^CALL /{ k = 0; next } /^A /{ k++; if (k == 1) f = substr($0, 3); if (k == 1 && b == "" && f == a) c++; if (k == 2 && b != "" && f == a && substr($0, 3) == b) c++ } END { print c + 0 }' "$CO/state/log"
 }
 summary() { cat "$CO"/sh/ruflo-twin-runs/run-*/SUMMARY.txt 2>/dev/null; }
+runtxt() { cat "$CO"/sh/ruflo-twin-runs/run-*/RUN.txt 2>/dev/null; }
 calls_of() { # one line per call: "verb arg arg ..." (first word filtered by $1, a regex)
   awk -v want="$1" 'function f() { if (n && a[1] ~ want) { s = a[1]; for (i = 2; i <= n; i++) s = s " " a[i]; print s } n = 0 }
     /^CALL /{ f(); next } /^A /{ a[++n] = substr($0, 3) } END { f() }' "$CO/state/log"
@@ -370,6 +372,20 @@ want_rc restored-non-regular 4 && row restored-non-regular-reason "$(yes0 err_ha
 fresh && echo 2 >"$CO/state/inspect_code" && echo -xzf >"$CO/state/fail_on" && run rehearse $R
 want_rc restore-tar-fails 4 && row restore-tar-fails-reason "$(yes0 err_has 'restore into ctl failed')" "reason"
 row restore-tar-fails-no-twin "$(called run)" "a twin was started after the failed restore"
+# RUN.txt binds each verdict to reviewed blobs: every runner file gets a 40-hex blob in a normal run...
+fresh && run natives $G
+nb=$(runtxt | grep -c '^blob ') || true
+ng=$(runtxt | grep -cE '^blob [0-9a-f]{40} ') || true
+row run-txt-blobs "$([ "$ng" = "$nb" ] && [ "$nb" -ge 10 ] && echo 0 || echo 1)" "$nb blob lines, $ng well-formed: $(runtxt | grep '^blob ' | tr '\n' ';' | cut -c1-300)"
+# ...and a file that can't be hashed, or a failed read of any other recorded value, stops the run.
+rm -f "$CO/sh/repo/scripts/tests/ruflo-twin.test.ts"
+fresh && run natives $G
+want_rc hash-object-fails 4 && row hash-object-fails-reason "$(yes0 err_has 'hash-object failed')" "reason"
+: >"$CO/sh/repo/scripts/tests/ruflo-twin.test.ts"
+fresh && touch "$CO/state/context_fail" && run natives $G
+want_rc context-fails 4 && row context-fails-reason "$(yes0 err_has 'docker context show failed')" "reason"
+fresh && touch "$CO/state/version_fail" && run natives $G
+want_rc version-fails 4 && row version-fails-reason "$(yes0 err_has 'docker version failed')" "reason"
 fresh && touch "$CO/state/cp_fail" && run natives $G
 want_rc twin-cp-fails 4 && row twin-cp-fails-reason "$(yes0 err_has 'twin-harness.mjs into cand failed')" "reason"
 
