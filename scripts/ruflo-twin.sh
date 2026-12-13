@@ -300,7 +300,7 @@ start_twin() { # role image -> TWIN (makes the role's volume unless it already e
   if [ "$PROFILE" = r6 ]; then env+=(-e HOME=/twin/out/r6-empty-home); else env+=(-e "TRANSFORMERS_CACHE=$TCACHE"); fi
   [ "$MODE" = embed ] && [ "$BRIDGE" = off ] && env+=(-e CLAUDE_FLOW_DISABLE_BRIDGE=1)
   new_ctr run "ruflo-twin-$RUNID-$1" "$2" none "volume:ruflo-twin-$RUNID-$1:/srv/ruflo:true" \
-    --init --cpus 2 --memory 2g -v "ruflo-twin-$RUNID-$1:/srv/ruflo" -w /srv/ruflo "${env[@]}" \
+    --cpus 2 --memory 2g -v "ruflo-twin-$RUNID-$1:/srv/ruflo" -w /srv/ruflo "${env[@]}" \
     --entrypoint sleep "$2" infinity
   TWIN=$NEWID
   dk exec "$TWIN" mkdir -p /twin/out || die 4 "mkdir /twin/out in $1 failed"
@@ -385,9 +385,7 @@ case "$MODE" in
     collect ctl; TWIN=$CAND
     dk cp "$OUT/ctl-out/probe-control.json" "$CAND:/twin/out/control-probe.json" || die 4 "copying the control probe failed"
     hx probe-compare compare
-    # --init (mirroring compose init: true) makes Docker add exactly these three lines; whole lines only.
-    outside=$(awk '$0 == "C /usr" || $0 == "C /usr/sbin" || $0 == "A /usr/sbin/docker-init" { next }
-      { p = $2 } p != "/srv" && p != "/srv/ruflo" && p !~ /^\/srv\/ruflo\// && p != "/twin" && p !~ /^\/twin\// { print }' "$OUT/docker-diff.txt") ||
+    outside=$(awk '{ p = $2 } p != "/srv" && p != "/srv/ruflo" && p !~ /^\/srv\/ruflo\// && p != "/twin" && p !~ /^\/twin\// { print }' "$OUT/docker-diff.txt") ||
       die 4 "reading the docker diff failed"
     if [ -n "$outside" ]; then
       echo "VERDICT V-10-diff FAIL writes outside /srv/ruflo: $(printf '%s' "$outside" | tr '\n' ';')" >>"$VERDICTS"

@@ -205,7 +205,7 @@ x_ver() { echo "create --pull never --name ruflo-twin-R-version-$1 $X_LABEL --ne
 x_twin() { # role image extra-env...
   local role=$1 img=$2
   shift 2
-  echo "run --pull never --name ruflo-twin-R-$role $X_LABEL --network none -d --init --cpus $CPUS --memory $MEM -v ruflo-twin-R-$role:/srv/ruflo -w /srv/ruflo -e XDG_CONFIG_HOME=/srv/ruflo/.config -e CLAUDE_FLOW_LOG_LEVEL=info -e CLAUDE_FLOW_MEMORY_BACKEND=sqlite $* --entrypoint sleep $img infinity"
+  echo "run --pull never --name ruflo-twin-R-$role $X_LABEL --network none -d --cpus $CPUS --memory $MEM -v ruflo-twin-R-$role:/srv/ruflo -w /srv/ruflo -e XDG_CONFIG_HOME=/srv/ruflo/.config -e CLAUDE_FLOW_LOG_LEVEL=info -e CLAUDE_FLOW_MEMORY_BACKEND=sqlite $* --entrypoint sleep $img infinity"
 }
 TC='-e TRANSFORMERS_CACHE=/opt/ruflo-seed/node_modules/@huggingface/transformers/.cache'
 x_list() { echo "create --pull never --name ruflo-twin-R-list $X_LABEL --network none -v $ARCH:/twin-archive.tgz:ro --entrypoint tar $CAND -tvzf /twin-archive.tgz"; }
@@ -416,14 +416,10 @@ want_rc duplicate-rows 3 && row duplicate-rows-row "$(summary | grep -qx 'VERDIC
 fresh && echo 'C /root/.config/ruflo' >"$CO/state/diff" && run $P
 want_rc v10-diff-outside 1
 row v10-diff-reason "$(summary | grep -q '^VERDICT V-10-diff FAIL .*/root/.config/ruflo' && echo 0 || echo 1)" "reason"
-# --init's own three lines (measured on an idle --init container) pass; anything else under /usr still fails.
-INIT3='C /usr\nC /usr/sbin\nA /usr/sbin/docker-init\nA /srv\nA /srv/ruflo\nA /twin\n'
-fresh && printf "$INIT3" >"$CO/state/diff" && run $P
-want_rc v10-init-only 0
-fresh && printf "${INIT3}C /usr/sbin/docker-init\n" >"$CO/state/diff" && run $P
-want_rc v10-init-changed 1
-fresh && printf "${INIT3}A /usr/lib/x\n" >"$CO/state/diff" && run $P
-want_rc v10-other-usr 1 && row v10-other-usr-reason "$(summary | grep -q '^VERDICT V-10-diff FAIL .*/usr/lib/x' && echo 0 || echo 1)" "reason"
+# Twins run without --init (exec'd processes are never its children), so no /usr line is exempt:
+# the lines --init would add fail V-10-diff like any other write outside /srv/ruflo.
+fresh && printf 'C /usr\nC /usr/sbin\nA /usr/sbin/docker-init\nA /srv\nA /srv/ruflo\nA /twin\n' >"$CO/state/diff" && run $P
+want_rc v10-docker-init-fails 1 && row v10-docker-init-reason "$(summary | grep -q '^VERDICT V-10-diff FAIL .*/usr/sbin/docker-init' && echo 0 || echo 1)" "reason"
 
 # ---- checkout parses: commented line, wrong block, outside prefix -> 4 ---------------
 sub() { sed "$2" "$R1/$1" >"$R1/$1.new" && mv "$R1/$1.new" "$R1/$1"; } # file sed-expr
