@@ -1093,14 +1093,15 @@ describe.sequential('SMI-6975 typecheck-scripts.sh gate: PASS only when establis
         expect(() => prepareFixtureRun(fx)).not.toThrow()
         vi.stubEnv('TMPDIR', join(REPO_ROOT, 'scripts'))
         expect(() => prepareFixtureRun(fx)).toThrow('refused: inherited TMPDIR=')
-        // A relative value is judged from the fixture root (the gate's cwd), where
-        // this one lands inside the checkout.
+        // A relative value that climbs from the fixture root into the checkout is
+        // refused. (This case alone does not pin which base is used; the bare
+        // `scripts` case below does.)
         vi.stubEnv('TMPDIR', relative(fx.root, join(REPO_ROOT, 'scripts')))
         expect(() => prepareFixtureRun(fx), 'relative TMPDIR').toThrow('refused: inherited TMPDIR=')
         // And the base really is the fixture root, not this process's cwd: a bare
         // `scripts` is the fixture's own scripts/ there, but the checkout's from here.
         expect(
-          realpathSync(process.cwd()).startsWith(realpathSync(REPO_ROOT)),
+          `${realpathSync(process.cwd())}/`.startsWith(`${realpathSync(REPO_ROOT)}/`),
           'premise: vitest runs from the checkout'
         ).toBe(true)
         vi.stubEnv('TMPDIR', 'scripts')
