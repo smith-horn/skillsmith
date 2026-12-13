@@ -1,10 +1,13 @@
 /**
  * SMI-7348: the per-table autovacuum thresholds on public.skills, and their rollback.
  *
- * Text pins only (no database here). Each file's executable statements, with comments removed by a small SQL lexer,
- * must equal an exact list, so a commented-out ALTER, a second statement on another table (in any spelling) or a
- * reordered timeout all fail. The lock mode was measured on staging in a rolled-back transaction; the prod apply is
- * verified by reading pg_class.reloptions afterwards.
+ * Each SQL file must be a header of `--` comment lines (or blank lines), followed by a body that equals an exact
+ * string byte for byte. There is no SQL lexer to get wrong: any added character in the body (a block comment, a
+ * second statement on any table in any spelling, a changed value or order, a dangling `/*`) fails. A `--` line is a
+ * comment to its end in PostgreSQL, so the header cannot hold an executable statement or open a block comment.
+ *
+ * No database here. The lock mode was measured on staging in a rolled-back transaction; the prod apply is verified
+ * by reading pg_class.reloptions afterwards.
  */
 
 import { describe, it, expect } from 'vitest'
@@ -22,122 +25,77 @@ const ROLLBACK = resolve(
   'supabase/rollbacks/20261213000000_smi7348_skills_autovacuum_tuning_down.sql'
 )
 
-/**
- * Executable statements of a SQL script: `--` line comments and (nested) block comments removed outside
- * single-quoted strings, split on `;` outside strings, whitespace collapsed, padding inside parentheses dropped.
- */
-function statements(sql: string): string[] {
-  let out = ''
-  let i = 0
-  let depth = 0
-  let inString = false
-  while (i < sql.length) {
-    const c = sql[i]
-    const n = sql[i + 1]
-    if (depth > 0) {
-      if (c === '/' && n === '*') {
-        depth++
-        i += 2
-      } else if (c === '*' && n === '/') {
-        depth--
-        i += 2
-        out += ' '
-      } else i++
-    } else if (inString) {
-      out += c
-      if (c === "'" && n === "'") {
-        out += n
-        i += 2
-      } else {
-        if (c === "'") inString = false
-        i++
-      }
-    } else if (c === "'") {
-      inString = true
-      out += c
-      i++
-    } else if (c === '-' && n === '-') {
-      while (i < sql.length && sql[i] !== '\n') i++
-    } else if (c === '/' && n === '*') {
-      depth = 1
-      i += 2
-    } else {
-      out += c
-      i++
-    }
-  }
-  const parts: string[] = []
-  let cur = ''
-  let quoted = false
-  for (const c of out) {
-    if (c === "'") quoted = !quoted
-    if (c === ';' && !quoted) {
-      parts.push(cur)
-      cur = ''
-    } else cur += c
-  }
-  parts.push(cur)
-  return parts
-    .map((s) => s.replace(/\s+/g, ' ').replace(/\(\s+/g, '(').replace(/\s+\)/g, ')').trim())
-    .filter((s) => s.length > 0)
+const MIGRATION_BODY = `BEGIN;
+
+SET LOCAL lock_timeout = '3s';
+SET LOCAL statement_timeout = '10s';
+
+ALTER TABLE public.skills SET (
+  autovacuum_vacuum_scale_factor = 0.05,
+  autovacuum_analyze_scale_factor = 0.05
+);
+
+COMMIT;
+`
+
+const ROLLBACK_BODY = `BEGIN;
+
+SET LOCAL lock_timeout = '3s';
+SET LOCAL statement_timeout = '10s';
+
+ALTER TABLE public.skills RESET (
+  autovacuum_vacuum_scale_factor,
+  autovacuum_analyze_scale_factor
+);
+
+COMMIT;
+`
+
+/** Everything from the first line that is neither blank nor a `--` comment line, to the end of the file. */
+function body(text: string): string {
+  const lines = text.split('\n')
+  const first = lines.findIndex((line) => !/^(--.*)?$/.test(line))
+  return first === -1 ? '' : lines.slice(first).join('\n')
 }
 
-const MIGRATION_STATEMENTS = [
-  'BEGIN',
-  "SET LOCAL lock_timeout = '3s'",
-  "SET LOCAL statement_timeout = '10s'",
-  'ALTER TABLE public.skills SET (autovacuum_vacuum_scale_factor = 0.05, autovacuum_analyze_scale_factor = 0.05)',
-  'COMMIT',
-]
-const ROLLBACK_STATEMENTS = [
-  'BEGIN',
-  "SET LOCAL lock_timeout = '3s'",
-  "SET LOCAL statement_timeout = '10s'",
-  'ALTER TABLE public.skills RESET (autovacuum_vacuum_scale_factor, autovacuum_analyze_scale_factor)',
-  'COMMIT',
-]
-
-/** Keys inside the parentheses of a `SET (...)` or `RESET (...)` statement. */
-function keys(statement: string): string[] {
-  return /\(([^)]*)\)/
-    .exec(statement)![1]
+/** Keys inside the parentheses of the one `SET (...)` or `RESET (...)` in a body. */
+function keys(sql: string): string[] {
+  return /(?:SET|RESET) \(([^)]*)\)/
+    .exec(sql)![1]
     .split(',')
     .map((p) => p.split('=')[0].trim())
     .sort()
 }
 
-describe('SMI-7348 statement lexer (known positives and negatives)', () => {
-  const real = MIGRATION_STATEMENTS.map((s) => `${s};`).join('\n')
+describe('SMI-7348 body splitter (known positives and negatives)', () => {
+  const file = `-- header line\n-- another /* inert inside a line comment\n\n${MIGRATION_BODY}`
 
-  it('reproduces the expected list from a plain script with line comments', () => {
-    expect(statements(`-- header\n${real}\n-- trailer`)).toEqual(MIGRATION_STATEMENTS)
+  it('returns exactly the body after a header of -- and blank lines', () => {
+    expect(body(file)).toBe(MIGRATION_BODY)
   })
-  it('a block-commented ALTER is not an executable statement', () => {
-    const hidden = real.replace(/ALTER[^;]*;/, (m) => `/*\n${m}\n*/`)
-    expect(statements(hidden)).not.toContainEqual(MIGRATION_STATEMENTS[3])
+  it('a dangling /* after COMMIT changes the body', () => {
+    expect(body(`${file}/*\n`)).not.toBe(MIGRATION_BODY)
   })
-  it('a nested block comment hides everything up to its matching close', () => {
-    expect(statements('/* a /* b */ SELECT 1; */ COMMIT;')).toEqual(['COMMIT'])
+  it('a block comment in the header starts the body early', () => {
+    expect(body(`/* x */\n${file}`)).not.toBe(MIGRATION_BODY)
   })
-  it('a quoted second-table ALTER shows up as an extra statement', () => {
-    const extra = `${real}\nALTER TABLE "public"."audit_logs" SET (autovacuum_enabled = false);`
-    expect(statements(extra)).toHaveLength(MIGRATION_STATEMENTS.length + 1)
-  })
-  it('-- and ; inside a string literal are kept', () => {
-    expect(statements("SELECT 'a--b;c';")).toEqual(["SELECT 'a--b;c'"])
+  it('a BOM before the header makes the whole file the body', () => {
+    expect(body(`${String.fromCharCode(0xfeff)}${file}`)).not.toBe(MIGRATION_BODY)
   })
 })
 
 describeDecrypted([MIGRATION, ROLLBACK], 'SMI-7348 skills autovacuum thresholds', () => {
-  it('the migration runs exactly: BEGIN, both timeouts, the one SET on public.skills, COMMIT', () => {
-    expect(statements(readDecrypted(MIGRATION) as string)).toEqual(MIGRATION_STATEMENTS)
+  it('the migration body is exactly BEGIN, both timeouts, the one SET on public.skills, COMMIT', () => {
+    expect(body(readDecrypted(MIGRATION) as string)).toBe(MIGRATION_BODY)
   })
 
-  it('the rollback runs exactly: BEGIN, both timeouts, the one RESET on public.skills, COMMIT', () => {
-    expect(statements(readDecrypted(ROLLBACK) as string)).toEqual(ROLLBACK_STATEMENTS)
+  it('the rollback body is exactly BEGIN, both timeouts, the one RESET on public.skills, COMMIT', () => {
+    expect(body(readDecrypted(ROLLBACK) as string)).toBe(ROLLBACK_BODY)
   })
 
   it('the rollback resets exactly the keys the migration sets', () => {
-    expect(keys(ROLLBACK_STATEMENTS[3])).toEqual(keys(MIGRATION_STATEMENTS[3]))
+    expect(keys(ROLLBACK_BODY.replace(/\s+/g, ' '))).toEqual(
+      keys(MIGRATION_BODY.replace(/\s+/g, ' '))
+    )
   })
 })
