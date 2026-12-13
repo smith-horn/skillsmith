@@ -1,5 +1,5 @@
 /**
- * scripts/tests/ruflo-twin-judges.test.ts -- SMI-7320 twin judges (plan § Twin runner, 5a review G-H1).
+ * scripts/tests/ruflo-twin-judges.test.ts -- SMI-7320 twin judges (plan § Twin runner).
  *
  * The judges normally run inside a twin against /twin/out and /srv/ruflo. Here the four
  * judge files are copied into a temp "/twin" layout (with ruflo-bridge-verdict.mjs and
@@ -69,7 +69,12 @@ function judge(d: Dirs, ...args: string[]) {
     { encoding: 'utf8' }
   )
   const rec = JSON.parse(fs.readFileSync(path.join(d.out, `${args[0]}.json`), 'utf8'))
-  const status = (row: string) => rec.rows.find((x: { row: string }) => x.row === row)?.status
+  // Exactly one row per id: a judge that printed a row twice is itself a failure.
+  const status = (row: string) => {
+    const hits = rec.rows.filter((x: { row: string }) => x.row === row)
+    if (hits.length !== 1) throw new Error(`${row}: expected exactly one row, got ${hits.length}`)
+    return hits[0].status
+  }
   return { code: r.status, status, rec }
 }
 
@@ -140,10 +145,14 @@ function modelRoot(d: Dirs) {
 function embedCase(opts: {
   bridge: 'on' | 'off'
   r6?: boolean
+  noModelFiles?: boolean
+  badTrace?: boolean
   cli: (dir: string) => Record<string, unknown>
 }) {
   const d = dirs()
   const m = modelRoot(d)
+  if (opts.noModelFiles) fs.rmSync(path.join(m.root, 'Xenova'), { recursive: true })
+  if (opts.badTrace) fs.writeFileSync(path.join(d.out, 'trace-999.json'), 'not json')
   negative(d, 'embed-negative.json')
   put(
     d,
@@ -237,6 +246,15 @@ describe('embed: V-2b (a), V-2b (b), R-6', () => {
     expect([fb.status('V-2b-b'), fb.code]).toEqual(['FAIL', 1])
     const hook = embedCase({ bridge: 'off', cli: (dir) => ({ ...loaded(dir), hookErrors: 2 }) })
     expect([hook.status('V-2b-b'), hook.code]).toEqual(['INVALID', 3])
+    // A resolved fallback FAILs (b) even with no model open at all.
+    const fbOnly = embedCase({ bridge: 'off', cli: () => ({ modules: [FALLBACK] }) })
+    expect([fbOnly.status('V-2b-b'), fbOnly.code]).toEqual(['FAIL', 1])
+  })
+  it('model files absent (null digests): V-2b (b) and R-6 are INVALID, never a mismatch', () => {
+    const b = embedCase({ bridge: 'off', noModelFiles: true, cli: loaded })
+    expect([b.status('V-2b-b'), b.code]).toEqual(['INVALID', 3])
+    const r6 = embedCase({ bridge: 'off', r6: true, noModelFiles: true, cli: loaded })
+    expect([r6.status('R-6'), r6.code]).toEqual(['INVALID', 3])
   })
   it('R-6: PASS only on positive evidence; FAIL when the chain loaded the warmed model; INVALID on zero opens', () => {
     const p = embedCase({
@@ -248,18 +266,29 @@ describe('embed: V-2b (a), V-2b (b), R-6', () => {
       }),
     })
     expect([p.status('R-6'), p.code]).toEqual(['PASS', 0])
+    // A resolved fallback module is not proof the fallback answered: INVALID, never PASS.
     const fb = embedCase({ bridge: 'off', r6: true, cli: () => ({ modules: [FALLBACK] }) })
-    expect(fb.status('R-6')).toBe('PASS')
+    expect([fb.status('R-6'), fb.code]).toEqual(['INVALID', 3])
     const f = embedCase({ bridge: 'off', r6: true, cli: loaded })
     expect([f.status('R-6'), f.code]).toEqual(['FAIL', 1])
     const none = embedCase({ bridge: 'off', r6: true, cli: () => ({}) })
     expect([none.status('R-6'), none.code]).toEqual(['INVALID', 3])
+    // The outside-root open would make it PASS: only the "onnxruntime resolved, no create
+    // record" branch holds it INVALID.
+    const outsideOpen = { path: '/twin/out/r6-empty-home/.cache/ruflo/models/x.onnx' }
     const noCreate = embedCase({
       bridge: 'off',
       r6: true,
-      cli: (dir) => ({ ...loaded(dir), ortCreate: [] }),
+      cli: (dir) => ({ ...loaded(dir), ortCreate: [], opens: [outsideOpen] }),
     })
-    expect(noCreate.status('R-6')).toBe('INVALID')
+    expect([noCreate.status('R-6'), noCreate.code]).toEqual(['INVALID', 3])
+    const badTrace = embedCase({
+      bridge: 'off',
+      r6: true,
+      badTrace: true,
+      cli: (dir) => ({ ...loaded(dir), opens: [outsideOpen] }),
+    })
+    expect([badTrace.status('R-6'), badTrace.code]).toEqual(['INVALID', 3])
   })
 })
 

@@ -54,8 +54,8 @@ const NATIVE_PACKAGES = [
   '@agntcy/slim-bindings-linux-arm64-gnu',
   '@napi-rs/keyring-linux-arm64-gnu',
 ]
-// The reviewed list has exactly this many names, each in the seed lock (measured 2026-12-13);
-// an emptied or shortened list must not import its way to a PASS (S7).
+// The reviewed list has exactly this many names, each a node_modules entry of the seed lock;
+// an emptied or shortened list must not import its way to a PASS (SMI-7320 plan § Twin runner).
 const REVIEWED_NATIVE_COUNT = 12
 const EM_AARCH64 = 183
 // ---- resolution: CLI first, then @claude-flow/memory ------------------------------

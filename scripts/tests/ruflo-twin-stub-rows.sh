@@ -54,6 +54,12 @@ fx() { cat "$S/$1" 2>/dev/null; }
 drop() { grep -vxF "$2" "$S/$1" >"$S/$1.tmp" 2>/dev/null; mv "$S/$1.tmp" "$S/$1"; }
 after() { local i=0; while [ "$i" -lt "${#a[@]}" ]; do [ "${a[$i]}" = "$1" ] && { echo "${a[$((i + 1))]}"; return; }; i=$((i + 1)); done; }
 load() { a=(); while IFS= read -r l; do a+=("$l"); done <"$S/c.$1"; }
+code_of() { # a helper's exit code: inspect_code, for the containers whose argv holds fail_on (all if unset)
+  local c
+  c=$(fx inspect_code || echo 0)
+  if [ -e "$S/fail_on" ] && ! grep -qxF -- "$(fx fail_on)" "$S/c.$1"; then c=0; fi
+  echo "$c"
+}
 case "$1" in
   context) echo default ;;
   version) echo 99.0.0-stub ;;
@@ -72,10 +78,11 @@ case "$1" in
     case "$ep" in
       cat) printf '{\n  "name": "@claude-flow/cli",\n  "version": "%s",\n  "type": "module"\n}\n' "$(fx "version.${img#sha256:}")" ;;
       tar) case " ${a[*]} " in *" -tvzf "*) fx tarlist ;; esac ;;
-    esac ;;
+    esac
+    exit "$(code_of "$id")" ;; # docker start -a returns the helper's own exit code
   inspect)
     for id in "$@"; do :; done
-    case "$3" in *ExitCode*) echo "$(fx inspect_code || echo 0)"; exit 0 ;; esac
+    case "$3" in *ExitCode*) code_of "$id"; exit 0 ;; esac
     load "$id"
     img=''; m=''; i=0
     while [ "$i" -lt "${#a[@]}" ]; do
@@ -98,7 +105,9 @@ case "$1" in
       *" /twin/net-probe.mjs "*) touch "$S/loopback_done" ;;
       *" find "*) fx find ;;
     esac ;;
-  cp) case "$2" in *:/twin/out) mkdir -p "$3" ;; esac ;;
+  cp)
+    case "$2" in *:/twin/out) mkdir -p "$3" ;; esac
+    case "$3" in *:/twin/*.mjs) [ -e "$S/cp_fail" ] && exit 1 ;; esac ;;
   diff) fx diff || printf 'A /srv\nA /srv/ruflo\nA /twin\nA /twin/out\nA /twin/out/probe-main.json\n' ;;
   logs)
     echo "listening on any, link-type LINUX_SLL2" >&2
@@ -309,7 +318,12 @@ for m in "version" "probe --control-image $CTL" "natives" "offline" "embed --bri
   row "cleanup-exact [$m]" "$([ "$removed" = "$issued" ] && echo 0 || echo 1)" "rm -f set differs from issued IDs"
   row "summary [$m]" "$([ -n "$(summary)" ] && [ -z "$(summary | grep -Ev ' PASS |^COLLECTED ')" ] && echo 0 || echo 1)" "$(summary)"
 done
-row collected-only-allowed "$(summary | grep -q '^COLLECTED V-11c' && echo 0 || echo 1)" "the last mode's COLLECTED row is missing"
+# Each COLLECTED-allowed row, in its own fresh run: accepted as COLLECTED, and the run exits 0.
+for c in "V-3-rvf|natives $G" "V-12-modules|offline $G" "V-11c|rehearse $G --control-image $CTL --backup $ARCH"; do
+  fresh && run ${c#*|}
+  want_rc "collected-allowed [${c%%|*}]" 0
+  row "collected-allowed-row [${c%%|*}]" "$(summary | grep -q "^COLLECTED ${c%%|*} " && echo 0 || echo 1)" "$(summary | tr '\n' ';')"
+done
 
 # ---- identity: an ID docker returns is verified before any use ----------------------
 fresh && touch "$CO/state/bad_inspect" && run natives $G
@@ -352,6 +366,12 @@ for t in 'lrwxrwxrwx root/root 0 2026-11-17 03:29 ./x -> /etc/passwd' 'hrw-r--r-
 done
 fresh && echo /srv/ruflo/odd >"$CO/state/find" && run rehearse $R
 want_rc restored-non-regular 4 && row restored-non-regular-reason "$(yes0 err_has 'non-regular entries')" "reason"
+# A helper's nonzero exit and a failed copy into a twin each stop the run (exit 4) where they happen.
+fresh && echo 2 >"$CO/state/inspect_code" && echo -xzf >"$CO/state/fail_on" && run rehearse $R
+want_rc restore-tar-fails 4 && row restore-tar-fails-reason "$(yes0 err_has 'restore into ctl failed')" "reason"
+row restore-tar-fails-no-twin "$(called run)" "a twin was started after the failed restore"
+fresh && touch "$CO/state/cp_fail" && run natives $G
+want_rc twin-cp-fails 4 && row twin-cp-fails-reason "$(yes0 err_has 'twin-harness.mjs into cand failed')" "reason"
 
 # ---- verdict -> exit code; the harness exit status binds its rows ---------------------
 P="probe $G --control-image $CTL"

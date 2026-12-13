@@ -7,9 +7,10 @@
 //   - InferenceSession.create records: the Transformers pipeline loaded only when a create
 //     for .../all-MiniLM-L6-v2/onnx/model.onnx resolved;
 //   - the ruvector/onnx fallback: a resolved module under ruvector's dist/core/onnx or
-//     ruvector-onnx-embeddings-wasm (FALLBACK_RE). R-6 treats it as having ANSWERED only
-//     when that module resolved, the pipeline did not load, and memory_bridge_status
-//     reported embeddingBackend onnx (so something other than the hash fallback embedded).
+//     ruvector-onnx-embeddings-wasm (FALLBACK_RE). Resolving is not answering: it FAILs
+//     V-2b (b), but for R-6 it is only a suspicion and ends INVALID;
+//   - digests: a file that cannot be hashed, or an opened model file with no Dockerfile
+//     digest, makes V-2b (b) and R-6 INVALID; only two real digests that differ mismatch.
 import path from 'node:path'
 
 import {
@@ -65,12 +66,12 @@ export function cmdEmbed(o) {
   const pipeline = creates.find((c) => c.ok && MODEL_CREATE_RE.test(c.arg)) ?? null
   const fallbackModules = modules.filter((u) => FALLBACK_RE.test(u))
   const bridgeBackend = reply(ev, 'memory-bridge-status')?.parsed?.agentdb?.embeddingBackend ?? null
-  const fallbackAnswered = fallbackModules.length > 0 && !pipeline && bridgeBackend === 'onnx'
+  const fallbackSuspected = fallbackModules.length > 0 && !pipeline && bridgeBackend === 'onnx'
   const scan = scanOnnx()
   const embedder = pipeline
     ? `transformers ${pipeline.arg}`
-    : fallbackAnswered
-      ? 'ruvector-onnx'
+    : fallbackSuspected
+      ? 'ruvector-onnx (suspected)'
       : null
   const data = {
     negative: neg.data,
@@ -91,8 +92,10 @@ export function cmdEmbed(o) {
     },
   }
   const pathFail = outside.length > 0 || scan.files.length > 0
-  const digestFail =
-    digestCheck.some((d) => d.got !== d.want) || imageFiles.some((f) => f.got !== f.want)
+  // A null digest is an unreadable file (or an unexpected name), never a mismatch.
+  const allDigests = [...digestCheck, ...imageFiles]
+  const digestUnknown = allDigests.some((d) => d.got === null || d.want === null)
+  const digestFail = allDigests.some((d) => d.got !== null && d.want !== null && d.got !== d.want)
   const invalid =
     ev?.outcome !== 'ok'
       ? `probe outcome ${data.outcome}`
@@ -104,22 +107,29 @@ export function cmdEmbed(o) {
             ? `stray-onnx scan incomplete: ${scan.errors.join(', ')}`
             : ortResolved && (!ortPatched || creates.length === 0)
               ? 'onnxruntime resolved but no InferenceSession.create record'
-              : null
+              : o.bridge === 'off' && digestUnknown
+                ? 'a model file could not be hashed or has no Dockerfile digest'
+                : null
   if (o.profile === 'r6') {
-    // PASS only on positive evidence that the forced local chain missed the warmed root.
+    // PASS only on hard evidence that the forced local chain missed the warmed root: an open outside
+    // it, or a digest mismatch. A resolved fallback module alone is not proof the fallback answered,
+    // so it ends INVALID and D-4 goes to the owner (SMI-7320 plan § Twin runner).
     const evidence =
       outside.length > 0
         ? `model opened outside the root: ${outside.join(',')}`
         : digestFail
           ? 'a model file digest mismatch'
-          : fallbackAnswered
-            ? `the ruvector/onnx fallback answered (${fallbackModules[0]})`
-            : null
+          : null
     const bPasses = pipeline && !pathFail && !digestFail && fallbackModules.length === 0
     if (invalid) verdict('R-6', 'INVALID', invalid)
     else if (evidence) verdict('R-6', 'PASS', `expected-failure-observed: ${evidence}`)
-    else if (opens.model.length === 0)
-      verdict('R-6', 'INVALID', 'zero model-file opens and no fallback evidence')
+    else if (fallbackModules.length > 0)
+      verdict(
+        'R-6',
+        'INVALID',
+        `fallback suspected, not proven (${fallbackModules[0]}); owner decides D-4`
+      )
+    else if (opens.model.length === 0) verdict('R-6', 'INVALID', 'zero model-file opens')
     else if (bPasses)
       verdict(
         'R-6',
@@ -133,6 +143,9 @@ export function cmdEmbed(o) {
   if (invalid) verdict(row, 'INVALID', invalid)
   else if (o.bridge === 'on' && !embedder)
     verdict(row, 'INVALID', 'the producing embedder is unknown')
+  // A resolved fallback FAILs (b) before the zero-opens check: it may answer without a model open.
+  else if (o.bridge === 'off' && fallbackModules.length)
+    verdict(row, 'FAIL', `the ruvector/onnx fallback resolved: ${fallbackModules[0]}`)
   else if (opens.model.length === 0)
     verdict(row, 'INVALID', 'zero model-file opens (hook and fd sampler)')
   else if (pathFail)
@@ -143,8 +156,6 @@ export function cmdEmbed(o) {
     )
   else if (o.bridge === 'off' && digestFail)
     verdict(row, 'FAIL', 'a model file digest differs from the Dockerfile')
-  else if (o.bridge === 'off' && fallbackModules.length)
-    verdict(row, 'FAIL', `the ruvector/onnx fallback resolved: ${fallbackModules[0]}`)
   else if (o.bridge === 'off' && !pipeline)
     verdict(row, 'FAIL', 'the Transformers pipeline did not load')
   else

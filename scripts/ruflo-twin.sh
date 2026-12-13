@@ -103,7 +103,8 @@ if [ -n "$BACKUP" ]; then
   case "$BACKUP" in *.tgz) ;; *) die 2 "--backup must end .tgz" ;; esac
   case "$BACKUP" in *:* | *,*) die 2 "--backup path must not contain ':' or ','" ;; esac
   [ ! -L "$BACKUP" ] && [ -f "$BACKUP" ] || die 2 "--backup must be a regular file, not a symlink"
-  ARCHIVE="$(cd -P "$(dirname "$BACKUP")" && pwd -P)/$(basename "$BACKUP")"
+  adir=$(cd -P "$(dirname "$BACKUP")" && pwd -P) || die 2 "--backup directory does not resolve"
+  ARCHIVE="$adir/$(basename "$BACKUP")"
   [ ! -L "$ARCHIVE" ] && [ -f "$ARCHIVE" ] || die 2 "--backup does not resolve to a regular file"
   case "$ARCHIVE" in "$SH/"*) ;; *) die 2 "--backup must lie under $SH/" ;; esac
 fi
@@ -138,8 +139,10 @@ compose_value() { # key prefix-regex -> sets CV
   [[ $vals =~ $2 ]] || die 4 "docker-compose.yml: $1=$vals is outside its prefix"
   CV=$vals
 }
-compose_value XDG_CONFIG_HOME '^/srv/ruflo(/|$)' && XDG=$CV
-compose_value TRANSFORMERS_CACHE '^/opt/ruflo-seed(/|$)' && TCACHE=$CV
+compose_value XDG_CONFIG_HOME '^/srv/ruflo(/|$)'
+XDG=$CV
+compose_value TRANSFORMERS_CACHE '^/opt/ruflo-seed(/|$)'
+TCACHE=$CV
 
 dockerfile_digests() { # print "name hex" for each verify segment of the one marker RUN
   awk '
@@ -171,10 +174,12 @@ done
 # ---- run directory, record, cleanup ------------------------------------------
 RUNID=$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')
 [[ $RUNID =~ ^[0-9a-f]{16}$ ]] || die 4 "cannot make RUNID"
-mkdir -p "$SH/ruflo-twin-runs" && chmod 0700 "$SH/ruflo-twin-runs"
+mkdir -p "$SH/ruflo-twin-runs" || die 4 "cannot create $SH/ruflo-twin-runs"
+chmod 0700 "$SH/ruflo-twin-runs" || die 4 "cannot chmod $SH/ruflo-twin-runs"
 OUT="$SH/ruflo-twin-runs/run-$(date -u +%Y%m%dT%H%M%SZ)-$RUNID"
-mkdir -m 0700 "$OUT"
-VERDICTS="$OUT/verdicts.txt" && : >"$VERDICTS"
+mkdir -m 0700 "$OUT" || die 4 "cannot create $OUT"
+VERDICTS="$OUT/verdicts.txt"
+: >"$VERDICTS" || die 4 "cannot create $VERDICTS"
 
 in_list() { # needle items...
   local n=$1 x
@@ -210,7 +215,7 @@ trap 'FINAL_RC=4; exit 4' INT TERM HUP
 DOCKER_USED=1 # from here on cleanup lists the label, even when a docker call itself failed
 
 # The run's start comes from the daemon's clock, the clock that stamps volume CreatedAt.
-st=$(dk info --format '{{.SystemTime}}')
+st=$(dk info --format '{{.SystemTime}}') || die 4 "docker info failed"
 [[ $st =~ $TS_RE ]] || die 4 "docker info SystemTime unparsable: $st"
 START="${BASH_REMATCH[1]}Z"
 {
@@ -223,7 +228,8 @@ echo "docker_server=$(dk version --format '{{.Server.Version}}')" >>"$OUT/RUN.tx
 
 image_id() { # ref -> IMG_ID; refuses an image that declares volumes (an anonymous volume escapes the label)
   local out
-  out=$(dk image inspect --format '{{if index .Config "Volumes"}}HAS{{else}}NONE{{end}}|{{.Id}}' "$1")
+  out=$(dk image inspect --format '{{if index .Config "Volumes"}}HAS{{else}}NONE{{end}}|{{.Id}}' "$1") ||
+    die 4 "docker image inspect $1 failed"
   case "$out" in NONE\|sha256:*) IMG_ID=${out#NONE|} ;; *) die 4 "image $1 declares volumes or is unreadable: $out" ;; esac
   [[ $IMG_ID =~ $ID_RE ]] || die 4 "image $1 has no sha256 ID: $IMG_ID"
 }
@@ -236,9 +242,11 @@ new_ctr() { # verb(create|run) name image-id netmode mounts docker-args... -> NE
   local verb=$1 name=$2 img=$3 net=$4 mounts=$5 out got
   shift 5
   [ "$verb" = run ] && set -- -d "$@"
-  out=$(dk "$verb" --pull never --name "$name" --label "$LABEL_KEY=$RUNID" --network "$net" "$@")
+  out=$(dk "$verb" --pull never --name "$name" --label "$LABEL_KEY=$RUNID" --network "$net" "$@") ||
+    die 4 "docker $verb $name failed"
   [[ $out =~ $CID_RE ]] || die 4 "docker $verb did not print a container ID: $out"
-  got=$(dk inspect --format "{{.Name}}|{{index .Config.Labels \"$LABEL_KEY\"}}|{{.Image}}|{{.HostConfig.NetworkMode}}|{{range .Mounts}}{{.Type}}:{{if eq .Type \"volume\"}}{{.Name}}{{else}}{{.Source}}{{end}}:{{.Destination}}:{{.RW}} {{end}}" "$out")
+  got=$(dk inspect --format "{{.Name}}|{{index .Config.Labels \"$LABEL_KEY\"}}|{{.Image}}|{{.HostConfig.NetworkMode}}|{{range .Mounts}}{{.Type}}:{{if eq .Type \"volume\"}}{{.Name}}{{else}}{{.Source}}{{end}}:{{.Destination}}:{{.RW}} {{end}}" "$out") ||
+    die 4 "docker inspect $out failed"
   if [ "$(canon "$got")" != "$(canon "/$name|$RUNID|$img|$net|$mounts")" ]; then
     echo "unverified $out (want /$name|$RUNID|$img|$net|$mounts; got $got): left untouched" >>"$OUT/RUN.txt"
     echo "VERDICT run INVALID container $out failed verification and was left untouched" | tee -a "$OUT/SUMMARY.txt"
@@ -250,13 +258,17 @@ new_ctr() { # verb(create|run) name image-id netmode mounts docker-args... -> NE
 }
 exited_ok() { # id: a create+start -a helper container must have exited 0
   local code
-  code=$(dk inspect --format '{{.State.ExitCode}}' "$1")
+  code=$(dk inspect --format '{{.State.ExitCode}}' "$1") || die 4 "docker inspect $1 failed"
   [ "$code" = 0 ] || die 4 "helper container $1 exited $code"
 }
+# Every fallible call below is a standalone statement with its own `|| die`: a non-final
+# `a && b` element, or a function called from one, runs with `set -e` suspended.
 read_version() { # image expected -> exit 2 on mismatch
   local out v
-  NCREATE=$((NCREATE + 1)) && new_ctr create "ruflo-twin-$RUNID-version-$NCREATE" "$1" none "" --entrypoint cat "$1" "$CLI_PKG"
-  out=$(dk start -a "$NEWID") && exited_ok "$NEWID"
+  NCREATE=$((NCREATE + 1))
+  new_ctr create "ruflo-twin-$RUNID-version-$NCREATE" "$1" none "" --entrypoint cat "$1" "$CLI_PKG"
+  out=$(dk start -a "$NEWID") || die 4 "version read of $1 failed"
+  exited_ok "$NEWID"
   v=$(printf '%s\n' "$out" | sed -n 's/^  "version": "\([^"]*\)",\{0,1\}$/\1/p')
   [ "$(printf '%s' "$v" | grep -c '')" = 1 ] || die 4 "cannot read the CLI version of $1"
   echo "version $1 $v" >>"$OUT/RUN.txt"
@@ -264,10 +276,11 @@ read_version() { # image expected -> exit 2 on mismatch
 }
 make_volume() { # role
   local v="ruflo-twin-$RUNID-$1" got insp drv opts lbl created
-  got=$(dk volume create --driver local --label "$LABEL_KEY=$RUNID" "$v")
+  got=$(dk volume create --driver local --label "$LABEL_KEY=$RUNID" "$v") || die 4 "volume create $v failed"
   VOLUMES+=("$v")
   [ "$got" = "$v" ] || die 4 "volume create printed $got"
-  insp=$(dk volume inspect --format "{{.Driver}}|{{json .Options}}|{{index .Labels \"$LABEL_KEY\"}}|{{.CreatedAt}}" "$v")
+  insp=$(dk volume inspect --format "{{.Driver}}|{{json .Options}}|{{index .Labels \"$LABEL_KEY\"}}|{{.CreatedAt}}" "$v") ||
+    die 4 "volume inspect $v failed"
   IFS='|' read -r drv opts lbl created <<EOF
 $insp
 EOF
@@ -280,15 +293,15 @@ EOF
 }
 start_twin() { # role image -> TWIN (makes the role's volume unless it already exists)
   local f env=(-e "XDG_CONFIG_HOME=$XDG" -e CLAUDE_FLOW_LOG_LEVEL=info -e CLAUDE_FLOW_MEMORY_BACKEND=sqlite)
-  in_list "ruflo-twin-$RUNID-$1" ${VOLUMES[@]+"${VOLUMES[@]}"} || make_volume "$1"
+  if ! in_list "ruflo-twin-$RUNID-$1" ${VOLUMES[@]+"${VOLUMES[@]}"}; then make_volume "$1"; fi
   if [ "$PROFILE" = r6 ]; then env+=(-e HOME=/twin/out/r6-empty-home); else env+=(-e "TRANSFORMERS_CACHE=$TCACHE"); fi
   [ "$MODE" = embed ] && [ "$BRIDGE" = off ] && env+=(-e CLAUDE_FLOW_DISABLE_BRIDGE=1)
   new_ctr run "ruflo-twin-$RUNID-$1" "$2" none "volume:ruflo-twin-$RUNID-$1:/srv/ruflo:true" \
     --init --cpus 2 --memory 2g -v "ruflo-twin-$RUNID-$1:/srv/ruflo" -w /srv/ruflo "${env[@]}" \
     --entrypoint sleep "$2" infinity
   TWIN=$NEWID
-  dk exec "$TWIN" mkdir -p /twin/out
-  for f in $TWIN_FILES; do dk cp "$CHECKOUT/$f" "$TWIN:/twin/$(basename "$f")"; done
+  dk exec "$TWIN" mkdir -p /twin/out || die 4 "mkdir /twin/out in $1 failed"
+  for f in $TWIN_FILES; do dk cp "$CHECKOUT/$f" "$TWIN:/twin/$(basename "$f")" || die 4 "docker cp $f into $1 failed"; done
 }
 once() { [ ! -e "$1" ] || die 4 "output $1 would be written twice"; } # every fixed name is written once
 hx() { # stem harness-args... (runs in $TWIN); its exit status binds its rows
@@ -314,16 +327,20 @@ run_probe() { # stem plan [trace]  (runs the CLI under mcp-probe in $TWIN)
     --plan "/twin/$2" -- node "$CLI" mcp start >"$OUT/$1.txt" 2>&1 || rc=$?
   echo "probe $1 rc=$rc" >>"$OUT/RUN.txt"
 }
-collect() { once "$OUT/$1-out" && dk cp "$TWIN:/twin/out" "$OUT/$1-out"; } # role
+collect() { # role
+  once "$OUT/$1-out"
+  dk cp "$TWIN:/twin/out" "$OUT/$1-out" || die 4 "collecting $1's outputs failed"
+}
 restore() { # role: extract the archive into that role's volume
   new_ctr create "ruflo-twin-$RUNID-restore-$1" "$IMAGE" none "bind:$ARCHIVE:/twin-archive.tgz:false volume:ruflo-twin-$RUNID-$1:/srv/ruflo:true" \
     -v "$ARCHIVE:/twin-archive.tgz:ro" -v "ruflo-twin-$RUNID-$1:/srv/ruflo" \
     --entrypoint tar "$IMAGE" -xzf /twin-archive.tgz --no-same-owner --no-same-permissions -C /srv/ruflo
-  dk start -a "$NEWID" >/dev/null && exited_ok "$NEWID"
+  dk start -a "$NEWID" >/dev/null || die 4 "restore into $1 failed"
+  exited_ok "$NEWID"
 }
 check_tree() { # in $TWIN: the restored store holds only regular files and directories
   local odd
-  odd=$(dk exec "$TWIN" find /srv/ruflo -xdev ! -type f ! -type d)
+  odd=$(dk exec "$TWIN" find /srv/ruflo -xdev ! -type f ! -type d) || die 4 "find in the restored store failed"
   [ -z "$odd" ] || die 4 "restored store holds non-regular entries: $odd"
 }
 check_archive_list() { # file: tar -tvzf output
@@ -340,38 +357,49 @@ check_archive_list() { # file: tar -tvzf output
 # ---- images, versions, modes ---------------------------------------------------
 image_id "$IMAGE"
 [ -z "$CONTROL_IMAGE" ] || image_id "$CONTROL_IMAGE"
-[ "$MODE" != offline ] || { image_id "$NETSHOOT" && NETSHOOT_ID=$IMG_ID; }
+if [ "$MODE" = offline ]; then
+  image_id "$NETSHOOT"
+  NETSHOOT_ID=$IMG_ID
+fi
 if [ -n "$CONTROL_FLAG" ]; then read_version "$IMAGE" "$CONTROL_VERSION"; else read_version "$IMAGE" "$PIN"; fi
 [ -z "$CONTROL_IMAGE" ] || read_version "$CONTROL_IMAGE" "$CONTROL_VERSION"
 
 EXPECTED=''
 case "$MODE" in
-  version) EXPECTED='version' && echo "VERDICT version PASS $IMAGE reports $PIN" >>"$VERDICTS" ;;
+  version)
+    EXPECTED='version'; echo "VERDICT version PASS $IMAGE reports $PIN" >>"$VERDICTS" ;;
   probe)
     EXPECTED='V-1 V-2 V-10-xdg V-10-diff V-2b-negative'
-    start_twin cand "$IMAGE" && CAND=$TWIN
+    start_twin cand "$IMAGE"; CAND=$TWIN
     hx probe-xdg-before xdg --phase before
     run_probe probe-main pin-bump-v1-plan.json
     hx probe-xdg-after xdg --phase after
-    once "$OUT/docker-diff.txt" && dk diff "$CAND" >"$OUT/docker-diff.txt"
+    once "$OUT/docker-diff.txt"
+    dk diff "$CAND" >"$OUT/docker-diff.txt" || die 4 "docker diff failed"
     run_probe probe-negative twin-negative-plan.json trace
     start_twin ctl "$CONTROL_IMAGE"
     run_probe probe-control pin-bump-v1-plan.json
-    collect ctl && TWIN=$CAND
-    dk cp "$OUT/ctl-out/probe-control.json" "$CAND:/twin/out/control-probe.json"
+    collect ctl; TWIN=$CAND
+    dk cp "$OUT/ctl-out/probe-control.json" "$CAND:/twin/out/control-probe.json" || die 4 "copying the control probe failed"
     hx probe-compare compare
-    outside=$(awk '{ p = $2 } p != "/srv" && p != "/srv/ruflo" && p !~ /^\/srv\/ruflo\// && p != "/twin" && p !~ /^\/twin\// { print }' "$OUT/docker-diff.txt")
+    outside=$(awk '{ p = $2 } p != "/srv" && p != "/srv/ruflo" && p !~ /^\/srv\/ruflo\// && p != "/twin" && p !~ /^\/twin\// { print }' "$OUT/docker-diff.txt") ||
+      die 4 "reading the docker diff failed"
     if [ -n "$outside" ]; then
       echo "VERDICT V-10-diff FAIL writes outside /srv/ruflo: $(printf '%s' "$outside" | tr '\n' ';')" >>"$VERDICTS"
     else echo "VERDICT V-10-diff PASS no write outside /srv/ruflo and /twin" >>"$VERDICTS"; fi
     collect cand
     ;;
-  natives) EXPECTED='V-3-census V-3-imports V-3-rvf' && start_twin cand "$IMAGE" && hx natives natives && collect cand ;;
+  natives)
+    EXPECTED='V-3-census V-3-imports V-3-rvf'
+    start_twin cand "$IMAGE"
+    hx natives natives
+    collect cand
+    ;;
   offline)
     EXPECTED='V-12 V-12-modules'
     start_twin cand "$IMAGE"
     new_ctr run "ruflo-twin-$RUNID-side" "$NETSHOOT_ID" "container:$TWIN" "" "$NETSHOOT" tcpdump -i any -nn -l
-    SIDE=$NEWID && ready=0
+    SIDE=$NEWID; ready=0
     for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
       log=$(dk logs "$SIDE" 2>&1 >/dev/null) || true
       case "$log" in *"listening on"*) ready=1 && break ;; esac
@@ -380,12 +408,13 @@ case "$MODE" in
     [ "$ready" = 1 ] || die 4 "tcpdump sidecar never reported listening"
     run_probe offline-probe pin-bump-v1-plan.json trace
     sleep 1
-    log=$(dk logs "$SIDE" 2>/dev/null) # a failed read exits 4; it never reads as zero packets
+    log=$(dk logs "$SIDE" 2>/dev/null) || die 4 "reading the capture failed" # never reads as zero packets
     n1=$(printf '%s\n' "$log" | grep -c . || true)
     once "$OUT/loopback.txt"
     dk exec "$TWIN" node /twin/net-probe.mjs --host localhost --ip 127.0.0.1 --port 9 >"$OUT/loopback.txt" || true
     sleep 1
-    log=$(dk logs "$SIDE" 2>/dev/null) && n2=$(printf '%s\n' "$log" | grep -c . || true)
+    log=$(dk logs "$SIDE" 2>/dev/null) || die 4 "reading the capture failed"
+    n2=$(printf '%s\n' "$log" | grep -c . || true)
     printf '%s\n' "$log" >"$OUT/tcpdump.txt"
     hx offline offline --session-packets "$n1" --control-packets "$((n2 - n1))"
     collect cand
@@ -395,34 +424,48 @@ case "$MODE" in
       EXPECTED='V-2b-negative V-2b-a'
     else EXPECTED='V-2b-negative V-2b-b'; fi
     start_twin emb "$IMAGE"
-    [ "$PROFILE" = r6 ] && dk exec "$TWIN" mkdir -p /twin/out/r6-empty-home
+    prof=()
+    if [ "$PROFILE" = r6 ]; then
+      prof=(--profile r6)
+      dk exec "$TWIN" mkdir -p /twin/out/r6-empty-home || die 4 "mkdir r6-empty-home failed"
+    fi
     run_probe embed-negative twin-negative-plan.json trace
     run_probe embed-run twin-rehearse-plan.json trace
-    prof=() && [ "$PROFILE" = r6 ] && prof=(--profile r6)
     hx embed embed --bridge "$BRIDGE" ${prof[@]+"${prof[@]}"} --root "$TCACHE" "${DIGEST_ARGS[@]}"
     collect emb
     ;;
   contend)
-    if [ -n "$CONTROL_FLAG" ]; then EXPECTED='V-13-control' && cargs=(--target /srv/ruflo/ruvector.db --control)
-    else EXPECTED='V-13' && cargs=(--target /srv/ruflo/.swarm/agentdb-memory.db.ruvector); fi
-    start_twin cont "$IMAGE" && hx contend contend "${cargs[@]}" && collect cont
+    EXPECTED='V-13'
+    cargs=(--target /srv/ruflo/.swarm/agentdb-memory.db.ruvector)
+    if [ -n "$CONTROL_FLAG" ]; then
+      EXPECTED='V-13-control'
+      cargs=(--target /srv/ruflo/ruvector.db --control)
+    fi
+    start_twin cont "$IMAGE"
+    hx contend contend "${cargs[@]}"
+    collect cont
     ;;
   rehearse)
     EXPECTED='5c V-11-gen V-11a V-11b V-11c'
     new_ctr create "ruflo-twin-$RUNID-list" "$IMAGE" none "bind:$ARCHIVE:/twin-archive.tgz:false" \
       -v "$ARCHIVE:/twin-archive.tgz:ro" --entrypoint tar "$IMAGE" -tvzf /twin-archive.tgz
-    once "$OUT/archive-list.txt" && dk start -a "$NEWID" >"$OUT/archive-list.txt" && exited_ok "$NEWID"
+    once "$OUT/archive-list.txt"
+    dk start -a "$NEWID" >"$OUT/archive-list.txt" || die 4 "listing the archive failed"
+    exited_ok "$NEWID"
     check_archive_list "$OUT/archive-list.txt"
-    make_volume ctl && make_volume cand && restore ctl && restore cand
-    start_twin cand "$IMAGE" && CAND=$TWIN && check_tree
+    make_volume ctl; make_volume cand
+    restore ctl; restore cand
+    start_twin cand "$IMAGE"; CAND=$TWIN
+    check_tree
     hx rehearse-store-before store --phase before
-    start_twin ctl "$CONTROL_IMAGE" && check_tree
+    start_twin ctl "$CONTROL_IMAGE"; check_tree
     run_probe rehearse-control twin-rehearse-plan.json
-    collect ctl && TWIN=$CAND
-    dk cp "$OUT/ctl-out/rehearse-control.json" "$CAND:/twin/out/control-rehearse.json"
+    collect ctl; TWIN=$CAND
+    dk cp "$OUT/ctl-out/rehearse-control.json" "$CAND:/twin/out/control-rehearse.json" || die 4 "copying the control read failed"
     run_probe rehearse-cand twin-rehearse-plan.json
     hx rehearse-store-after store --phase after
-    hx rehearse rehearse && collect cand
+    hx rehearse rehearse
+    collect cand
     ;;
 esac
 
@@ -439,7 +482,8 @@ for row in $EXPECTED; do
   elif [[ $lines =~ $cre ]]; then
     case "$COLLECTABLE" in *" $row "*) status=COLLECTED ;; *) lines="VERDICT $row INVALID collected-not-allowed" ;; esac
   else lines="VERDICT $row INVALID malformed-row"; fi
-  echo "$lines" && echo "$lines" >>"$OUT/SUMMARY.txt"
+  echo "$lines"
+  echo "$lines" >>"$OUT/SUMMARY.txt"
   case "$status" in FAIL) fail=1 ;; INVALID) invalid=1 ;; esac
 done
 if [ "$fail" = 1 ]; then FINAL_RC=1; elif [ "$invalid" = 1 ]; then FINAL_RC=3; else FINAL_RC=0; fi

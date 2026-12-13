@@ -191,7 +191,7 @@ function flush(reason) {
     trace.flushReason = reason
     fs.writeFileSync(OUT, `${JSON.stringify(trace)}\n`)
   } catch (e) {
-    // Recorded, never swallowed (G-M3): a sibling .err file makes every judge that reads
+    // Recorded, never swallowed: a sibling .err file makes every judge that reads
     // traces INVALID. Still nothing on stdout, which is the MCP stream.
     try {
       fs.writeFileSync(OUT.replace(/\.json$/, '.err'), `${reason}: ${e?.stack ?? e}\n`)

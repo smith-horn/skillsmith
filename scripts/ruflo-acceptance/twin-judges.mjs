@@ -9,7 +9,7 @@
 // <reason>` or `COLLECTED <row> <note>`; a check that did not run is INVALID, never PASS.
 // The output and store roots default to /twin/out and /srv/ruflo; twin-harness.mjs's
 // --out-dir/--srv-dir/--scan-dirs set them for scripts/tests/ruflo-twin-judges.test.ts
-// (the runner never passes them, and nothing reads the environment).
+// (the runner never passes them, and no root is read from the environment).
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
@@ -85,7 +85,7 @@ export async function waitFor(cond, ms) {
   }
   return cond()
 }
-// Silent on ENOENT only: any other readdir error is pushed to errs (G-L3).
+// Silent on ENOENT only: any other readdir error is pushed to errs, so a scan that could not look is INVALID.
 export function walk(dir, out = [], errs = []) {
   let ents
   try {
@@ -111,12 +111,12 @@ export function scanOnnx() {
 export const reply = (ev, label) => ev?.responses?.find((r) => r.label === label) ?? null
 const replyOk = (r) =>
   Boolean(r?.message?.result) && !r.message.error && r.message.result.isError !== true
-// Every planned reply present and successful, and the probe's own outcome ok (S6).
+// Every planned reply present and successful, and the probe's own outcome ok (SMI-7320 plan § Twin runner).
 export const planOk = (ev, labels) =>
   ev?.outcome === 'ok' && labels.every((l) => replyOk(reply(ev, l)))
 const toolNames = (ev) =>
   reply(ev, 'tools-list')?.message?.result?.tools?.map((t) => t.name) ?? null
-// Instrument health (G-M3): an unparsable trace, a recorded hook error, or a trace-<pid>.err
+// Instrument health: an unparsable trace, a recorded hook error, or a trace-<pid>.err
 // left by a failed flush makes every row that reads traces INVALID.
 function loadTraces() {
   const names = fs.readdirSync(OUT)
