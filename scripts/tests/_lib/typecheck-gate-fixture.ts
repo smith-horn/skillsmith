@@ -13,11 +13,11 @@
  *      No caller can supply a hash, so no edited gate copy ever runs on a fixture.
  *   2. Before every spawn, prepareFixtureRun() resolves the gate path itself (no caller-supplied
  *      path) and checks its realpath. It launches it through a fixed mode, never a caller-built
- *      argv. It accepts only the gate's own test seams in extraEnv, strips inherited
- *      BASH_ENV/ENV/SHELLOPTS/BASHOPTS and exported BASH_FUNC_* functions, refuses an inherited
- *      TMPDIR/TMP/TEMP inside the checkout (the gate's mktemp files land there), and refuses a
- *      PATH stub directory that could redirect the gate's REPO_ROOT derivation (dirname, bash,
- *      realpath).
+ *      argv. The gate's environment is BUILT, never inherited: PATH and VITEST as they were when
+ *      this module loaded (before any test code could change process.env), the checked stub
+ *      directory, and only the gate's own test seams from extraEnv. Nothing else reaches it --
+ *      no BASH_ENV, BASH_FUNC_* export, SHELLOPTS or TMPDIR. A stub directory holding dirname,
+ *      bash or realpath is refused, since each could redirect the gate's REPO_ROOT derivation.
  *
  * Not a test file: it matches no vitest include pattern, and scripts/tests/** is outside
  * tsconfig.scripts.json.
@@ -129,7 +129,7 @@ export function makeGateFixture(opts: { afterCopy?: (root: string) => void } = {
 /**
  * The only variables a fixture test may add to the gate's environment: the gate's own test
  * seams. Anything else -- PATH, TMPDIR (the helpers call plain mktemp), a BASH_FUNC_ export --
- * could point the run at the checkout, so it is refused rather than filtered.
+ * could point the run at the checkout, so it is refused.
  */
 export const ALLOWED_EXTRA_ENV = [
   'VITEST',
@@ -137,8 +137,14 @@ export const ALLOWED_EXTRA_ENV = [
   'SKILLSMITH_TYPECHECK_SCRIPTS_TIMEOUT_SECS',
 ]
 
-/** Temp-directory variables: mktemp reads TMPDIR; node (which the gate runs) also reads TMP and TEMP. */
-const TEMP_VARS = ['TMPDIR', 'TMP', 'TEMP']
+/**
+ * Captured once, when this module loads. Imports evaluate before the test file's own code, so no
+ * test can have changed process.env yet; a test that later stubs PATH (vi.stubEnv) or exports a
+ * BASH_FUNC_dirname%% changes nothing the gate sees.
+ */
+const TRUSTED_PATH =
+  process.env.PATH ?? '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin'
+const TRUSTED_VITEST = process.env.VITEST
 
 /**
  * How the gate is launched. Fixed modes, not a caller-built argv: the runner places the
@@ -185,18 +191,6 @@ function launchArgv(mode: FixtureLaunch, gate: string): { cmd: string; args: str
   }
 }
 
-/** True when `p`, resolved from `base`, is LIVE_ROOT or lies under it (symlinks resolved where possible). */
-function underLiveRoot(p: string, base: string): boolean {
-  let abs = resolve(base, p)
-  try {
-    abs = realpathSync(abs)
-  } catch {
-    // not created yet: judge the path as given
-  }
-  const live = realpathSync(LIVE_ROOT)
-  return abs === live || abs.startsWith(`${live}/`)
-}
-
 /**
  * Everything a fixture spawn needs, checked. Throws before any spawn when containment cannot be
  * shown; the caller spawns exactly what this returns.
@@ -226,25 +220,13 @@ export function prepareFixtureRun(fx: GateFixture, opts: FixtureRunOptions = {})
       )
     }
   }
-  const env: NodeJS.ProcessEnv = { ...process.env, ...opts.extraEnv }
+  // Built from scratch: nothing of this process's current environment is passed through.
+  const env: NodeJS.ProcessEnv = {
+    PATH: opts.stubDir === undefined ? TRUSTED_PATH : `${opts.stubDir}:${TRUSTED_PATH}`,
+    ...(TRUSTED_VITEST === undefined ? {} : { VITEST: TRUSTED_VITEST }),
+    ...opts.extraEnv,
+  }
   for (const k of opts.unsetEnv ?? []) delete env[k]
-  // Each of these changes what bash runs before the gate's first line, or how
-  // `dirname` behaves: BASH_ENV/ENV source a file, an exported BASH_FUNC_<name>%%
-  // replaces a command such as dirname, and SHELLOPTS/BASHOPTS set shell options.
-  for (const k of Object.keys(env)) {
-    if (k.startsWith('BASH_FUNC_')) delete env[k]
-  }
-  for (const k of ['BASH_ENV', 'ENV', 'SHELLOPTS', 'BASHOPTS']) delete env[k]
-  // Inherited, not test-set (extraEnv cannot name them): the gate's temp files land
-  // wherever these point, so one inside the checkout would put writes there. A relative
-  // value is judged from the fixture root, the gate's cwd, where it would be resolved.
-  for (const k of TEMP_VARS) {
-    const v = env[k]
-    if (v !== undefined && v !== '' && underLiveRoot(v, root)) {
-      throw new Error(`refused: inherited ${k}=${v} lies inside the checkout`)
-    }
-  }
-  if (opts.stubDir !== undefined) env.PATH = `${opts.stubDir}:${env.PATH ?? ''}`
   const { cmd, args } = launchArgv(opts.launch ?? 'plain', want)
   return { cmd, args, cwd: root, env }
 }

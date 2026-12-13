@@ -46,14 +46,13 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
-  realpathSync,
   renameSync,
   rmdirSync,
   rmSync,
   writeFileSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { basename, dirname, join, relative, resolve } from 'node:path'
+import { basename, dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
   BACKSTOP_BASE,
@@ -65,6 +64,7 @@ import {
 import {
   type FixtureRunOptions,
   type GateFixture,
+  FIXTURE_SOURCES,
   GATE_REL,
   makeGateFixture,
   prepareFixtureRun,
@@ -1049,67 +1049,49 @@ describe.sequential('SMI-6975 typecheck-scripts.sh gate: PASS only when establis
       expect(gateRunsSoFar(), 'refused before spawnGate counted a run').toBe(0)
     })
 
-    it('fixture guard: an exported bash function or a PATH in extraEnv never reaches the gate', () => {
+    it("fixture guard: the gate's environment is built, never inherited from this process", () => {
       const fx = fixture()
       // Known-positive on the premise: an exported BASH_FUNC_dirname%% really does
-      // replace dirname in a child bash, so stripping it is not decorative.
+      // replace dirname in a child bash, so passing the environment through would matter.
       const hijack = '() { echo /HIJACKED; }'
       const probe = spawnSync('bash', ['-c', 'dirname /a/b/c'], {
         encoding: 'utf8',
         env: { ...process.env, 'BASH_FUNC_dirname%%': hijack },
       })
       expect(probe.stdout.trim(), 'premise: the export hijacks dirname').toBe('/HIJACKED')
+      // A PATH directory whose dirname would point the gate's REPO_ROOT at the checkout.
+      const evil = scratchDir('env-evil-path')
+      makeStub(evil, 'dirname', `#!/bin/sh\necho '${join(REPO_ROOT, 'scripts', 'ci')}'\n`)
       try {
-        // Inherited from the parent (not set by the test): stripped, not refused.
+        // Everything a test could do to this process's environment after import.
+        vi.stubEnv('PATH', `${evil}:${process.env.PATH ?? ''}`)
         vi.stubEnv('BASH_FUNC_dirname%%', hijack)
+        vi.stubEnv('BASH_ENV', join(evil, 'dirname'))
         vi.stubEnv('SHELLOPTS', 'xtrace')
-        vi.stubEnv('BASHOPTS', 'extglob')
+        vi.stubEnv('TMPDIR', join(REPO_ROOT, 'scripts'))
         const run = prepareFixtureRun(fx)
-        expect(
-          Object.keys(run.env).filter((k) => k.startsWith('BASH_FUNC_')),
-          'exported functions stripped'
-        ).toEqual([])
-        expect(run.env.SHELLOPTS, 'SHELLOPTS stripped').toBeUndefined()
-        expect(run.env.BASHOPTS, 'BASHOPTS stripped').toBeUndefined()
+        expect(Object.keys(run.env).sort(), 'only the built variables').toEqual(['PATH', 'VITEST'])
+        expect(run.env.PATH, 'the stubbed PATH did not reach the gate').not.toContain(evil)
+        // Behaviour, not just the env object: the gate runs on the fixture and PASSes
+        // there. Had it inherited PATH, the fake dirname would have made its root the
+        // checkout and discovered would be the live count.
+        const r = runFixtureGate(fx)
+        expect(r.status, 'exit').toBe(0)
+        expect(r.out, 'verdict').toContain('VERDICT        PASS')
+        expect(/discovered\s+(\d+)/.exec(r.out)?.[1], 'discovered = the fixture count').toBe(
+          String(Object.keys(FIXTURE_SOURCES).length)
+        )
       } finally {
         vi.unstubAllEnvs()
       }
-      // Set by the test: only the gate's own seams are accepted. PATH would skip the
-      // stub-directory check, and TMPDIR would move the gate's mktemp writes.
+      // Set by the test: only the gate's own seams are accepted.
       expect(() => prepareFixtureRun(fx, { extraEnv: { VITEST: 'true' } })).not.toThrow()
       for (const k of ['PATH', 'TMPDIR', 'BASH_FUNC_x%%']) {
         expect(() => prepareFixtureRun(fx, { extraEnv: { [k]: '/tmp' } }), k).toThrow(
           `refused: extraEnv.${k} is not one of the gate's test seams`
         )
       }
-      expect(gateRunsSoFar(), 'nothing spawned').toBe(0)
-    })
-
-    it('fixture guard: an inherited TMPDIR inside the checkout is refused before the gate spawns', () => {
-      const fx = fixture()
-      try {
-        // Known-negative first: the system temp directory is accepted.
-        vi.stubEnv('TMPDIR', tmpdir())
-        expect(() => prepareFixtureRun(fx)).not.toThrow()
-        vi.stubEnv('TMPDIR', join(REPO_ROOT, 'scripts'))
-        expect(() => prepareFixtureRun(fx)).toThrow('refused: inherited TMPDIR=')
-        // A relative value that climbs from the fixture root into the checkout is
-        // refused. (This case alone does not pin which base is used; the bare
-        // `scripts` case below does.)
-        vi.stubEnv('TMPDIR', relative(fx.root, join(REPO_ROOT, 'scripts')))
-        expect(() => prepareFixtureRun(fx), 'relative TMPDIR').toThrow('refused: inherited TMPDIR=')
-        // And the base really is the fixture root, not this process's cwd: a bare
-        // `scripts` is the fixture's own scripts/ there, but the checkout's from here.
-        expect(
-          `${realpathSync(process.cwd())}/`.startsWith(`${realpathSync(REPO_ROOT)}/`),
-          'premise: vitest runs from the checkout'
-        ).toBe(true)
-        vi.stubEnv('TMPDIR', 'scripts')
-        expect(() => prepareFixtureRun(fx), 'bare relative TMPDIR').not.toThrow()
-      } finally {
-        vi.unstubAllEnvs()
-      }
-      expect(gateRunsSoFar(), 'nothing spawned').toBe(0)
+      expect(gateRunsSoFar(), 'exactly the one fixture run').toBe(1)
     })
 
     it('H1 regression: when `diff` itself fails, the gate is INCONCLUSIVE — never PASS', () => {
