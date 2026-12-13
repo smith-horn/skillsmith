@@ -5,8 +5,9 @@
 // contend's A and B processes. It records, into <its own dir>/out/trace-<pid>.json
 // (/twin/out in a twin) and NEVER on stdout (stdout is the MCP stream):
 //   - successful opens of model files (the four basenames and any *.onnx) through fs;
-//   - fs.existsSync lookups of those files that missed (transformers checks its cache
-//     this way), so a chain that looked for the model elsewhere leaves evidence;
+//   - fs.existsSync lookups of those files inside an all-MiniLM-L6-v2 directory that
+//     missed (transformers checks its cache this way), so a chain that looked for the
+//     model elsewhere leaves evidence; past the cap they are counted in missesDropped;
 //   - every InferenceSession.create argument (path or buffer) and whether it resolved;
 //   - a 1 ms /proc/self/fd sample of the same files (catches native opens, M-3);
 //   - every module URL resolved, via module.registerHooks;
@@ -40,6 +41,7 @@ const trace = {
   startedAt: new Date(t0).toISOString(),
   opens: [],
   misses: [],
+  missesDropped: 0,
   agentdbLines: [],
   ortCreate: [],
   ortPatched: null,
@@ -68,11 +70,15 @@ function recordOpen(api, p) {
     trace.hookErrors += 1
   }
 }
+// Only lookups inside a model directory count, so unrelated config.json lookups cannot fill
+// the cap; past the cap the miss is counted, never silently lost.
 function recordMiss(api, p) {
   try {
     const abs = toPath(p)
-    if (abs && isModelPath(abs) && trace.misses.length < MAX_MISSES)
+    if (!abs || !isModelPath(abs) || !abs.includes('/all-MiniLM-L6-v2/')) return
+    if (trace.misses.length < MAX_MISSES)
       trace.misses.push({ api, path: abs, atMs: Date.now() - t0 })
+    else trace.missesDropped += 1
   } catch {
     trace.hookErrors += 1
   }

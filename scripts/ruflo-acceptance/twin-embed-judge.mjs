@@ -85,6 +85,7 @@ export function cmdEmbed(o) {
         )
     ),
   ]
+  const missesDropped = procs.reduce((s, t) => s + (t.missesDropped ?? 0), 0)
   const scan = scanOnnx()
   const embedder = pipeline
     ? `transformers ${pipeline.arg}`
@@ -103,6 +104,7 @@ export function cmdEmbed(o) {
     ortPatched,
     creates,
     missedOutside,
+    missesDropped,
     fallbackModules,
     producingEmbedder: {
       embedder,
@@ -146,6 +148,10 @@ export function cmdEmbed(o) {
     const bPasses = pipeline && !pathFail && !digestFail && fallbackModules.length === 0
     if (invalid) verdict('R-6', 'INVALID', invalid)
     else if (evidence) verdict('R-6', 'PASS', `expected-failure-observed: ${evidence}`)
+    // A truncated miss record could hide evidence: with no other evidence the row is INVALID,
+    // never a FAIL or PASS read from an incomplete record.
+    else if (missesDropped > 0)
+      verdict('R-6', 'INVALID', `miss record truncated (${missesDropped} dropped)`)
     else if (fallbackModules.length > 0)
       verdict(
         'R-6',

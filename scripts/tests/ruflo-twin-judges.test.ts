@@ -313,6 +313,26 @@ describe('embed: V-2b (a), V-2b (b), R-6', () => {
     // Patched, zero creates, no miss: the pipeline failed for an unobserved reason.
     const silent = embedCase({ bridge: 'off', r6: true, cli: failedPipeline(() => []) })
     expect([silent.status('R-6'), silent.code]).toEqual(['INVALID', 3])
+    // A miss outside the root for a file that is not evidence (tokenizer.json) proves nothing.
+    const tok = away.replace('config.json', 'tokenizer.json')
+    const other = embedCase({ bridge: 'off', r6: true, cli: failedPipeline(() => [{ path: tok }]) })
+    expect([other.status('R-6'), other.code]).toEqual(['INVALID', 3])
+    // A truncated miss record: INVALID even where the rest reads FAIL (the warmed model loaded).
+    const truncated = embedCase({
+      bridge: 'off',
+      r6: true,
+      cli: (dir) => ({ ...loaded(dir), missesDropped: 7 }),
+    })
+    expect([truncated.status('R-6'), truncated.code]).toEqual(['INVALID', 3])
+  })
+  it('R-6: an outside miss after the warmed model loaded is no evidence; the chain loaded, so FAIL', () => {
+    const away = '/twin/out/r6-empty-home/.cache/ruflo/models/Xenova/all-MiniLM-L6-v2/config.json'
+    const r = embedCase({
+      bridge: 'off',
+      r6: true,
+      cli: (dir) => ({ ...loaded(dir), misses: [{ path: away }] }),
+    })
+    expect([r.status('R-6'), r.code]).toEqual(['FAIL', 1])
   })
 })
 
@@ -387,16 +407,34 @@ describe('rehearse: step 5c, V-11 (a)/(b)', () => {
 })
 
 describe('offline: V-12', () => {
-  function offlineCase(session: string, control: string, cli: Record<string, unknown> = {}) {
+  const goodReplies = () => [tools(BASE), ok('memory-bridge-status', {}, bridge('onnx'))]
+  function offlineCase(
+    session: string,
+    control: string,
+    cli: Record<string, unknown> = {},
+    ev: unknown = probe('ok', goodReplies())
+  ) {
     const d = dirs()
-    put(
-      d,
-      'offline-probe.json',
-      probe('ok', [tools(BASE), ok('memory-bridge-status', {}, bridge('onnx'))])
-    )
+    put(d, 'offline-probe.json', ev)
     traces(d, 'offline-probe.json', 500, cli)
     return judge(d, 'offline', '--session-packets', session, '--control-packets', control)
   }
+  it('FAIL unless the probe is ok with three successful replies', () => {
+    const crash = offlineCase('0', '2', {}, probe('crash-or-timeout', goodReplies()))
+    expect([crash.status('V-12'), crash.code]).toEqual(['FAIL', 1])
+    const two = offlineCase('0', '2', {}, probe('ok', [tools(BASE)]))
+    expect([two.status('V-12'), two.code]).toEqual(['FAIL', 1])
+    const errored = {
+      label: 'memory-bridge-status',
+      message: { error: { code: -32603, message: 'internal' } },
+      parsed: null,
+    }
+    const err = offlineCase('0', '2', {}, probe('jsonrpc-error', [tools(BASE), errored]))
+    expect([err.status('V-12'), err.code]).toEqual(['FAIL', 1])
+    // The same reply error under an `ok` outcome: only the reply check catches it.
+    const errOk = offlineCase('0', '2', {}, probe('ok', [tools(BASE), errored]))
+    expect([errOk.status('V-12'), errOk.code]).toEqual(['FAIL', 1])
+  })
   it('PASS without agentic-flow: 3.84.0 imports it lazily, never on this plan', () => {
     const noAf = offlineCase('0', '2', {
       modules: ['file:///opt/ruflo-seed/node_modules/agentdb/dist/src/index.js'],
@@ -440,6 +478,15 @@ describe('contendVerdict: V-13', () => {
     expect(contendVerdict(rvf, true).status).toBe('PASS')
     expect(contendVerdict({ ...pass, aBeforeB: false }, false).status).toBe('INVALID')
     expect(contendVerdict({ ...pass, negativeHeld: undefined }, false).status).toBe('INVALID')
+  })
+  it('INVALID when either backend line is missing, or contention was not established', async () => {
+    const { contendVerdict } = await import(pathToFileURL(path.join(TWIN, 'twin-judges.mjs')).href)
+    const noA = { ...pass, lines: { ...pass.lines, A: null } }
+    const noB = { ...pass, lines: { ...pass.lines, B: null } }
+    expect(contendVerdict(noA, false).status).toBe('INVALID')
+    expect(contendVerdict(noB, false).status).toBe('INVALID')
+    expect(contendVerdict({ ...pass, aAfterBLine: false }, false).status).toBe('INVALID')
+    expect(contendVerdict({ ...pass, bOpened: false }, false).status).toBe('INVALID')
   })
 })
 
@@ -495,5 +542,14 @@ describe('twin-trace-hook: [AgentDB] recorder and model-lookup misses', () => {
         `fs.existsSync(${JSON.stringify(path.join(TWIN, 'nope', 'other.json'))})`
     )
     expect(trace.misses.map((m: { path: string }) => m.path)).toEqual([missing])
+  })
+  it('counts model-directory misses past the cap and ignores lookups outside a model directory', () => {
+    const base = path.join(TWIN, 'hook-cap', 'Xenova', 'all-MiniLM-L6-v2')
+    const { trace } = runHook(
+      `${PID} const fs = require('fs');` +
+        `for (let i = 0; i < 205; i++) fs.existsSync(${JSON.stringify(base)} + '/d' + i + '/config.json');` +
+        `fs.existsSync(${JSON.stringify(path.join(TWIN, 'hook-cap', 'config.json'))})`
+    )
+    expect([trace.misses.length, trace.missesDropped]).toEqual([200, 5])
   })
 })
