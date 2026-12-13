@@ -868,23 +868,27 @@ describe.sequential('SMI-6975 typecheck-scripts.sh gate: PASS only when establis
         expect(end, `end of ${opener} not found`).toBeGreaterThan(start)
         return src.slice(start, end)
       }
+      // Direct runner calls, plus any reference to the live gate path itself: a
+      // test could reach it through spawnSync('bash', [GATE]) without either runner.
       const calls = (text: string): string[] =>
-        [...text.matchAll(/\b(spawnGate|runGate)\s*\(/g)].map((m) => m[1])
+        [...text.matchAll(/\b(spawnGate|runGate)\s*\(|\b(GATE)\b/g)].map((m) => m[1] ?? m[2])
       // Known-positive / known-negative on the matcher.
-      expect(calls('const r = runGate()\nspawnGate(cmd, args, o)')).toEqual([
-        'runGate',
-        'spawnGate',
-      ])
-      expect(calls('runFixtureGate(fx)\nconst gateRunsSoFar = 1')).toEqual([])
+      expect(
+        calls("const r = runGate()\nspawnGate(cmd, args, o)\nspawnSync('bash', [GATE])")
+      ).toEqual(['runGate', 'spawnGate', 'GATE'])
+      expect(calls('runFixtureGate(fx)\nconst gateRunsSoFar = 1\nGATE_REL')).toEqual([])
       const fixtureBlock = blockOf("\n  describe.sequential('fixture', () => {\n")
       const liveBlock = blockOf("\n  describe.sequential('live tree', () => {\n")
       // Presence from the same instrument and the same run: the slice really is
       // the fixture block (it spawns through runFixtureGate), and the live slice
       // really does hold direct calls -- so an empty result below means something.
+      // Counted by test openers, not textual runFixtureGate( mentions, which would
+      // include comments: 25 moved tests plus the fixture-guard tests.
       expect(
-        (fixtureBlock.match(/\brunFixtureGate\(/g) ?? []).length,
-        'fixture block spawns via runFixtureGate'
+        (fixtureBlock.match(/^\s+it(?:\.skipIf\([^)]*\))?\(/gm) ?? []).length,
+        'fixture block holds the moved tests'
       ).toBeGreaterThanOrEqual(25)
+      expect(fixtureBlock, 'fixture block spawns via runFixtureGate').toMatch(/\brunFixtureGate\(/)
       expect(calls(liveBlock).length, 'live block holds direct calls').toBeGreaterThan(0)
       expect(calls(fixtureBlock), 'direct gate runs inside the fixture block').toEqual([])
     })
@@ -984,6 +988,31 @@ describe.sequential('SMI-6975 typecheck-scripts.sh gate: PASS only when establis
         `refused: stub directory ${dir} holds 'dirname'`
       )
       expect(gateRunsSoFar(), 'refused before spawnGate counted a run').toBe(0)
+    })
+
+    it('fixture guard: an exported bash function or a PATH in extraEnv never reaches the gate', () => {
+      const fx = fixture()
+      // Known-positive on the premise: an exported BASH_FUNC_dirname%% really does
+      // replace dirname in a child bash, so stripping it is not decorative.
+      const hijack = '() { echo /HIJACKED; }'
+      const probe = spawnSync('bash', ['-c', 'dirname /a/b/c'], {
+        encoding: 'utf8',
+        env: { ...process.env, 'BASH_FUNC_dirname%%': hijack },
+      })
+      expect(probe.stdout.trim(), 'premise: the export hijacks dirname').toBe('/HIJACKED')
+      const run = prepareFixtureRun(fx, {
+        extraEnv: { 'BASH_FUNC_dirname%%': hijack, SHELLOPTS: 'xtrace', BASHOPTS: 'extglob' },
+      })
+      expect(
+        Object.keys(run.env).filter((k) => k.startsWith('BASH_FUNC_')),
+        'exported functions stripped'
+      ).toEqual([])
+      expect(run.env.SHELLOPTS, 'SHELLOPTS stripped').toBeUndefined()
+      expect(run.env.BASHOPTS, 'BASHOPTS stripped').toBeUndefined()
+      expect(() => prepareFixtureRun(fx, { extraEnv: { PATH: '/tmp' } })).toThrow(
+        'extraEnv.PATH would skip that check'
+      )
+      expect(gateRunsSoFar(), 'nothing spawned').toBe(0)
     })
 
     it('H1 regression: when `diff` itself fails, the gate is INCONCLUSIVE — never PASS', () => {

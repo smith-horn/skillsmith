@@ -12,8 +12,9 @@
  *   1. At build time, the fixture's gate and helpers are byte-equal (SHA-256) to the live files.
  *      No caller can supply a hash, so no edited gate copy ever runs on a fixture.
  *   2. Before every spawn, prepareFixtureRun() resolves the gate path itself (no caller-supplied
- *      path), checks its realpath, strips BASH_ENV/ENV, and refuses a PATH stub directory that
- *      could redirect the gate's REPO_ROOT derivation (dirname, bash, realpath).
+ *      path), checks its realpath, strips BASH_ENV/ENV/SHELLOPTS/BASHOPTS and exported
+ *      BASH_FUNC_* functions, refuses a PATH set through extraEnv, and refuses a PATH stub
+ *      directory that could redirect the gate's REPO_ROOT derivation (dirname, bash, realpath).
  *
  * Not a test file: it matches no vitest include pattern, and scripts/tests/** is outside
  * tsconfig.scripts.json.
@@ -165,11 +166,20 @@ export function prepareFixtureRun(fx: GateFixture, opts: FixtureRunOptions = {})
   if (wrapper.some((a) => a.includes('typecheck-scripts'))) {
     throw new Error('a wrapper must not embed a gate path; the runner appends the verified one')
   }
+  if (opts.extraEnv?.PATH !== undefined) {
+    throw new Error(
+      'set PATH through stubDir, which is checked; extraEnv.PATH would skip that check'
+    )
+  }
   const env: NodeJS.ProcessEnv = { ...process.env, ...opts.extraEnv }
   for (const k of opts.unsetEnv ?? []) delete env[k]
-  // Either would make bash source a file of its own choosing before the gate's first line.
-  delete env.BASH_ENV
-  delete env.ENV
+  // Each of these changes what bash runs before the gate's first line, or how
+  // `dirname` behaves: BASH_ENV/ENV source a file, an exported BASH_FUNC_<name>%%
+  // replaces a command such as dirname, and SHELLOPTS/BASHOPTS set shell options.
+  for (const k of Object.keys(env)) {
+    if (k.startsWith('BASH_FUNC_')) delete env[k]
+  }
+  for (const k of ['BASH_ENV', 'ENV', 'SHELLOPTS', 'BASHOPTS']) delete env[k]
   if (opts.stubDir !== undefined) env.PATH = `${opts.stubDir}:${env.PATH ?? ''}`
   return { cmd: wrapper[0], args: [...wrapper.slice(1), want], cwd: root, env }
 }
