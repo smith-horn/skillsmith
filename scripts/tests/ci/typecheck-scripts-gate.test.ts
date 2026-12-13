@@ -64,6 +64,7 @@ import {
 import {
   type FixtureRunOptions,
   type GateFixture,
+  FIXED_PATH,
   FIXTURE_SOURCES,
   GATE_REL,
   makeGateFixture,
@@ -157,10 +158,10 @@ function runGate(
 /**
  * The ONLY way a fixture test runs the gate (SMI-7339). It never takes a gate
  * path: prepareFixtureRun resolves <fx.root>/scripts/ci/typecheck-scripts.sh,
- * checks its realpath, launches it through a fixed mode, accepts only the
- * gate's test seams in extraEnv, strips inherited shell-hook variables, and
- * refuses a redirecting stub directory or a temp directory inside the
- * checkout -- all before spawnGate counts and spawns it.
+ * checks its realpath, launches it through a fixed mode, builds its
+ * environment from scratch (PATH and VITEST captured at import, plus only the
+ * gate's test seams from extraEnv), and refuses a redirecting stub directory
+ * -- all before spawnGate counts and spawns it.
  */
 function runFixtureGate(fx: GateFixture, opts: FixtureRunOptions = {}): GateRun {
   const p = prepareFixtureRun(fx, opts)
@@ -1072,6 +1073,7 @@ describe.sequential('SMI-6975 typecheck-scripts.sh gate: PASS only when establis
         const run = prepareFixtureRun(fx)
         expect(Object.keys(run.env).sort(), 'only the built variables').toEqual(['PATH', 'VITEST'])
         expect(run.env.PATH, 'the stubbed PATH did not reach the gate').not.toContain(evil)
+        expect(run.env.PATH, 'the fixed PATH').toBe(FIXED_PATH)
         // Behaviour, not just the env object: the gate runs on the fixture and PASSes
         // there. Had it inherited PATH, the fake dirname would have made its root the
         // checkout and discovered would be the live count.
@@ -1092,6 +1094,31 @@ describe.sequential('SMI-6975 typecheck-scripts.sh gate: PASS only when establis
         )
       }
       expect(gateRunsSoFar(), 'exactly the one fixture run').toBe(1)
+    })
+
+    it('fixture guard: a PATH poisoned before the library loads never reaches the gate', async () => {
+      // Setup files and earlier imports run before the fixture library loads, so the
+      // gate's PATH must not come from process.env at all. Re-import the library with
+      // PATH already poisoned; nothing is spawned.
+      const fx = fixture()
+      const evil = scratchDir('env-preload-path')
+      makeStub(evil, 'dirname', `#!/bin/sh\necho '${join(REPO_ROOT, 'scripts', 'ci')}'\n`)
+      try {
+        vi.stubEnv('PATH', `${evil}:${process.env.PATH ?? ''}`)
+        vi.resetModules()
+        const fresh = await import('../_lib/typecheck-gate-fixture')
+        // Known-positive: this really is a separate evaluation of the module, loaded
+        // while PATH was poisoned.
+        expect(fresh.prepareFixtureRun, 'a fresh module instance').not.toBe(prepareFixtureRun)
+        expect(process.env.PATH, 'premise: PATH was poisoned at load').toContain(evil)
+        const run = fresh.prepareFixtureRun(fx)
+        expect(run.env.PATH, 'the poisoned PATH did not reach the gate').not.toContain(evil)
+        expect(run.env.PATH, 'the fixed PATH').toBe(fresh.FIXED_PATH)
+      } finally {
+        vi.unstubAllEnvs()
+        vi.resetModules()
+      }
+      expect(gateRunsSoFar(), 'nothing spawned').toBe(0)
     })
 
     it('H1 regression: when `diff` itself fails, the gate is INCONCLUSIVE — never PASS', () => {

@@ -13,9 +13,9 @@
  *      No caller can supply a hash, so no edited gate copy ever runs on a fixture.
  *   2. Before every spawn, prepareFixtureRun() resolves the gate path itself (no caller-supplied
  *      path) and checks its realpath. It launches it through a fixed mode, never a caller-built
- *      argv. The gate's environment is BUILT, never inherited: PATH and VITEST as they were when
- *      this module loaded (before any test code could change process.env), the checked stub
- *      directory, and only the gate's own test seams from extraEnv. Nothing else reaches it --
+ *      argv. The gate's environment is BUILT, never inherited or read from process.env: a fixed
+ *      PATH (FIXED_PATH), VITEST=true, the checked stub directory, and only the gate's own test
+ *      seams from extraEnv. Nothing else reaches it --
  *      no BASH_ENV, BASH_FUNC_* export, SHELLOPTS or TMPDIR. A stub directory holding dirname,
  *      bash or realpath is refused, since each could redirect the gate's REPO_ROOT derivation.
  *
@@ -138,13 +138,20 @@ export const ALLOWED_EXTRA_ENV = [
 ]
 
 /**
- * Captured once, when this module loads. Imports evaluate before the test file's own code, so no
- * test can have changed process.env yet; a test that later stubs PATH (vi.stubEnv) or exports a
- * BASH_FUNC_dirname%% changes nothing the gate sees.
+ * The gate's PATH, fixed: never read from process.env, which setup files or earlier imports could
+ * have changed before this module loaded. It is the directory of the running node binary (set by
+ * the OS at exec, not by the environment; it is /usr/local/bin in the CI image) followed by the
+ * image's system PATH, which holds bash, perl and the coreutils the gate calls.
  */
-const TRUSTED_PATH =
-  process.env.PATH ?? '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin'
-const TRUSTED_VITEST = process.env.VITEST
+export const FIXED_PATH = [
+  dirname(process.execPath),
+  '/usr/local/sbin',
+  '/usr/local/bin',
+  '/usr/sbin',
+  '/usr/bin',
+  '/sbin',
+  '/bin',
+].join(':')
 
 /**
  * How the gate is launched. Fixed modes, not a caller-built argv: the runner places the
@@ -222,8 +229,9 @@ export function prepareFixtureRun(fx: GateFixture, opts: FixtureRunOptions = {})
   }
   // Built from scratch: nothing of this process's current environment is passed through.
   const env: NodeJS.ProcessEnv = {
-    PATH: opts.stubDir === undefined ? TRUSTED_PATH : `${opts.stubDir}:${TRUSTED_PATH}`,
-    ...(TRUSTED_VITEST === undefined ? {} : { VITEST: TRUSTED_VITEST }),
+    PATH: opts.stubDir === undefined ? FIXED_PATH : `${opts.stubDir}:${FIXED_PATH}`,
+    // Fixture tests only run under vitest; the seam test removes it with unsetEnv.
+    VITEST: 'true',
     ...opts.extraEnv,
   }
   for (const k of opts.unsetEnv ?? []) delete env[k]
