@@ -156,8 +156,10 @@ function runGate(
 /**
  * The ONLY way a fixture test runs the gate (SMI-7339). It never takes a gate
  * path: prepareFixtureRun resolves <fx.root>/scripts/ci/typecheck-scripts.sh,
- * checks its realpath, strips BASH_ENV/ENV and refuses a redirecting stub
- * directory -- all before spawnGate counts and spawns it.
+ * checks its realpath, launches it through a fixed mode, accepts only the
+ * gate's test seams in extraEnv, strips inherited shell-hook variables, and
+ * refuses a redirecting stub directory or a temp directory inside the
+ * checkout -- all before spawnGate counts and spawns it.
  */
 function runFixtureGate(fx: GateFixture, opts: FixtureRunOptions = {}): GateRun {
   const p = prepareFixtureRun(fx, opts)
@@ -493,6 +495,60 @@ describe.sequential('SMI-6975 typecheck-scripts.sh gate: PASS only when establis
       expect(discovered).toBeDefined()
       expect(roots).toBe(discovered)
       expect(checked).toBe(discovered)
+    })
+
+    it('live reconciliation: a swapped compiler root with the SAME total is INCONCLUSIVE on the real tree', () => {
+      // SMI-7339. The swapped-root tests run on a fixture; this one proves the
+      // same set comparison catches a mismatch on the real tree, so a gate whose
+      // reconciliation depended on the tree it ran in could not pass both. Nothing
+      // in the checkout is edited: a seam stub rewrites one files[] entry in
+      // tsc --showConfig's output, keeping the count equal. The gate stops at the
+      // comparison, before the expensive compile.
+      const dir = scratchDir('live-swap')
+      const real = join(REPO_ROOT, 'node_modules', '.bin', 'tsc')
+      const swapped = 'scripts/zz-smi7339-swapped-root.ts'
+      const didSwap = join(dir, 'swapped')
+      const compiled = join(dir, 'compiled')
+      const filter = join(dir, 'swap-one-root.cjs')
+      writeFileSync(
+        filter,
+        [
+          "const fs = require('node:fs')",
+          "let s = ''",
+          "process.stdin.on('data', (d) => (s += d))",
+          "process.stdin.on('end', () => {",
+          '  const out = s.replace(/"\\.\\/scripts\\/[^"]+\\.ts"/, () => {',
+          `    fs.writeFileSync(${JSON.stringify(didSwap)}, '')`,
+          `    return ${JSON.stringify(`"./${swapped}"`)}`,
+          '  })',
+          '  process.stdout.write(out)',
+          '})',
+          '',
+        ].join('\n')
+      )
+      makeStub(
+        dir,
+        'tsc-swap',
+        `#!/bin/sh\ncase "$*" in\n  *--showConfig*) '${real}' "$@" | node '${filter}'; exit $? ;;\n  *--pretty*) touch '${compiled}' ;;\nesac\nexec '${real}' "$@"\n`
+      )
+      const r = runGate(undefined, {
+        VITEST: 'true',
+        SKILLSMITH_TYPECHECK_SCRIPTS_TSC_TEST: join(dir, 'tsc-swap'),
+      })
+      // Known-positives on the premise: the stub really swapped one entry, and the
+      // totals stayed equal, so only membership differs.
+      expect(existsSync(didSwap), 'the stub swapped a files[] entry').toBe(true)
+      const discovered = /discovered\s+(\d+)/.exec(r.out)?.[1]
+      const roots = /compiler roots\s+(\d+)/.exec(r.out)?.[1]
+      expect(discovered, 'discovered count printed').toBeDefined()
+      expect(roots, 'compiler roots count printed').toBe(discovered)
+      expect(r.out, 'RESULT').toContain('RESULT         INCONCLUSIVE')
+      expect(r.out, 'cause').toContain('disagree -- scope could not be validated')
+      expect(r.out, 'names the swapped-in root').toContain(swapped)
+      expect(r.status, 'exit').not.toBe(0)
+      expect(r.out, 'verdict').not.toContain('VERDICT        PASS')
+      expect(r.out, 'checked').not.toMatch(/checked\s+\d+/)
+      expect(existsSync(compiled), 'stopped before the compile').toBe(false)
     })
 
     it('no grep -E pattern in the gate uses \\b, which POSIX ERE does not define', () => {
@@ -943,13 +999,14 @@ describe.sequential('SMI-6975 typecheck-scripts.sh gate: PASS only when establis
     })
 
     // A half-migrated test that still plants into the live tree fails here.
+    // Observation only: this block never deletes anything in the checkout. The
+    // live block's beforeAll sweep removes leftovers on the next run.
     let liveBefore = new Set<string>()
     beforeAll(() => {
       liveBefore = new Set(listPlanted(join(REPO_ROOT, 'scripts')))
     })
     afterAll(() => {
       const leaked = listPlanted(join(REPO_ROOT, 'scripts')).filter((p) => !liveBefore.has(p))
-      for (const p of leaked) rmSync(p, { recursive: true, force: true })
       expect(leaked, 'a fixture test wrote zz-smi6975- entries into the LIVE scripts/').toEqual([])
     })
 
@@ -1001,18 +1058,43 @@ describe.sequential('SMI-6975 typecheck-scripts.sh gate: PASS only when establis
         env: { ...process.env, 'BASH_FUNC_dirname%%': hijack },
       })
       expect(probe.stdout.trim(), 'premise: the export hijacks dirname').toBe('/HIJACKED')
-      const run = prepareFixtureRun(fx, {
-        extraEnv: { 'BASH_FUNC_dirname%%': hijack, SHELLOPTS: 'xtrace', BASHOPTS: 'extglob' },
-      })
-      expect(
-        Object.keys(run.env).filter((k) => k.startsWith('BASH_FUNC_')),
-        'exported functions stripped'
-      ).toEqual([])
-      expect(run.env.SHELLOPTS, 'SHELLOPTS stripped').toBeUndefined()
-      expect(run.env.BASHOPTS, 'BASHOPTS stripped').toBeUndefined()
-      expect(() => prepareFixtureRun(fx, { extraEnv: { PATH: '/tmp' } })).toThrow(
-        'extraEnv.PATH would skip that check'
-      )
+      try {
+        // Inherited from the parent (not set by the test): stripped, not refused.
+        vi.stubEnv('BASH_FUNC_dirname%%', hijack)
+        vi.stubEnv('SHELLOPTS', 'xtrace')
+        vi.stubEnv('BASHOPTS', 'extglob')
+        const run = prepareFixtureRun(fx)
+        expect(
+          Object.keys(run.env).filter((k) => k.startsWith('BASH_FUNC_')),
+          'exported functions stripped'
+        ).toEqual([])
+        expect(run.env.SHELLOPTS, 'SHELLOPTS stripped').toBeUndefined()
+        expect(run.env.BASHOPTS, 'BASHOPTS stripped').toBeUndefined()
+      } finally {
+        vi.unstubAllEnvs()
+      }
+      // Set by the test: only the gate's own seams are accepted. PATH would skip the
+      // stub-directory check, and TMPDIR would move the gate's mktemp writes.
+      expect(() => prepareFixtureRun(fx, { extraEnv: { VITEST: 'true' } })).not.toThrow()
+      for (const k of ['PATH', 'TMPDIR', 'BASH_FUNC_x%%']) {
+        expect(() => prepareFixtureRun(fx, { extraEnv: { [k]: '/tmp' } }), k).toThrow(
+          `refused: extraEnv.${k} is not one of the gate's test seams`
+        )
+      }
+      expect(gateRunsSoFar(), 'nothing spawned').toBe(0)
+    })
+
+    it('fixture guard: an inherited TMPDIR inside the checkout is refused before the gate spawns', () => {
+      const fx = fixture()
+      try {
+        // Known-negative first: the system temp directory is accepted.
+        vi.stubEnv('TMPDIR', tmpdir())
+        expect(() => prepareFixtureRun(fx)).not.toThrow()
+        vi.stubEnv('TMPDIR', join(REPO_ROOT, 'scripts'))
+        expect(() => prepareFixtureRun(fx)).toThrow('refused: inherited TMPDIR=')
+      } finally {
+        vi.unstubAllEnvs()
+      }
       expect(gateRunsSoFar(), 'nothing spawned').toBe(0)
     })
 
@@ -1409,28 +1491,15 @@ describe.sequential('SMI-6975 typecheck-scripts.sh gate: PASS only when establis
           'tsc-hang',
           `#!/bin/sh\ncase "$*" in *--pretty*) exec sleep 600 ;; esac\nexec ${real} "$@"\n`
         )
-        // Each wrapper is an argv prefix: runFixtureGate appends the verified
-        // fixture gate path as the last argument ($1 for bash -c, @ARGV's tail
-        // for perl), so no wrapper names a gate path of its own.
-        const wrappers: Array<[string, string[]]> = [
-          ['ignored', ['bash', '-c', `trap '' ALRM; exec bash "$1"`, '_']],
-          [
-            'blocked',
-            [
-              'perl',
-              '-MPOSIX',
-              '-e',
-              'sigprocmask(SIG_BLOCK, POSIX::SigSet->new(SIGALRM)); exec @ARGV',
-              'bash',
-            ],
-          ],
-        ]
-        for (const [label, wrapper] of wrappers) {
+        // Fixed launch modes in the fixture library build each wrapper and put the
+        // verified fixture gate path in the slot it execs; no test code builds an argv.
+        const wrappers = ['ignored', 'blocked'] as const
+        for (const label of wrappers) {
           const t0 = Date.now()
           // runFixtureGate throws on a signal-terminated run, so a status of
           // null can never be read here as either outcome.
           const r = runFixtureGate(fx, {
-            wrapper,
+            launch: label,
             extraEnv: {
               VITEST: 'true',
               SKILLSMITH_TYPECHECK_SCRIPTS_TSC_TEST: join(dir, 'tsc-hang'),

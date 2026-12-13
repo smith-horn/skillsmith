@@ -12,9 +12,12 @@
  *   1. At build time, the fixture's gate and helpers are byte-equal (SHA-256) to the live files.
  *      No caller can supply a hash, so no edited gate copy ever runs on a fixture.
  *   2. Before every spawn, prepareFixtureRun() resolves the gate path itself (no caller-supplied
- *      path), checks its realpath, strips BASH_ENV/ENV/SHELLOPTS/BASHOPTS and exported
- *      BASH_FUNC_* functions, refuses a PATH set through extraEnv, and refuses a PATH stub
- *      directory that could redirect the gate's REPO_ROOT derivation (dirname, bash, realpath).
+ *      path) and checks its realpath. It launches it through a fixed mode, never a caller-built
+ *      argv. It accepts only the gate's own test seams in extraEnv, strips inherited
+ *      BASH_ENV/ENV/SHELLOPTS/BASHOPTS and exported BASH_FUNC_* functions, refuses an inherited
+ *      TMPDIR/TMP/TEMP inside the checkout (the gate's mktemp files land there), and refuses a
+ *      PATH stub directory that could redirect the gate's REPO_ROOT derivation (dirname, bash,
+ *      realpath).
  *
  * Not a test file: it matches no vitest include pattern, and scripts/tests/** is outside
  * tsconfig.scripts.json.
@@ -123,13 +126,36 @@ export function makeGateFixture(opts: { afterCopy?: (root: string) => void } = {
   return { root, gate: join(root, GATE_REL), cleanup: () => removeFixture(root) }
 }
 
+/**
+ * The only variables a fixture test may add to the gate's environment: the gate's own test
+ * seams. Anything else -- PATH, TMPDIR (the helpers call plain mktemp), a BASH_FUNC_ export --
+ * could point the run at the checkout, so it is refused rather than filtered.
+ */
+export const ALLOWED_EXTRA_ENV = [
+  'VITEST',
+  'SKILLSMITH_TYPECHECK_SCRIPTS_TSC_TEST',
+  'SKILLSMITH_TYPECHECK_SCRIPTS_TIMEOUT_SECS',
+]
+
+/** Temp-directory variables the gate's mktemp calls read. */
+const TEMP_VARS = ['TMPDIR', 'TMP', 'TEMP']
+
+/**
+ * How the gate is launched. Fixed modes, not a caller-built argv: the runner places the
+ * verified gate path in the one slot each mode reads, so no caller code decides what runs.
+ *   plain    bash <gate>
+ *   ignored  bash -c 'trap "" ALRM; exec bash "$1"' _ <gate>     (inherited SIG_IGN for ALRM)
+ *   blocked  perl ... 'sigprocmask(SIG_BLOCK, ALRM); exec @ARGV' bash <gate> (inherited mask)
+ */
+export type FixtureLaunch = 'plain' | 'ignored' | 'blocked'
+
 export interface FixtureRunOptions {
   /** Directory prepended to PATH. Refused if it holds any of REFUSED_STUBS. */
   stubDir?: string
+  /** Keys must be in ALLOWED_EXTRA_ENV. */
   extraEnv?: Record<string, string>
   unsetEnv?: string[]
-  /** argv prefix; the verified gate path is appended as the last argument. Default ['bash']. */
-  wrapper?: string[]
+  launch?: FixtureLaunch
 }
 
 export interface FixtureRun {
@@ -137,6 +163,38 @@ export interface FixtureRun {
   args: string[]
   cwd: string
   env: NodeJS.ProcessEnv
+}
+
+function launchArgv(mode: FixtureLaunch, gate: string): { cmd: string; args: string[] } {
+  switch (mode) {
+    case 'plain':
+      return { cmd: 'bash', args: [gate] }
+    case 'ignored':
+      return { cmd: 'bash', args: ['-c', `trap '' ALRM; exec bash "$1"`, '_', gate] }
+    case 'blocked':
+      return {
+        cmd: 'perl',
+        args: [
+          '-MPOSIX',
+          '-e',
+          'sigprocmask(SIG_BLOCK, POSIX::SigSet->new(SIGALRM)); exec @ARGV',
+          'bash',
+          gate,
+        ],
+      }
+  }
+}
+
+/** True when `p` is LIVE_ROOT or lies under it (after resolving symlinks where possible). */
+function underLiveRoot(p: string): boolean {
+  let abs = resolve(p)
+  try {
+    abs = realpathSync(abs)
+  } catch {
+    // not created yet: judge the path as given
+  }
+  const live = realpathSync(LIVE_ROOT)
+  return abs === live || abs.startsWith(`${live}/`)
 }
 
 /**
@@ -161,15 +219,12 @@ export function prepareFixtureRun(fx: GateFixture, opts: FixtureRunOptions = {})
       }
     }
   }
-  const wrapper = opts.wrapper ?? ['bash']
-  if (wrapper.length === 0) throw new Error('wrapper must name a command')
-  if (wrapper.some((a) => a.includes('typecheck-scripts'))) {
-    throw new Error('a wrapper must not embed a gate path; the runner appends the verified one')
-  }
-  if (opts.extraEnv?.PATH !== undefined) {
-    throw new Error(
-      'set PATH through stubDir, which is checked; extraEnv.PATH would skip that check'
-    )
+  for (const k of Object.keys(opts.extraEnv ?? {})) {
+    if (!ALLOWED_EXTRA_ENV.includes(k)) {
+      throw new Error(
+        `refused: extraEnv.${k} is not one of the gate's test seams (${ALLOWED_EXTRA_ENV.join(', ')})`
+      )
+    }
   }
   const env: NodeJS.ProcessEnv = { ...process.env, ...opts.extraEnv }
   for (const k of opts.unsetEnv ?? []) delete env[k]
@@ -180,6 +235,15 @@ export function prepareFixtureRun(fx: GateFixture, opts: FixtureRunOptions = {})
     if (k.startsWith('BASH_FUNC_')) delete env[k]
   }
   for (const k of ['BASH_ENV', 'ENV', 'SHELLOPTS', 'BASHOPTS']) delete env[k]
+  // Inherited, not test-set (extraEnv cannot name them): the gate's mktemp files land
+  // wherever these point, so one inside the checkout would put writes there.
+  for (const k of TEMP_VARS) {
+    const v = env[k]
+    if (v !== undefined && v !== '' && underLiveRoot(v)) {
+      throw new Error(`refused: inherited ${k}=${v} lies inside the checkout`)
+    }
+  }
   if (opts.stubDir !== undefined) env.PATH = `${opts.stubDir}:${env.PATH ?? ''}`
-  return { cmd: wrapper[0], args: [...wrapper.slice(1), want], cwd: root, env }
+  const { cmd, args } = launchArgv(opts.launch ?? 'plain', want)
+  return { cmd, args, cwd: root, env }
 }
