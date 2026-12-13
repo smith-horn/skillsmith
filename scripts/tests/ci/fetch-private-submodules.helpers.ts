@@ -95,6 +95,9 @@ export function buildFixture(opts: { unpushedDocs?: boolean } = {}): Fixture {
     // meaningful leak canary.
     FETCH_REWRITE_TO: `${root}/auth-{token}/`,
     FETCH_RETRY_WAIT: '0',
+    // The approved remotes for this fixture (production: the two GitHub repos).
+    FETCH_ALLOWED_REMOTES:
+      'https://example.invalid/owner/docs.git https://example.invalid/owner/strategy.git',
   })
   const base = { root, authDir }
   const docs = seedRemote(base, env, 'docs')
@@ -189,11 +192,27 @@ const REAL_GIT = execFileSync('which', ['git'], { encoding: 'utf8' }).trim()
  */
 export function makeShim(
   fx: Fixture,
-  rules: { lsRemoteStderr?: string; submoduleNoop?: boolean; submoduleStderr?: string }
+  rules: {
+    lsRemoteStderr?: string
+    submoduleNoop?: boolean
+    submoduleStderr?: string
+    /** Append each invocation's argv, then its GIT_CONFIG_* env, to this file. */
+    recordTo?: string
+  }
 ): string {
   const dir = join(fx.root, `shim-${Math.random().toString(36).slice(2)}`)
   mkdirSync(dir)
-  const lines = ['#!/usr/bin/env bash', 'for a in "$@"; do']
+  const lines = ['#!/usr/bin/env bash']
+  if (rules.recordTo !== undefined) {
+    const f = JSON.stringify(rules.recordTo)
+    lines.push(
+      `printf 'ARGV %s\\n' "$*" >> ${f}`,
+      `env | grep '^GIT_CONFIG_' | sed 's/^/ENV /' >> ${f}`
+    )
+  }
+  // `:` keeps the loop body non-empty: with only recordTo set, `do` followed by
+  // `done` is a bash syntax error and the shim would die before running git.
+  lines.push('for a in "$@"; do', '  :')
   if (rules.lsRemoteStderr !== undefined) {
     lines.push(
       '  if [ "$a" = ls-remote ]; then',

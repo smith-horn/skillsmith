@@ -66,18 +66,39 @@ cred_url() { # url
   printf '%s%s' "$(rewrite_to)" "${u#"$REWRITE_FROM"}"
 }
 
+# The only remotes the token may ever be sent to. A .gitmodules URL comes from
+# the PR's own tree, so a PR could point a mount anywhere on GitHub; the token
+# goes to these exact URLs or nowhere. FETCH_ALLOWED_REMOTES is a test seam.
+ALLOWED_REMOTES="${FETCH_ALLOWED_REMOTES:-https://github.com/smith-horn/skillsmith-docs.git https://github.com/smith-horn/skillsmith-strategy.git}"
+
+require_allowed() { # url label
+  case " $ALLOWED_REMOTES " in
+    *" $1 "*) return 0 ;;
+  esac
+  fail "$2 points at $1, which is not an approved private remote ($ALLOWED_REMOTES). The token is never sent there."
+}
+
 # REMOTES: the distinct private remote URLs this run fetches (set by cmd_fetch).
 REMOTES=()
 
 # git with the credential rewrites for this one command (fetch-only), or plain
-# git when the rewrites were persisted to global config.
+# git when the rewrites were persisted to global config. The rewrites go in
+# git's environment config (GIT_CONFIG_COUNT/KEY/VALUE), set with the export
+# builtin inside a subshell, so the token is never in any process's argv.
+# Measured: the env rewrite reaches the clone `git submodule update` starts.
 gitc() {
-  local -a cfg=()
-  local u
-  if [[ "${PERSIST:-false}" != "true" ]]; then
-    for u in ${REMOTES[@]+"${REMOTES[@]}"}; do cfg+=(-c "url.$(cred_url "$u").insteadOf=$u"); done
-  fi
-  git ${cfg[@]+"${cfg[@]}"} "$@"
+  (
+    local n="${GIT_CONFIG_COUNT:-0}" u
+    if [[ "${PERSIST:-false}" != "true" ]]; then
+      for u in ${REMOTES[@]+"${REMOTES[@]}"}; do
+        export "GIT_CONFIG_KEY_$n=url.$(cred_url "$u").insteadOf"
+        export "GIT_CONFIG_VALUE_$n=$u"
+        n=$((n + 1))
+      done
+      export GIT_CONFIG_COUNT="$n"
+    fi
+    exec git "$@"
+  )
 }
 
 gitlink_sha() { # rev path -> sha of a 160000 entry, empty otherwise
@@ -104,10 +125,12 @@ cmd_resolve() {
   set -f
   for p in $PATHS; do
     sha="$(gitlink_sha HEAD "$p")"
-    if [[ -z "$sha" ]]; then
-      printf '%s skipping %s: no gitlink at HEAD\n' "$LOG" "$p"
-      continue
-    fi
+    # A requested mount with no gitlink is a mismatch between the workflow and
+    # the tree, never a pass: a PR deleting a private mount would otherwise go
+    # green with nothing checked. Removing a mount means removing it from the
+    # workflow's paths in the same PR.
+    [[ -n "$sha" ]] ||
+      fail "requested mount $p has no gitlink at HEAD. If this PR removes it, remove it from this workflow's paths too."
     present="$present $p"
   done
   if [[ "$TOUCHED_MODE" == "diff" && -n "$present" ]]; then
@@ -257,6 +280,7 @@ cmd_fetch() {
   for p in $TOUCHED; do
     url="$(mount_url "$p")"
     [[ -n "$url" ]] || fail "$p has no url in .gitmodules."
+    require_allowed "$url" "$p"
     cred_url "$url" >/dev/null || fail "$p's url ($url) does not start with $REWRITE_FROM; refusing to send the token to it."
     case " $seen " in *" $url "*) continue ;; esac
     seen="$seen $url"
@@ -296,12 +320,12 @@ cmd_fetch() {
 
 cmd_cleanup() {
   local url c
-  # Every submodule URL in .gitmodules, not only the touched ones: cleanup does
-  # not know which were fetched, and removing an absent section is a no-op.
-  while read -r _ url; do
+  # Every approved remote, the only URLs a rewrite is ever written for: cleanup
+  # does not know which were fetched, and removing an absent section is a no-op.
+  for url in $ALLOWED_REMOTES; do
     c="$(cred_url "$url")" || continue
     git config --global --remove-section "url.$c" 2>/dev/null || true
-  done < <(git config -f .gitmodules --get-regexp '^submodule\..*\.url$' 2>/dev/null)
+  done
   # Property check, not a re-read of what was just removed: no global url.*
   # entry may still carry the token in any form.
   if [[ -n "${TOKEN:-}" ]] &&
@@ -346,12 +370,12 @@ check_expiry() {
 cmd_canary() {
   [[ -n "${TOKEN:-}" ]] || fail "the canary needs STRATEGY_SUBMODULE_PAT, which is empty in this run."
   local url
-  while read -r _ url; do
-    cred_url "$url" >/dev/null || continue
-    case " ${REMOTES[*]-} " in *" $url "*) continue ;; esac
+  # The approved list itself, not .gitmodules: the canary checks the token
+  # against exactly the repos it is allowed to reach.
+  for url in $ALLOWED_REMOTES; do
+    cred_url "$url" >/dev/null || fail "approved remote $url does not start with $REWRITE_FROM."
     REMOTES+=("$url")
-  done < <(git config -f .gitmodules --get-regexp '^submodule\..*\.url$' 2>/dev/null)
-  [[ "${#REMOTES[@]}" -gt 0 ]] || fail "no private remotes under $REWRITE_FROM were found in .gitmodules."
+  done
   PERSIST=false
   for url in "${REMOTES[@]}"; do probe_remote "$url"; done
   check_expiry

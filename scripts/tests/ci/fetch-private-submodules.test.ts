@@ -6,7 +6,7 @@
  * the implementation.
  */
 import { spawnSync } from 'node:child_process'
-import { mkdirSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { makeFixtureEnv, makeFixtureTempDir } from '../_lib/git-fixture-env.js'
@@ -187,19 +187,27 @@ describe('resolve (gitlink present, touched)', () => {
     expect(r.out).toBe(`touched=${DOCS} ${SKILLS}\n`)
   })
 
-  it('a path with no gitlink at HEAD is skipped, not touched', () => {
-    const fx = bare()
-    spawnSync('git', ['rm', '--cached', '-q', DOCS], { cwd: fx.parent, env: fx.env })
-    spawnSync('git', ['commit', '-q', '-m', 'C2 remove docs gitlink'], {
-      cwd: fx.parent,
-      env: fx.env,
-    })
-    const r = resolve(fx, { TOUCHED_MODE: 'always', BASE_SHA: undefined })
-    expect(r.stdout).toContain(`skipping ${DOCS}: no gitlink at HEAD`)
-    expect(r.out).toBe(`touched=${SKILLS}\n`)
-    // Presence control: before the removal the same path is touched.
-    expect(resolve(bare(), { TOUCHED_MODE: 'always', BASE_SHA: undefined }).out).toContain(DOCS)
-  })
+  // PR #3366 gate round 1: a PR deleting a requested mount used to resolve to
+  // decision=none and go green with nothing checked. It now fails, in both modes.
+  it.each(['always', 'diff'])(
+    'a requested mount with no gitlink at HEAD fails, never skips (%s mode)',
+    (mode) => {
+      const fx = bare()
+      spawnSync('git', ['rm', '--cached', '-q', DOCS], { cwd: fx.parent, env: fx.env })
+      spawnSync('git', ['commit', '-q', '-m', 'C2 remove docs gitlink'], {
+        cwd: fx.parent,
+        env: fx.env,
+      })
+      const r = resolve(fx, { TOUCHED_MODE: mode, BASE_SHA: fx.baseSha })
+      expect(r.status).toBe(1)
+      expect(r.stderr).toContain(
+        `requested mount ${DOCS} has no gitlink at HEAD. If this PR removes it, remove it from this workflow's paths too.`
+      )
+      expect(r.out).not.toContain('decision=none')
+      // Presence control: before the removal the same path resolves as touched.
+      expect(resolve(bare(), { TOUCHED_MODE: 'always', BASE_SHA: undefined }).out).toContain(DOCS)
+    }
+  )
 
   it('refuses an unknown mode, an empty path list, and diff without a base', () => {
     expect(resolve(bare(), { TOUCHED_MODE: 'sometimes' }).status).toBe(1)
@@ -299,6 +307,53 @@ describe('fetch: auth versus content', () => {
     const unpushed = runFetch(buildFixture({ unpushedDocs: true }), 'fetch', env())
     expect(unpushed.stderr).toContain('does not have. Push that commit')
     expect(unpushed.stderr).not.toContain('did not report a missing commit')
+  })
+
+  it('a mount pointed at an unapproved GitHub repo fails before any credential is used', () => {
+    const fx = bare()
+    // Same host prefix the rewrite matches, different repository.
+    spawnSync(
+      'git',
+      [
+        'config',
+        '-f',
+        '.gitmodules',
+        `submodule.${DOCS}.url`,
+        'https://example.invalid/attacker/docs.git',
+      ],
+      { cwd: fx.parent, env: fx.env }
+    )
+    const rec = join(fx.root, 'git-calls')
+    const shim = makeShim(fx, { recordTo: rec })
+    const r = runFetch(fx, 'fetch', env(), { pathPrefix: shim })
+    expect(r.status).toBe(1)
+    expect(r.stderr).toContain(
+      `${DOCS} points at https://example.invalid/attacker/docs.git, which is not an approved private remote`
+    )
+    // Ordering: refused before any probe or fetch ran, so nothing carried the token.
+    const calls = existsSync(rec) ? readFileSync(rec, 'utf8') : ''
+    expect(calls).not.toContain('ls-remote')
+    expect(calls).not.toContain(TOKEN)
+    expect(r.stdout + r.stderr).not.toContain('probe')
+    // Presence control: the approved URL on the same fixture gets as far as the probe.
+    expect(runFetch(bare(), 'fetch', env()).stdout).toContain('probe ok: owner/docs')
+  })
+
+  it('the token is in git env config, never in any git argv', () => {
+    const fx = bare()
+    const rec = join(fx.root, 'git-calls')
+    const r = runFetch(fx, 'fetch', env(), { pathPrefix: makeShim(fx, { recordTo: rec }) })
+    expect(r.status).toBe(0)
+    const calls = readFileSync(rec, 'utf8').split('\n')
+    const argv = calls.filter((l) => l.startsWith('ARGV ')).join('\n')
+    const envLines = calls.filter((l) => l.startsWith('ENV ')).join('\n')
+    // Presence: the probe and the submodule update both ran.
+    expect(argv).toContain('ls-remote https://example.invalid/owner/docs.git HEAD')
+    expect(argv).toContain('submodule update --init')
+    // The property: no git invocation carried the token in argv.
+    expect(argv).not.toContain(TOKEN)
+    // Presence, same run: the credential was there, in git's env config.
+    expect(envLines).toContain(TOKEN)
   })
 
   it('the token is scrubbed from printed git stderr', () => {

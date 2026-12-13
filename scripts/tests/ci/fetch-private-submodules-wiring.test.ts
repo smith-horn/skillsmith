@@ -367,3 +367,19 @@ describe('every workflow that reads STRATEGY_SUBMODULE_PAT is accounted for', ()
     ])
   })
 })
+
+describe('persisted credential cleanup is the last step (gate round 1 ordering)', () => {
+  it.each([['pointer-check'], ['pointer-autorepair']])(
+    '%s: the always() cleanup step runs after every step that uses the credential',
+    (job) => {
+      const steps = loadJobs('submodule-pointer-check.yml')[job].steps
+      const last = steps[steps.length - 1]
+      expect(last.uses).toBe(CLEANUP)
+      expect(last.if).toBe('always()')
+      // Presence: the credential-using fetch step exists and comes earlier.
+      const fetchIdx = steps.findIndex((s) => s.uses === ACTION)
+      expect(fetchIdx).toBeGreaterThanOrEqual(0)
+      expect(fetchIdx).toBeLessThan(steps.length - 1)
+    }
+  )
+})

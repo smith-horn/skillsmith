@@ -188,6 +188,40 @@ describe('canary: token handling', () => {
     expect(poison(false).status).toBe(0)
   })
 
+  it('probes only the approved remotes, never another GitHub URL in .gitmodules', () => {
+    const fx = buildFixture()
+    // A third mount under the same host prefix, as a PR could add.
+    spawnSync(
+      'git',
+      [
+        'config',
+        '-f',
+        '.gitmodules',
+        'submodule.extra.url',
+        'https://example.invalid/attacker/extra.git',
+      ],
+      { cwd: fx.parent, env: fx.env }
+    )
+    spawnSync('git', ['config', '-f', '.gitmodules', 'submodule.extra.path', 'extra'], {
+      cwd: fx.parent,
+      env: fx.env,
+    })
+    const rec = join(fx.root, 'git-calls')
+    const r = canary(
+      fx,
+      makeCurl(fx, header(EXPIRY)),
+      { FETCH_NOW: String(EXPIRY_EPOCH - 60 * DAY) },
+      makeShim(fx, { recordTo: rec })
+    )
+    expect(r.status).toBe(0)
+    const calls = readFileSync(rec, 'utf8')
+    // Presence: both approved remotes were probed.
+    expect(calls).toContain('ls-remote https://example.invalid/owner/docs.git')
+    expect(calls).toContain('ls-remote https://example.invalid/owner/strategy.git')
+    // Absence, same run: the extra remote never was.
+    expect(calls).not.toContain('attacker/extra')
+  })
+
   it('an empty token fails at once', () => {
     const fx = buildFixture()
     const curl = makeCurl(fx, header(EXPIRY))
