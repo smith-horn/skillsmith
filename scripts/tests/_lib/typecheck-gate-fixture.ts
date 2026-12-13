@@ -137,7 +137,7 @@ export const ALLOWED_EXTRA_ENV = [
   'SKILLSMITH_TYPECHECK_SCRIPTS_TIMEOUT_SECS',
 ]
 
-/** Temp-directory variables the gate's mktemp calls read. */
+/** Temp-directory variables: mktemp reads TMPDIR; node (which the gate runs) also reads TMP and TEMP. */
 const TEMP_VARS = ['TMPDIR', 'TMP', 'TEMP']
 
 /**
@@ -185,9 +185,9 @@ function launchArgv(mode: FixtureLaunch, gate: string): { cmd: string; args: str
   }
 }
 
-/** True when `p` is LIVE_ROOT or lies under it (after resolving symlinks where possible). */
-function underLiveRoot(p: string): boolean {
-  let abs = resolve(p)
+/** True when `p`, resolved from `base`, is LIVE_ROOT or lies under it (symlinks resolved where possible). */
+function underLiveRoot(p: string, base: string): boolean {
+  let abs = resolve(base, p)
   try {
     abs = realpathSync(abs)
   } catch {
@@ -235,11 +235,12 @@ export function prepareFixtureRun(fx: GateFixture, opts: FixtureRunOptions = {})
     if (k.startsWith('BASH_FUNC_')) delete env[k]
   }
   for (const k of ['BASH_ENV', 'ENV', 'SHELLOPTS', 'BASHOPTS']) delete env[k]
-  // Inherited, not test-set (extraEnv cannot name them): the gate's mktemp files land
-  // wherever these point, so one inside the checkout would put writes there.
+  // Inherited, not test-set (extraEnv cannot name them): the gate's temp files land
+  // wherever these point, so one inside the checkout would put writes there. A relative
+  // value is judged from the fixture root, the gate's cwd, where it would be resolved.
   for (const k of TEMP_VARS) {
     const v = env[k]
-    if (v !== undefined && v !== '' && underLiveRoot(v)) {
+    if (v !== undefined && v !== '' && underLiveRoot(v, root)) {
       throw new Error(`refused: inherited ${k}=${v} lies inside the checkout`)
     }
   }
