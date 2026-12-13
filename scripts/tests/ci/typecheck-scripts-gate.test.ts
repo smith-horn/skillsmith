@@ -868,8 +868,9 @@ describe.sequential('SMI-6975 typecheck-scripts.sh gate: PASS only when establis
         expect(end, `end of ${opener} not found`).toBeGreaterThan(start)
         return src.slice(start, end)
       }
-      // Direct runner calls, plus any reference to the live gate path itself: a
-      // test could reach it through spawnSync('bash', [GATE]) without either runner.
+      // Direct runner calls, plus any use of the GATE constant: a test could reach
+      // the live gate through spawnSync('bash', [GATE]) without either runner. A
+      // name check, not data flow: a path rebuilt by hand is not caught here.
       const calls = (text: string): string[] =>
         [...text.matchAll(/\b(spawnGate|runGate)\s*\(|\b(GATE)\b/g)].map((m) => m[1] ?? m[2])
       // Known-positive / known-negative on the matcher.
