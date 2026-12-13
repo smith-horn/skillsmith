@@ -209,6 +209,27 @@ describe('resolve (gitlink present, touched)', () => {
     }
   )
 
+  // Gate round 2 (PR-16): replaced by an ordinary directory, a mount is gone
+  // just as surely as when deleted.
+  it('a requested mount replaced by a plain directory (no 160000 entry) fails', () => {
+    const fx = bare()
+    spawnSync('git', ['rm', '--cached', '-q', DOCS], { cwd: fx.parent, env: fx.env })
+    mkdirSync(join(fx.parent, DOCS), { recursive: true })
+    writeFileSync(join(fx.parent, DOCS, 'README.md'), 'not a submodule\n')
+    spawnSync('git', ['add', `${DOCS}/README.md`], { cwd: fx.parent, env: fx.env })
+    spawnSync('git', ['commit', '-q', '-m', 'C2 docs as a tree'], { cwd: fx.parent, env: fx.env })
+    // Control: the path exists at HEAD, as a tree, not a gitlink.
+    const ls = spawnSync('git', ['ls-tree', 'HEAD', '--', DOCS], {
+      cwd: fx.parent,
+      env: fx.env,
+      encoding: 'utf8',
+    }).stdout
+    expect(ls).toMatch(/^040000 tree /)
+    const r = resolve(fx, { TOUCHED_MODE: 'always', BASE_SHA: undefined })
+    expect(r.status).toBe(1)
+    expect(r.stderr).toContain(`requested mount ${DOCS} has no gitlink at HEAD`)
+  })
+
   it('refuses an unknown mode, an empty path list, and diff without a base', () => {
     expect(resolve(bare(), { TOUCHED_MODE: 'sometimes' }).status).toBe(1)
     expect(resolve(bare(), { PATHS: '' }).status).toBe(1)
@@ -307,6 +328,53 @@ describe('fetch: auth versus content', () => {
     const unpushed = runFetch(buildFixture({ unpushedDocs: true }), 'fetch', env())
     expect(unpushed.stderr).toContain('does not have. Push that commit')
     expect(unpushed.stderr).not.toContain('did not report a missing commit')
+  })
+
+  // Gate round 2 (PR-16): near-miss spellings of an approved URL are not approved.
+  it.each([
+    ['trailing slash', 'https://example.invalid/owner/docs.git/'],
+    ['no .git suffix', 'https://example.invalid/owner/docs'],
+    ['extra path', 'https://example.invalid/owner/docs.git/x'],
+    ['case change', 'https://example.invalid/Owner/docs.git'],
+  ])('an approved-looking URL (%s) is refused before any probe', (_label, url) => {
+    const fx = bare()
+    spawnSync('git', ['config', '-f', '.gitmodules', `submodule.${DOCS}.url`, url], {
+      cwd: fx.parent,
+      env: fx.env,
+    })
+    const rec = join(fx.root, 'git-calls')
+    const r = runFetch(fx, 'fetch', env(), { pathPrefix: makeShim(fx, { recordTo: rec }) })
+    expect(r.status).toBe(1)
+    expect(r.stderr).toContain(`${DOCS} points at ${url}, which is not an approved private remote`)
+    const calls = existsSync(rec) ? readFileSync(rec, 'utf8') : ''
+    expect(calls).not.toContain('ls-remote')
+  })
+
+  it('appends to an existing GIT_CONFIG_COUNT instead of overwriting it', () => {
+    const fx = bare()
+    const rec = join(fx.root, 'git-calls')
+    const r = runFetch(
+      fx,
+      'fetch',
+      env({
+        GIT_CONFIG_COUNT: '1',
+        GIT_CONFIG_KEY_0: 'core.smi7345marker',
+        GIT_CONFIG_VALUE_0: 'kept',
+      }),
+      { pathPrefix: makeShim(fx, { recordTo: rec }) }
+    )
+    expect(r.status).toBe(0)
+    // Only the probe's own env block: plain git calls (not through gitc) also
+    // carry the job's KEY_0, so a whole-file check would pass whatever gitc did.
+    const lines = readFileSync(rec, 'utf8').split('\n')
+    const at = lines.findIndex((l) => l.startsWith('ARGV ') && l.includes(' ls-remote '))
+    expect(at).toBeGreaterThanOrEqual(0)
+    const next = lines.findIndex((l, i) => i > at && l.startsWith('ARGV '))
+    const probeEnv = lines.slice(at + 1, next === -1 ? undefined : next).join('\n')
+    // The job's own entry survives at index 0, and ours is appended after it.
+    expect(probeEnv).toContain('ENV GIT_CONFIG_KEY_0=core.smi7345marker')
+    expect(probeEnv).toContain('ENV GIT_CONFIG_COUNT=2')
+    expect(probeEnv).toMatch(/ENV GIT_CONFIG_KEY_1=url\..*\.insteadOf/)
   })
 
   it('a mount pointed at an unapproved GitHub repo fails before any credential is used', () => {

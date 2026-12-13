@@ -220,6 +220,17 @@ describe('canary: token handling', () => {
     expect(calls).toContain('ls-remote https://example.invalid/owner/strategy.git')
     // Absence, same run: the extra remote never was.
     expect(calls).not.toContain('attacker/extra')
+    // Exactly one probe per approved remote (gate round 2: substring checks alone
+    // would pass if one approved URL were duplicated in place of the other).
+    const probes = calls
+      .split('\n')
+      .filter((l) => l.startsWith('ARGV ') && l.includes(' ls-remote '))
+      .map((l) => l.slice(l.indexOf('ls-remote ')))
+      .sort()
+    expect(probes).toEqual([
+      'ls-remote https://example.invalid/owner/docs.git HEAD',
+      'ls-remote https://example.invalid/owner/strategy.git HEAD',
+    ])
   })
 
   it('an empty token fails at once', () => {
