@@ -416,6 +416,14 @@ want_rc duplicate-rows 3 && row duplicate-rows-row "$(summary | grep -qx 'VERDIC
 fresh && echo 'C /root/.config/ruflo' >"$CO/state/diff" && run $P
 want_rc v10-diff-outside 1
 row v10-diff-reason "$(summary | grep -q '^VERDICT V-10-diff FAIL .*/root/.config/ruflo' && echo 0 || echo 1)" "reason"
+# --init's own three lines (measured on an idle --init container) pass; anything else under /usr still fails.
+INIT3='C /usr\nC /usr/sbin\nA /usr/sbin/docker-init\nA /srv\nA /srv/ruflo\nA /twin\n'
+fresh && printf "$INIT3" >"$CO/state/diff" && run $P
+want_rc v10-init-only 0
+fresh && printf "${INIT3}C /usr/sbin/docker-init\n" >"$CO/state/diff" && run $P
+want_rc v10-init-changed 1
+fresh && printf "${INIT3}A /usr/lib/x\n" >"$CO/state/diff" && run $P
+want_rc v10-other-usr 1 && row v10-other-usr-reason "$(summary | grep -q '^VERDICT V-10-diff FAIL .*/usr/lib/x' && echo 0 || echo 1)" "reason"
 
 # ---- checkout parses: commented line, wrong block, outside prefix -> 4 ---------------
 sub() { sed "$2" "$R1/$1" >"$R1/$1.new" && mv "$R1/$1.new" "$R1/$1"; } # file sed-expr

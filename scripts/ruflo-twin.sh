@@ -385,7 +385,9 @@ case "$MODE" in
     collect ctl; TWIN=$CAND
     dk cp "$OUT/ctl-out/probe-control.json" "$CAND:/twin/out/control-probe.json" || die 4 "copying the control probe failed"
     hx probe-compare compare
-    outside=$(awk '{ p = $2 } p != "/srv" && p != "/srv/ruflo" && p !~ /^\/srv\/ruflo\// && p != "/twin" && p !~ /^\/twin\// { print }' "$OUT/docker-diff.txt") ||
+    # --init (mirroring compose init: true) makes Docker add exactly these three lines; whole lines only.
+    outside=$(awk '$0 == "C /usr" || $0 == "C /usr/sbin" || $0 == "A /usr/sbin/docker-init" { next }
+      { p = $2 } p != "/srv" && p != "/srv/ruflo" && p !~ /^\/srv\/ruflo\// && p != "/twin" && p !~ /^\/twin\// { print }' "$OUT/docker-diff.txt") ||
       die 4 "reading the docker diff failed"
     if [ -n "$outside" ]; then
       echo "VERDICT V-10-diff FAIL writes outside /srv/ruflo: $(printf '%s' "$outside" | tr '\n' ';')" >>"$VERDICTS"
