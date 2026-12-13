@@ -3,8 +3,8 @@
 // INSIDE a twin (copied to /twin with twin-judges.mjs by scripts/ruflo-twin.sh), never on
 // the host: dispatch, resolution of the image's packages the way the CLI resolves them
 // (@claude-flow/cli's package.json, then @claude-flow/memory's; every path recorded), and
-// natives/contend/store orchestration. Judging lives in twin-judges.mjs. Each subcommand
-// writes /twin/out/<subcommand>[-<phase>].json; exit 0 ok, 1 FAIL, 3 INVALID, 2 usage.
+// natives/contend/store orchestration. Judging lives in twin-judges.mjs and twin-embed-judge.mjs.
+// Each subcommand writes /twin/out/<subcommand>[-<phase>].json; exit 0 ok, 1 FAIL, 3 INVALID, 2 usage.
 //   xdg --phase before|after | compare | rehearse | store --phase before|after
 //   embed --bridge on|off [--profile r6] --root <dir> --digest <name>=<hex> x4
 //   offline --session-packets N --control-packets N | natives
@@ -15,17 +15,19 @@ import { createRequire } from 'node:module'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
 
+import { cmdEmbed } from './twin-embed-judge.mjs'
 import {
   CLI,
   CLI_PKG,
   OUT,
   SRV,
   cmdCompare,
-  cmdEmbed,
   cmdOffline,
   cmdRehearse,
   cmdXdg,
+  contendVerdict,
   emit,
+  setRoots,
   finish,
   readJson,
   resolved,
@@ -52,6 +54,9 @@ const NATIVE_PACKAGES = [
   '@agntcy/slim-bindings-linux-arm64-gnu',
   '@napi-rs/keyring-linux-arm64-gnu',
 ]
+// The reviewed list has exactly this many names, each in the seed lock (measured 2026-12-13);
+// an emptied or shortened list must not import its way to a PASS (S7).
+const REVIEWED_NATIVE_COUNT = 12
 const EM_AARCH64 = 183
 // ---- resolution: CLI first, then @claude-flow/memory ------------------------------
 function memoryPkg() {
@@ -194,13 +199,24 @@ async function cmdNatives() {
       bad.length ? 'FAIL' : 'PASS',
       `${nodes.length} .node files in ${pids.length} CLI pids; non-aarch64/glibc: ${bad.map((n) => n.file).join(',') || 'none'}`
     )
-  const imp = spawnSync('node', ['/twin/twin-harness.mjs', 'imports-child'], {
-    encoding: 'utf8',
-    timeout: 120000,
-  })
+  const harnessChild = (sub) =>
+    spawnSync('node', ['/twin/twin-harness.mjs', sub, '--out-dir', OUT], {
+      encoding: 'utf8',
+      timeout: 120000,
+    })
+  const imp = harnessChild('imports-child')
   const imports = readJson(path.join(OUT, 'imports-child.json'))
-  if (!imports)
-    verdict('V-3-imports', 'INVALID', `import child produced no record (status ${imp.status})`)
+  const names = imports?.map((i) => i.name) ?? []
+  const exact =
+    NATIVE_PACKAGES.length === REVIEWED_NATIVE_COUNT &&
+    new Set(NATIVE_PACKAGES).size === REVIEWED_NATIVE_COUNT &&
+    JSON.stringify(names) === JSON.stringify(NATIVE_PACKAGES)
+  if (!imports || !exact)
+    verdict(
+      'V-3-imports',
+      'INVALID',
+      `import record is not the reviewed ${REVIEWED_NATIVE_COUNT}-package set (got ${names.length}; child status ${imp.status})`
+    )
   else {
     const failed = imports.filter((i) => !i.ok)
     verdict(
@@ -209,12 +225,11 @@ async function cmdNatives() {
       `${imports.length - failed.length}/${imports.length} imported; failed: ${failed.map((i) => `${i.name}(${i.error})`).join(',') || 'none'}`
     )
   }
-  const rvf = spawnSync('node', ['/twin/twin-harness.mjs', 'rvf-child'], {
-    encoding: 'utf8',
-    timeout: 120000,
-  })
+  const rvf = harnessChild('rvf-child')
   const rec = readJson(path.join(OUT, 'rvf-child.json'))
-  const lines = (rvf.stderr ?? '')
+  // agentdb's factory prints the line with console.error (stderr, measured in factory.js);
+  // both streams are read so a move to stdout cannot hide it.
+  const lines = `${rvf.stdout ?? ''}\n${rvf.stderr ?? ''}`
     .split('\n')
     .filter((l) => /^\[AgentDB\] Using .* backend/.test(l))
   const native =
@@ -394,32 +409,8 @@ async function cmdContend(o) {
     magic,
     redb: magic ? Buffer.from(magic, 'hex').subarray(0, 4).toString('latin1') === 'redb' : false,
   }
-  const pre =
-    !data.lines.A || !data.lines.B
-      ? 'a backend line is missing'
-      : !data.aBeforeB
-        ? 'known-positive failed: A not seen holding the file before B'
-        : data.negativeHeld.length
-          ? 'known-negative failed: the twin PID 1/sleep held the file'
-          : !data.aAfterBLine
-            ? 'A not seen holding the file after B printed its backend line'
-            : !data.bOpened
-              ? 'B never seen holding the shared path'
-              : null
-  const persistent = [data.lines.A, data.lines.B].filter((l) => /RVF|sql\.js/.test(l ?? ''))
-  if (pre) verdict(row, 'INVALID', `${pre}; rerun`)
-  else if (!o.control && (persistent.length || !magic || !data.redb))
-    verdict(
-      row,
-      'FAIL',
-      `persistent fallback ${persistent.join(' | ') || 'none'}; file present ${Boolean(magic)}; redb ${data.redb}`
-    )
-  else
-    verdict(
-      row,
-      'PASS',
-      `A ${data.lines.A} | B ${data.lines.B}; both held ${o.target}; redb ${data.redb}`
-    )
+  const v = contendVerdict(data, Boolean(o.control))
+  verdict(row, v.status, v.reason)
   finish('contend', { ...data, observations: { w1: o1, w2: o2, w3: o3 } })
 }
 function cliPidsBy(pred) {
@@ -467,8 +458,12 @@ function cmdStore(o) {
       rec.error = String(e.message).slice(0, 300)
     }
   }
-  const swarm = walk(path.join(SRV, '.swarm')).map((p) => ({ path: p, size: fs.statSync(p).size }))
-  finish(`store-${o.phase}`, { dbs, swarm })
+  const errors = []
+  const swarm = walk(path.join(SRV, '.swarm'), [], errors).map((p) => ({
+    path: p,
+    size: fs.statSync(p).size,
+  }))
+  finish(`store-${o.phase}`, { dbs, swarm, errors })
 }
 // ---- dispatch -------------------------------------------------------------------
 const [sub, ...rest] = process.argv.slice(2)
@@ -480,6 +475,8 @@ for (let i = 0; i < rest.length; i += 1) {
   else if (/^--[a-z-]+$/.test(k) && i + 1 < rest.length) o[k.slice(2)] = rest[(i += 1)]
   else usage(`unknown argument ${k}`)
 }
+// Test-only roots (scripts/tests/ruflo-twin-judges.test.ts); the runner never passes them.
+setRoots(o['out-dir'], o['srv-dir'], o['scan-dirs']?.split(','))
 const table = {
   xdg: cmdXdg,
   compare: cmdCompare,

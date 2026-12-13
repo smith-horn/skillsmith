@@ -190,8 +190,14 @@ function flush(reason) {
     trace.flushedAt = new Date().toISOString()
     trace.flushReason = reason
     fs.writeFileSync(OUT, `${JSON.stringify(trace)}\n`)
-  } catch {
-    /* nowhere to report it without touching stdout */
+  } catch (e) {
+    // Recorded, never swallowed (G-M3): a sibling .err file makes every judge that reads
+    // traces INVALID. Still nothing on stdout, which is the MCP stream.
+    try {
+      fs.writeFileSync(OUT.replace(/\.json$/, '.err'), `${reason}: ${e?.stack ?? e}\n`)
+    } catch {
+      /* the out directory itself is gone; the missing trace makes the judges INVALID */
+    }
   }
 }
 process.on('exit', () => flush('exit'))

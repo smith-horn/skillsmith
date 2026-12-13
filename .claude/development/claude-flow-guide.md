@@ -73,6 +73,8 @@ How the 3.56.1 cutover ran (2026-11-17; step 7 of the plan):
 
 7.5b's anchor ran with `docker run -t` from a runner whose stdin was a socket; no host TTY is needed.
 
+Since SMI-7338, validation twins run only through `scripts/ruflo-twin.sh`, which is reviewed before its first run (SMI-7320 plan § Twin runner).
+
 Rollback restores the 7.5 backup unconditionally and re-tags the saved anchor image; see the plan's § Rollback.
 
 ## MCP Tools

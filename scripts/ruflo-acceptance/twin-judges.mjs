@@ -1,23 +1,33 @@
 // twin-judges.mjs -- SMI-7320 twin-runner judging (plan § Twin runner), imported by
-// twin-harness.mjs inside a twin (both are copied to /twin by scripts/ruflo-twin.sh).
+// twin-harness.mjs inside a twin (copied to /twin by scripts/ruflo-twin.sh).
 //
-// Holds the shared row/output helpers, the probe and trace readers, and the judging
-// subcommands: xdg, compare (V-1, V-2, V-10-xdg, V-2b-negative), embed (V-2b, R-6),
-// offline (V-12) and rehearse (step 5c, V-11). It imports only Node builtins and the
-// committed ruflo-bridge-verdict.mjs; resolution of the image's own packages lives in
-// twin-harness.mjs, which records into the shared `resolved` map exported here.
-// Rows print on stdout as `VERDICT <row> PASS|FAIL|INVALID <reason>` or
-// `COLLECTED <row> <note>`; a check that did not run is INVALID, never PASS.
+// Holds the shared row/output helpers, the probe and trace readers (with instrument
+// health), and the judges: xdg, compare (V-1, V-2, V-10-xdg, V-2b-negative), offline
+// (V-12), rehearse (step 5c, V-11) and contendVerdict (V-13). V-2b and R-6 live in
+// twin-embed-judge.mjs. Imports only Node builtins and the committed
+// ruflo-bridge-verdict.mjs. Rows print on stdout as `VERDICT <row> PASS|FAIL|INVALID
+// <reason>` or `COLLECTED <row> <note>`; a check that did not run is INVALID, never PASS.
+// The output and store roots default to /twin/out and /srv/ruflo; twin-harness.mjs's
+// --out-dir/--srv-dir/--scan-dirs set them for scripts/tests/ruflo-twin-judges.test.ts
+// (the runner never passes them, and nothing reads the environment).
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 
 import { bridgeVerdict } from './ruflo-bridge-verdict.mjs'
 
-export const OUT = '/twin/out'
-export const SRV = '/srv/ruflo'
+export let OUT = '/twin/out'
+export let SRV = '/srv/ruflo'
+export let SCAN = [SRV, '/root', '/tmp', OUT]
+export function setRoots(out, srv, scan) {
+  OUT = out ?? OUT
+  SRV = srv ?? SRV
+  SCAN = scan ?? [SRV, '/root', '/tmp', OUT]
+}
 export const CLI_PKG = '/opt/ruflo-seed/node_modules/@claude-flow/cli/package.json'
 export const CLI = '/opt/ruflo-seed/node_modules/@claude-flow/cli/bin/cli.js'
+const HERE = path.dirname(fileURLToPath(import.meta.url))
 const MODEL_JSON = ['config.json', 'tokenizer.json', 'tokenizer_config.json']
 const rows = []
 export const resolved = {}
@@ -58,14 +68,14 @@ export const sha256 = (p) => {
     return null
   }
 }
-const real = (p) => {
+export const real = (p) => {
   try {
     return fs.realpathSync(p)
   } catch {
     return path.resolve(p)
   }
 }
-const under = (p, root) => real(p).startsWith(`${real(root)}/`)
+export const under = (p, root) => real(p).startsWith(`${real(root)}/`)
 export const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 export async function waitFor(cond, ms) {
   const t0 = Date.now()
@@ -75,36 +85,57 @@ export async function waitFor(cond, ms) {
   }
   return cond()
 }
-export function walk(dir, out = []) {
+// Silent on ENOENT only: any other readdir error is pushed to errs (G-L3).
+export function walk(dir, out = [], errs = []) {
   let ents
   try {
     ents = fs.readdirSync(dir, { withFileTypes: true })
-  } catch {
+  } catch (e) {
+    if (e.code !== 'ENOENT') errs.push(`${dir}: ${e.code ?? e.message}`)
     return out
   }
   for (const e of ents) {
     const p = path.join(dir, e.name)
-    if (e.isDirectory()) walk(p, out)
+    if (e.isDirectory()) walk(p, out, errs)
     else out.push(p)
   }
   return out
 }
+export function scanOnnx() {
+  const errors = []
+  const files = SCAN.flatMap((d) => walk(d, [], errors)).filter((p) => p.endsWith('.onnx'))
+  return { files, errors }
+}
+
 // ---- probe and trace readers ------------------------------------------------------
 export const reply = (ev, label) => ev?.responses?.find((r) => r.label === label) ?? null
+const replyOk = (r) =>
+  Boolean(r?.message?.result) && !r.message.error && r.message.result.isError !== true
+// Every planned reply present and successful, and the probe's own outcome ok (S6).
+export const planOk = (ev, labels) =>
+  ev?.outcome === 'ok' && labels.every((l) => replyOk(reply(ev, l)))
 const toolNames = (ev) =>
   reply(ev, 'tools-list')?.message?.result?.tools?.map((t) => t.name) ?? null
-const loadTraces = () =>
-  fs
-    .readdirSync(OUT)
-    .filter((f) => /^trace-\d+\.json$/.test(f))
-    .map((f) => readJson(path.join(OUT, f)))
-    .filter(Boolean)
-function traceTree(outName) {
+// Instrument health (G-M3): an unparsable trace, a recorded hook error, or a trace-<pid>.err
+// left by a failed flush makes every row that reads traces INVALID.
+function loadTraces() {
+  const names = fs.readdirSync(OUT)
+  const traces = []
+  const bad = names.filter((f) => /^trace-\d+\.err$/.test(f))
+  for (const f of names.filter((n) => /^trace-\d+\.json$/.test(n))) {
+    const t = readJson(path.join(OUT, f))
+    if (!t || !Array.isArray(t.modules)) bad.push(`${f} unparsable`)
+    else if (t.hookErrors > 0) bad.push(`${f} hookErrors=${t.hookErrors}`)
+    if (t) traces.push(t)
+  }
+  return { traces, health: bad.length ? `trace instrument unhealthy: ${bad.join(', ')}` : null }
+}
+export function traceTree(outName) {
   // The probe process is the trace whose argv names this run's --out file; the CLI and
   // anything it spawned are its descendants (NODE_OPTIONS reaches both).
-  const traces = loadTraces()
+  const { traces, health } = loadTraces()
   const probe = traces.find((t) => t.argv?.includes(path.join(OUT, outName)))
-  if (!probe) return null
+  if (!probe) return { health: health ?? `no probe trace for ${outName}`, procs: [], cli: [] }
   const pids = new Set([probe.pid])
   let grew = true
   while (grew) {
@@ -117,9 +148,9 @@ function traceTree(outName) {
     }
   }
   const procs = traces.filter((t) => t.pid !== probe.pid && pids.has(t.pid))
-  return { probe, procs, cli: procs.filter((t) => t.argv?.includes(CLI)) }
+  return { health, probe, procs, cli: procs.filter((t) => t.argv?.includes(CLI)) }
 }
-function modelOpens(procs) {
+export function modelOpens(procs) {
   // A model file is any *.onnx, or one of the three JSON basenames inside the model's
   // own directory. The trace records every match of the four basenames; JSON files of
   // those names elsewhere (the CLI reads its own config.json files) are reported as data.
@@ -136,13 +167,14 @@ function modelOpens(procs) {
   }
   return { model: model.sort(), other: other.sort() }
 }
-function judgeNegative(outName) {
+export function judgeNegative(outName) {
   const ev = readJson(path.join(OUT, outName))
   const tree = traceTree(outName)
   const data = { outName, outcome: ev?.outcome ?? null }
   if (ev?.outcome !== 'ok')
     return { data, ok: false, why: `negative-control probe outcome ${data.outcome}` }
-  if (!tree || tree.cli.length === 0)
+  if (tree.health) return { data, ok: false, why: tree.health }
+  if (tree.cli.length === 0)
     return { data, ok: false, why: 'no CLI trace for the negative-control run' }
   const live = tree.cli.every((t) => t.fdSampleCount > 0 && t.modules.length > 0)
   const opens = modelOpens(tree.procs)
@@ -152,39 +184,29 @@ function judgeNegative(outName) {
     return { data, ok: false, why: `startup alone opened ${opens.model.join(',')}` }
   return { data, ok: true, why: 'startup opened no model file (instrument live)' }
 }
-function scanOnnx() {
-  return [SRV, '/root', '/tmp', OUT].flatMap((d) => walk(d)).filter((p) => p.endsWith('.onnx'))
-}
 
-// ---- subcommands ------------------------------------------------------------------
+// ---- judges -----------------------------------------------------------------------
 export function cmdXdg(o) {
   if (!['before', 'after'].includes(o.phase)) usage('xdg needs --phase before|after')
   const dir = process.env.XDG_CONFIG_HOME
   const files = {}
-  for (const p of dir ? walk(dir) : []) files[path.relative(dir, p)] = sha256(p)
-  finish(`xdg-${o.phase}`, { dir, exists: dir ? fs.existsSync(dir) : false, files })
+  const errors = []
+  for (const p of dir ? walk(dir, [], errors) : []) files[path.relative(dir, p)] = sha256(p)
+  finish(`xdg-${o.phase}`, { dir, exists: dir ? fs.existsSync(dir) : false, files, errors })
 }
 
 export function cmdCompare() {
   const cand = readJson(path.join(OUT, 'probe-main.json'))
   const ctl = readJson(path.join(OUT, 'control-probe.json'))
   const expected = fs
-    .readFileSync('/twin/expected-added-tools-3.84.0.txt', 'utf8')
+    .readFileSync(path.join(HERE, 'expected-added-tools-3.84.0.txt'), 'utf8')
     .split('\n')
     .filter(Boolean)
   const c = toolNames(cand)
   const k = toolNames(ctl)
-  const data = {
-    candCount: c?.length ?? null,
-    controlCount: k?.length ?? null,
-    expectedCount: expected.length,
-  }
-  if (!c?.length || !k?.length)
-    verdict(
-      'V-1',
-      'INVALID',
-      `tools/list missing (candidate ${data.candCount}, control ${data.controlCount})`
-    )
+  const data = { candCount: c?.length ?? null, controlCount: k?.length ?? null }
+  if (!c?.length || !k?.length || expected.length === 0)
+    verdict('V-1', 'INVALID', `tools/list or expected list empty (${c?.length}, ${k?.length})`)
   else {
     data.added = c.filter((n) => !k.includes(n)).sort()
     data.removed = k.filter((n) => !c.includes(n)).sort()
@@ -202,11 +224,7 @@ export function cmdCompare() {
     verdict('V-2', 'INVALID', `no memory_bridge_status reply (probe ${cand?.outcome ?? 'missing'})`)
   else {
     const v = bridgeVerdict(br.parsed)
-    data.bridge = {
-      verdict: v.verdict,
-      reason: v.reason,
-      embeddingBackend: v.observed['agentdb.embeddingBackend'],
-    }
+    data.bridge = { verdict: v.verdict, embeddingBackend: v.observed['agentdb.embeddingBackend'] }
     const ok = v.verdict === 'healthy' && data.bridge.embeddingBackend === 'onnx'
     verdict(
       'V-2',
@@ -216,11 +234,11 @@ export function cmdCompare() {
   }
   const xb = readJson(path.join(OUT, 'xdg-before.json'))
   const xa = readJson(path.join(OUT, 'xdg-after.json'))
-  if (!xb || !xa || Object.keys(xa.files).length === 0)
+  if (!xb || !xa || Object.keys(xa.files).length === 0 || xb.errors?.length || xa.errors?.length)
     verdict(
       'V-10-xdg',
       'INVALID',
-      'XDG_CONFIG_HOME list missing or empty after the run (positive control)'
+      'XDG_CONFIG_HOME list unreadable, or empty after the run (positive control)'
     )
   else {
     data.xdgChanged = Object.keys(xb.files).filter((f) => xa.files[f] !== xb.files[f])
@@ -237,110 +255,6 @@ export function cmdCompare() {
   finish('compare', data)
 }
 
-export function cmdEmbed(o) {
-  if (!['on', 'off'].includes(o.bridge) || !o.root || o.digest.length !== 4)
-    usage('embed needs --bridge, --root and four --digest')
-  if (o.profile && (o.profile !== 'r6' || o.bridge !== 'off'))
-    usage('--profile r6 needs --bridge off')
-  const digests = Object.fromEntries(o.digest.map((d) => d.split('=')))
-  const neg = judgeNegative('embed-negative.json')
-  verdict('V-2b-negative', neg.ok ? 'PASS' : 'INVALID', neg.why)
-  const ev = readJson(path.join(OUT, 'embed-run.json'))
-  const tree = traceTree('embed-run.json')
-  const procs = tree?.procs ?? []
-  const opens = modelOpens(procs)
-  const modelDir = path.join(o.root, 'Xenova', 'all-MiniLM-L6-v2')
-  const outside = opens.model.filter((p) => !under(p, o.root))
-  const digestCheck = opens.model
-    .filter((p) => under(p, o.root))
-    .map((p) => ({
-      path: p,
-      want: digests[path.relative(real(modelDir), real(p))] ?? null,
-      got: sha256(p),
-    }))
-  const imageFiles = Object.entries(digests).map(([rel, want]) => ({
-    rel,
-    want,
-    got: sha256(path.join(modelDir, rel)),
-  }))
-  const modules = procs.flatMap((t) => t.modules ?? [])
-  const ortResolved = modules.some((u) => /\/onnxruntime-(node|common)\//.test(u))
-  const ortPatched = procs.some((t) => t.ortPatched)
-  const creates = procs.flatMap((t) => t.ortCreate ?? [])
-  const pipelineLoaded = creates.some(
-    (c) => c.ok && /^path:.*\/all-MiniLM-L6-v2\/onnx\/model\.onnx$/.test(c.arg)
-  )
-  const search = reply(ev, 'memory-search')?.parsed
-  const data = {
-    negative: neg.data,
-    outcome: ev?.outcome ?? null,
-    opens,
-    outside,
-    digestCheck,
-    imageFiles,
-    strayOnnx: scanOnnx(),
-    ortResolved,
-    ortPatched,
-    creates,
-    pipelineLoaded,
-    producingEmbedder: {
-      searchBackend: search?.backend ?? null,
-      bridgeEmbeddingBackend:
-        reply(ev, 'memory-bridge-status')?.parsed?.agentdb?.embeddingBackend ?? null,
-      transformers: [
-        ...new Set(modules.filter((u) => u.includes('/@huggingface/transformers/'))),
-      ].slice(0, 5),
-      ruvectorOnnxModules: [
-        ...new Set(modules.filter((u) => /ruvector.*onnx|onnx-embeddings/i.test(u))),
-      ],
-    },
-  }
-  const pathFail = outside.length > 0 || data.strayOnnx.length > 0
-  const digestFail =
-    digestCheck.some((d) => d.got !== d.want) || imageFiles.some((f) => f.got !== f.want)
-  const invalid =
-    ev?.outcome !== 'ok'
-      ? `probe outcome ${data.outcome}`
-      : !neg.ok
-        ? 'negative control invalid'
-        : ortResolved && !ortPatched
-          ? 'onnxruntime resolved but never traced'
-          : null
-  if (o.profile === 'r6') {
-    const expectedFailure = outside.length > 0 || digestFail || !pipelineLoaded
-    if (invalid) verdict('R-6', 'INVALID', invalid)
-    else if (expectedFailure)
-      verdict(
-        'R-6',
-        'PASS',
-        `expected-failure-observed outside=${outside.length} digest=${digestFail} pipelineLoaded=${pipelineLoaded}`
-      )
-    else
-      verdict(
-        'R-6',
-        'FAIL',
-        'r6-did-not-fail: the forced local chain loaded the warmed model with no TRANSFORMERS_CACHE; D-4 goes back to the owner'
-      )
-    finish('embed', data)
-  }
-  const row = o.bridge === 'on' ? 'V-2b-a' : 'V-2b-b'
-  if (invalid) verdict(row, 'INVALID', invalid)
-  else if (opens.model.length === 0)
-    verdict(row, 'INVALID', 'zero model-file opens (hook and fd sampler)')
-  else if (pathFail)
-    verdict(
-      row,
-      'FAIL',
-      `model opened outside the root or .onnx created: ${[...outside, ...data.strayOnnx].join(',')}`
-    )
-  else if (o.bridge === 'off' && digestFail)
-    verdict(row, 'FAIL', 'a model file digest differs from the Dockerfile digest')
-  else if (o.bridge === 'off' && !pipelineLoaded)
-    verdict(row, 'FAIL', 'the Transformers pipeline did not load (a fallback answered)')
-  else verdict(row, 'PASS', `${opens.model.length} model files, all under ${o.root}`)
-  finish('embed', data)
-}
-
 export function cmdOffline(o) {
   const session = Number(o['session-packets'])
   const control = Number(o['control-packets'])
@@ -348,11 +262,9 @@ export function cmdOffline(o) {
     usage('offline needs integer packet counts')
   const ev = readJson(path.join(OUT, 'offline-probe.json'))
   const tree = traceTree('offline-probe.json')
-  const modules = (tree?.procs ?? []).flatMap((t) => t.modules ?? [])
+  const modules = tree.procs.flatMap((t) => t.modules ?? [])
   const answered =
-    ev?.outcome === 'ok' &&
-    ev.responses.length === 3 &&
-    ev.responses.every((r) => r.message?.result && !r.message.error)
+    ev?.outcome === 'ok' && ev.responses?.length === 3 && ev.responses.every((r) => replyOk(r))
   // Only agentic-flow is required: fallback natives load lazily, and V-3 already proves
   // each listed native imports offline. The full resolved list is COLLECTED for the owner.
   const all = [...new Set(modules)].sort()
@@ -366,22 +278,24 @@ export function cmdOffline(o) {
     modules: all,
   }
   if (control <= 0) verdict('V-12', 'INVALID', `loopback control counted ${control} packets`)
-  else if (!tree || modules.length === 0) verdict('V-12', 'INVALID', 'no module trace from the CLI')
+  else if (tree.health) verdict('V-12', 'INVALID', tree.health)
+  else if (modules.length === 0) verdict('V-12', 'INVALID', 'no module trace from the CLI')
   else if (session > 0 || !answered || !agenticFlow)
     verdict(
       'V-12',
       'FAIL',
-      `session packets ${session}, three results ${answered}, agentic-flow resolved ${agenticFlow}`
+      `session packets ${session}, three results ${answered}, agentic-flow ${agenticFlow}`
     )
   else
     verdict(
       'V-12',
       'PASS',
-      `0 session packets (control ${control}); 3 results; agentic-flow resolved offline`
+      `0 session packets (control ${control}); 3 results; agentic-flow offline`
     )
   emit('COLLECTED', 'V-12-modules', null, `${all.length} module URLs resolved: ${all.join(' ')}`)
   finish('offline', data)
 }
+
 export function cmdRehearse() {
   const sb = readJson(path.join(OUT, 'store-before.json'))
   const sa = readJson(path.join(OUT, 'store-after.json'))
@@ -398,7 +312,7 @@ export function cmdRehearse() {
     verdict(
       '5c',
       lacking.length ? 'FAIL' : 'PASS',
-      `status and provenance_type ${lacking.length ? `missing in ${lacking.join(',')}` : 'present in both'}`
+      `status/provenance_type missing in: ${lacking.join(',') || 'none'}`
     )
   }
   const gen = names.map((n) => [sb?.dbs?.[n]?.generation, sa?.dbs?.[n]?.generation])
@@ -410,43 +324,70 @@ export function cmdRehearse() {
       gen.every(([b, a]) => JSON.stringify(b) === JSON.stringify(a)) ? 'PASS' : 'FAIL',
       'store_generation rows before vs after the candidate'
     )
+  const plan = ['memory-bridge-status', 'memory-search']
   const ids = (ev) =>
     reply(ev, 'memory-search')?.parsed?.results?.map((r) => JSON.stringify([r.namespace, r.key])) ??
     null
   const [before, after] = [ids(ctl), ids(cand)]
-  if (ctl?.outcome !== 'ok' || !before?.length)
+  const [ctlOk, candOk] = [planOk(ctl, plan), planOk(cand, plan)]
+  if (!ctlOk || !candOk || !before?.length || !after)
     verdict(
       'V-11a',
       'INVALID',
-      `before-set has ${before?.length ?? 'no'} ids (3.56.1 outcome ${ctl?.outcome ?? 'missing'})`
+      `control ok ${ctlOk}, candidate ok ${candOk}, before-set ${before?.length ?? 'none'}`
     )
   else
     verdict(
       'V-11a',
       JSON.stringify(before) === JSON.stringify(after) ? 'PASS' : 'FAIL',
-      `before ${before.length} ids, after ${after?.length ?? 'none'}; same ids and order: ${JSON.stringify(before) === JSON.stringify(after)}`
+      `before ${before.length} ids, after ${after.length}`
     )
-  if (!cand?.responses?.length)
-    verdict('V-11b', 'INVALID', `no candidate replies (outcome ${cand?.outcome ?? 'missing'})`)
-  else {
-    const refused = JSON.stringify(cand.responses).includes('policy-ledger-anchor-')
+  // A refusal is positive evidence and FAILs even when the replies are errors; a PASS
+  // needs every planned candidate reply present and successful.
+  if (JSON.stringify(cand?.responses ?? []).includes('policy-ledger-anchor-'))
+    verdict('V-11b', 'FAIL', 'a reply carries a policy-ledger-anchor refusal')
+  else if (!candOk)
     verdict(
       'V-11b',
-      refused ? 'FAIL' : 'PASS',
-      refused ? 'a reply carries a policy-ledger-anchor refusal' : 'no policy-ledger-anchor refusal'
+      'INVALID',
+      `candidate replies incomplete (outcome ${cand?.outcome ?? 'missing'})`
     )
-  }
+  else verdict('V-11b', 'PASS', 'no policy-ledger-anchor refusal in complete replies')
   emit(
     'COLLECTED',
     'V-11c',
     null,
-    `.swarm holds ${sa?.swarm?.length ?? '?'} files after (${sb?.swarm?.length ?? '?'} before); see rehearse.json`
+    `.swarm holds ${sa?.swarm?.length ?? '?'} files after (${sb?.swarm?.length ?? '?'} before)`
   )
-  finish('rehearse', {
-    before,
-    after,
-    swarmBefore: sb?.swarm,
-    swarmAfter: sa?.swarm,
-    candidateOutcome: cand?.outcome,
-  })
+  finish('rehearse', { before, after, swarmBefore: sb?.swarm, swarmAfter: sa?.swarm })
+}
+
+// V-13 from the recorded observations (twin-harness.mjs cmdContend gathers them).
+// Unmet preconditions are INVALID (contention not established: rerun); the plan's Fail
+// list (persistent fallback for the shared path, file gone or not redb) is FAIL on the
+// candidate and recorded only for the 3.56.1 control.
+export function contendVerdict(d, control) {
+  const pre =
+    !d.lines?.A || !d.lines?.B
+      ? 'a backend line is missing'
+      : !d.aBeforeB
+        ? 'known-positive failed: A not seen holding the file before B'
+        : d.negativeHeld?.length !== 0
+          ? 'known-negative failed: the twin PID 1/sleep held the file (or was not checked)'
+          : !d.aAfterBLine
+            ? 'A not seen holding the file after B printed its backend line'
+            : !d.bOpened
+              ? 'B never seen holding the shared path'
+              : null
+  if (pre) return { status: 'INVALID', reason: `${pre}; rerun` }
+  const persistent = [d.lines.A, d.lines.B].filter((l) => /RVF|sql\.js/.test(l))
+  if (!control && (persistent.length || !d.magic || !d.redb))
+    return {
+      status: 'FAIL',
+      reason: `persistent fallback ${persistent.join(' | ') || 'none'}; file present ${Boolean(d.magic)}; redb ${d.redb}`,
+    }
+  return {
+    status: 'PASS',
+    reason: `A ${d.lines.A} | B ${d.lines.B}; both held the file; redb ${d.redb}`,
+  }
 }

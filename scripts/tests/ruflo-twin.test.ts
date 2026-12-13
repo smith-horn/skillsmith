@@ -15,7 +15,7 @@ import path from 'node:path'
 import { describe, expect, it } from 'vitest'
 
 const ROWS = path.resolve(__dirname, 'ruflo-twin-stub-rows.sh')
-// 214 rows at the time of writing; the floor sits below it so adding rows never fails here.
+// The floor sits well below the current row count, so adding rows never fails here.
 const MIN_ROWS = 190
 
 describe('ruflo-twin.sh stub rows (bash 5)', () => {

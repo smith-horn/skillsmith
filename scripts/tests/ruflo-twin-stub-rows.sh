@@ -22,8 +22,10 @@ trap 'rm -rf "$TMP"' EXIT
 PASSED=0 FAILED=0
 CAND="sha256:$(printf '%064d' 0 | tr 0 c)"
 CTL="sha256:$(printf '%064d' 0 | tr 0 b)"
+NETSHOOT=nicolaka/netshoot@sha256:7f08c4aff13ff61a35d30e30c5c1ea8396eac6ab4ce19fd02d5a4b3b5d0d09a2
 LIVE_LINE='readonly DOCKER_BIN=/usr/local/bin/docker'
-export DOCKER_HOST=tcp://127.0.0.1:9 NODE_OPTIONS=--require=/nonexistent-preload.js
+export DOCKER_HOST=tcp://127.0.0.1:9 NODE_OPTIONS=--require=/nonexistent-preload.js DOCKER_API_VERSION=1.0 \
+  DOCKER_DEFAULT_PLATFORM=linux/s390x
 
 row() { # name ok(0|1) detail
   if [ "$2" = 0 ]; then PASSED=$((PASSED + 1)); else
@@ -31,17 +33,18 @@ row() { # name ok(0|1) detail
     echo "ROW FAIL $1: $3"
   fi
 }
+yes0() { if "$@"; then echo 0; else echo 1; fi; } # a condition as a row status
 want_rc() { # name want
-  local r=1
-  [ "$RC" = "$2" ] && r=0
-  row "$1" "$r" "exit $RC, want $2; stderr: $(tr '\n' ' ' <"$CO/err.txt" | cut -c1-300)"
+  row "$1" "$([ "$RC" = "$2" ] && echo 0 || echo 1)" "exit $RC, want $2; stderr: $(tr '\n' ' ' <"$CO/err.txt" | cut -c1-300)"
 }
+err_has() { grep -q -- "$1" "$CO/err.txt"; }
 
 # ---- stub docker ------------------------------------------------------------------
 write_stub() { # dir state-dir
   cat >"$1" <<EOF
 #!/bin/bash
 S='$2'
+NETSHOOT_ID=sha256:7f08c4aff13ff61a35d30e30c5c1ea8396eac6ab4ce19fd02d5a4b3b5d0d09a2
 EOF
   cat >>"$1" <<'EOF'
 n=$(( $(cat "$S/n" 2>/dev/null || echo 0) + 1 )); echo "$n" >"$S/n"
@@ -49,21 +52,43 @@ n=$(( $(cat "$S/n" 2>/dev/null || echo 0) + 1 )); echo "$n" >"$S/n"
 env >"$S/env.$n"
 fx() { cat "$S/$1" 2>/dev/null; }
 drop() { grep -vxF "$2" "$S/$1" >"$S/$1.tmp" 2>/dev/null; mv "$S/$1.tmp" "$S/$1"; }
+after() { local i=0; while [ "$i" -lt "${#a[@]}" ]; do [ "${a[$i]}" = "$1" ] && { echo "${a[$((i + 1))]}"; return; }; i=$((i + 1)); done; }
+load() { a=(); while IFS= read -r l; do a+=("$l"); done <"$S/c.$1"; }
 case "$1" in
   context) echo default ;;
   version) echo 99.0.0-stub ;;
+  info) fx systemtime || date -u +%Y-%m-%dT%H:%M:%S.123456789Z ;;
+  image)
+    for r in "$@"; do :; done
+    case "$r" in sha256:*) id=$r ;; *) id=$NETSHOOT_ID ;; esac
+    if [ -e "$S/img_volumes" ]; then echo "HAS|$id"; else echo "NONE|$id"; fi ;;
   create | run)
     id=$(printf '%064x' "$n"); echo "$id" >>"$S/issued"; echo "$id" >>"$S/containers"
     printf '%s\n' "$@" >"$S/c.$id"; echo "$id" ;;
   start)
     for id in "$@"; do :; done
-    a=(); while IFS= read -r l; do a+=("$l"); done <"$S/c.$id"
-    i=0; while [ "$i" -lt "${#a[@]}" ] && [ "${a[$i]}" != --entrypoint ]; do i=$((i + 1)); done
-    case "${a[$((i + 1))]}" in
-      cat) printf '{\n  "name": "@claude-flow/cli",\n  "version": "%s",\n  "type": "module"\n}\n' "$(fx "version.${a[$((i + 2))]#sha256:}")" ;;
+    load "$id"
+    ep=$(after --entrypoint); img=$(i=0; while [ "${a[$i]}" != --entrypoint ]; do i=$((i + 1)); done; echo "${a[$((i + 2))]}")
+    case "$ep" in
+      cat) printf '{\n  "name": "@claude-flow/cli",\n  "version": "%s",\n  "type": "module"\n}\n' "$(fx "version.${img#sha256:}")" ;;
       tar) case " ${a[*]} " in *" -tvzf "*) fx tarlist ;; esac ;;
     esac ;;
-  inspect) echo "$(fx inspect_code || echo 0)" ;;
+  inspect)
+    for id in "$@"; do :; done
+    case "$3" in *ExitCode*) echo "$(fx inspect_code || echo 0)"; exit 0 ;; esac
+    load "$id"
+    img=''; m=''; i=0
+    while [ "$i" -lt "${#a[@]}" ]; do
+      case "${a[$i]}" in
+        sha256:*) [ -z "$img" ] && img=${a[$i]} ;;
+        nicolaka/*) img=$NETSHOOT_ID ;;
+        -v) v=${a[$((i + 1))]}; src=${v%%:*}; rest=${v#*:}; dst=${rest%%:*}
+            case "$src" in /*) m="$m bind:$src:$dst:false" ;; *) m="$m volume:$src:$dst:true" ;; esac ;;
+      esac
+      i=$((i + 1))
+    done
+    name="/$(after --name)"; [ -e "$S/bad_inspect" ] && name=/someone-else
+    printf '%s|%s|%s|%s|%s \n' "$name" "$(after --label | sed 's/^[^=]*=//')" "$img" "$(after --network)" "${m# }" ;;
   exec)
     shift; while case "$1" in -e | -w) shift 2 ;; -i | -d) shift ;; *) false ;; esac; do :; done
     shift
@@ -80,10 +105,8 @@ case "$1" in
     if [ -e "$S/loopback_done" ]; then fx pk2 || printf 'p1\np2\n'; else fx pk1; fi ;;
   volume)
     case "$2" in
-      create)
-        for v in "$@"; do :; done; echo "$v" >>"$S/volumes"; echo "$v" ;;
+      create) for v in "$@"; do :; done; echo "$v" >>"$S/volumes"; echo "$v" ;;
       inspect)
-        for v in "$@"; do :; done
         runid=$(sed -n 's/^A app\.skillsmith\.ruflo-twin=//p' "$S/log" | head -n 1)
         printf '%s|%s|%s|%s\n' "$(fx vol_driver || echo local)" "$(fx vol_options || echo null)" \
           "$(fx vol_label || echo "$runid")" "$(fx vol_created || date -u +%Y-%m-%dT%H:%M:%SZ)" ;;
@@ -109,11 +132,8 @@ mk() { # name [mutation-function] -> CO (checkout root holds sh/ = Smith-Horn, s
   sed "s#^$LIVE_LINE\$#readonly DOCKER_BIN=$CO/docker#" "$RUNNER" >"$r/scripts/ruflo-twin.sh"
   cp "$REPO/docker-compose.yml" "$REPO/Dockerfile" "$r/"
   printf 'RUFLO_CLI_PIN=3.84.0\n' >"$r/scripts/mcp-ruflo-launcher.sh"
-  for f in twin-harness.mjs twin-judges.mjs twin-trace-hook.mjs mcp-probe.mjs fd-watch.mjs net-probe.mjs pin-bump-v1-plan.json \
-    twin-negative-plan.json twin-rehearse-plan.json expected-added-tools-3.84.0.txt; do
-    : >"$r/scripts/ruflo-acceptance/$f"
-  done
-  : >"$r/scripts/lib/ruflo-bridge-verdict.mjs" && : >"$r/scripts/lib/is-main-module.mjs"
+  for f in $COPY_SET; do : >"$r/scripts/ruflo-acceptance/$f"; done
+  mv "$r/scripts/ruflo-acceptance/ruflo-bridge-verdict.mjs" "$r/scripts/ruflo-acceptance/is-main-module.mjs" "$r/scripts/lib/"
   [ $# -ge 2 ] && "$2" "$r"
   git -C "$r" init -q && git -C "$r" add -A
   git -C "$r" -c user.name=t -c user.email=t@example.invalid -c core.hooksPath=/dev/null \
@@ -147,66 +167,81 @@ called() { # subcommand [second word] -> count of such stub calls
   awk -v a="$1" -v b="${2:-}" '/^CALL /{ k = 0; next } /^A /{ k++; if (k == 1) f = substr($0, 3); if (k == 1 && b == "" && f == a) c++; if (k == 2 && b != "" && f == a && substr($0, 3) == b) c++ } END { print c + 0 }' "$CO/state/log"
 }
 summary() { cat "$CO"/sh/ruflo-twin-runs/run-*/SUMMARY.txt 2>/dev/null; }
+calls_of() { # one line per call: "verb arg arg ..." (first word filtered by $1, a regex)
+  awk -v want="$1" 'function f() { if (n && a[1] ~ want) { s = a[1]; for (i = 2; i <= n; i++) s = s " " a[i]; print s } n = 0 }
+    /^CALL /{ f(); next } /^A /{ a[++n] = substr($0, 3) } END { f() }' "$CO/state/log"
+}
 
 # Every docker run/create: network none (or the netshoot sidecar's container:), --pull never,
-# the run label, no host bind except rehearse's read-only archive, compose's cpus/memory on twins.
+# the run label, no host bind except rehearse's read-only archive.
 argv_violations() { # mode
-  awk -v mode="$1" -v arch="$ARCH" -v cpus="$CPUS" -v mem="$MEM" '
-    function check(  i, pull, lab, net, twin, c, m, side) {
-      if (n == 0 || (a[1] != "run" && a[1] != "create")) return
-      pull = lab = net = twin = c = m = side = 0
-      for (i = 2; i <= n; i++) if (a[i] ~ /^nicolaka\/netshoot@sha256:/) side = 1
+  calls_of '^(run|create)$' | awk -v mode="$1" -v arch="$ARCH" '
+    { side = ($0 ~ / nicolaka\/netshoot@sha256:/); n = split($0, a, " ")
+      if ($0 !~ / --pull never /) print "no --pull never: " $0
+      if ($0 !~ / --label app\.skillsmith\.ruflo-twin=[0-9a-f]+ /) print "no run label: " $0
+      if (!($0 ~ / --network none / || (side && $0 ~ / --network container:[0-9a-f]+ /))) print "no --network none: " $0
       for (i = 2; i < n; i++) {
-        if (a[i] == "--pull" && a[i + 1] == "never") pull = 1
-        if (a[i] == "--label" && a[i + 1] ~ /^app\.skillsmith\.ruflo-twin=[0-9a-f]+$/ && length(a[i + 1]) == 42) lab = 1
-        if (a[i] == "--network" && (a[i + 1] == "none" || (side && a[i + 1] ~ /^container:[0-9a-f]+$/))) net = 1
-        if (a[i] == "--entrypoint" && a[i + 1] == "sleep") twin = 1
-        if (a[i] == "--cpus" && a[i + 1] == cpus) c = 1
-        if (a[i] == "--memory" && a[i + 1] == mem) m = 1
-        if (a[i] == "-v") {
-          v = a[i + 1]
+        if (a[i] == "-v") { v = a[i + 1]
           if (v ~ /^\//) { if (!(mode == "rehearse" && v == arch ":/twin-archive.tgz:ro")) print "host bind " v }
-          else if (v !~ /^ruflo-twin-[0-9a-f]+-[a-z]+:\/srv\/ruflo$/ || length(v) < 39) print "volume " v
-        }
-        if (a[i] ~ /^--(mount|privileged|cap-add|pid|ipc|userns|volumes-from|device)/) print "flag " a[i]
-      }
-      if (!pull) print "call " cn ": no --pull never"
-      if (!lab) print "call " cn ": no run label"
-      if (!net) print "call " cn ": no --network none"
-      if (twin && !(c && m)) print "call " cn ": twin cpus/memory differ from compose"
-    }
-    /^CALL / { check(); n = 0; cn = $2; next }
-    /^A / { a[++n] = substr($0, 3) }
-    END { check() }
-  ' "$CO/state/log"
+          else if (v !~ /^ruflo-twin-[0-9a-f]+-[a-z]+:\/srv\/ruflo$/) print "volume " v }
+        if (a[i] ~ /^--(mount|privileged|cap-add|pid|ipc|userns|volumes-from|device)/) print "flag " a[i] } }'
+}
+# The full expected argv of every run/create, per mode, with RUNID -> R and the sidecar's
+# container:<id> -> container:CID: pins each twin's flag tuple, the exact environment
+# allowlist, the version/list/restore helpers and the restore's tar flags.
+X_LABEL='--label app.skillsmith.ruflo-twin=R'
+x_ver() { echo "create --pull never --name ruflo-twin-R-version-$1 $X_LABEL --network none --entrypoint cat $2 /opt/ruflo-seed/node_modules/@claude-flow/cli/package.json"; }
+x_twin() { # role image extra-env...
+  local role=$1 img=$2
+  shift 2
+  echo "run --pull never --name ruflo-twin-R-$role $X_LABEL --network none -d --init --cpus $CPUS --memory $MEM -v ruflo-twin-R-$role:/srv/ruflo -w /srv/ruflo -e XDG_CONFIG_HOME=/srv/ruflo/.config -e CLAUDE_FLOW_LOG_LEVEL=info -e CLAUDE_FLOW_MEMORY_BACKEND=sqlite $* --entrypoint sleep $img infinity"
+}
+TC='-e TRANSFORMERS_CACHE=/opt/ruflo-seed/node_modules/@huggingface/transformers/.cache'
+x_list() { echo "create --pull never --name ruflo-twin-R-list $X_LABEL --network none -v $ARCH:/twin-archive.tgz:ro --entrypoint tar $CAND -tvzf /twin-archive.tgz"; }
+x_restore() { echo "create --pull never --name ruflo-twin-R-restore-$1 $X_LABEL --network none -v $ARCH:/twin-archive.tgz:ro -v ruflo-twin-R-$1:/srv/ruflo --entrypoint tar $CAND -xzf /twin-archive.tgz --no-same-owner --no-same-permissions -C /srv/ruflo"; }
+expected_calls() { # mode-words
+  case "$*" in
+    version*) x_ver 1 "$CAND" ;;
+    probe*) x_ver 1 "$CAND" && x_ver 2 "$CTL" && x_twin cand "$CAND" "$TC" && x_twin ctl "$CTL" "$TC" ;;
+    natives*) x_ver 1 "$CAND" && x_twin cand "$CAND" "$TC" ;;
+    offline*) x_ver 1 "$CAND" && x_twin cand "$CAND" "$TC" &&
+      echo "run --pull never --name ruflo-twin-R-side $X_LABEL --network container:CID -d $NETSHOOT tcpdump -i any -nn -l" ;;
+    "embed --bridge on") x_ver 1 "$CAND" && x_twin emb "$CAND" "$TC" ;;
+    "embed --bridge off") x_ver 1 "$CAND" && x_twin emb "$CAND" "$TC -e CLAUDE_FLOW_DISABLE_BRIDGE=1" ;;
+    "embed --bridge off --profile r6") x_ver 1 "$CAND" &&
+      x_twin emb "$CAND" "-e HOME=/twin/out/r6-empty-home -e CLAUDE_FLOW_DISABLE_BRIDGE=1" ;;
+    contend*) x_ver 1 "$CAND" && x_twin cont "$CAND" "$TC" ;;
+    rehearse*) x_ver 1 "$CAND" && x_ver 2 "$CTL" && x_list && x_restore ctl && x_restore cand &&
+      x_twin cand "$CAND" "$TC" && x_twin ctl "$CTL" "$TC" ;;
+  esac
+}
+actual_calls() {
+  local runid
+  runid=$(sed -n 's/^A app\.skillsmith\.ruflo-twin=//p' "$CO/state/log" | head -n 1)
+  calls_of '^(run|create)$' | sed -e "s/$runid/R/g" -e 's/container:[0-9a-f]\{64\}/container:CID/'
 }
 # Each fixed output is produced once per twin: harness subcommand (+phase), probe --out, cp dest.
 dup_outputs() {
-  awk '
-    function check(  i, k) {
-      if (n == 0) return
-      if (a[1] == "cp") k = "cp " a[n]
-      for (i = 2; i < n; i++) {
-        if (a[i] == "/twin/twin-harness.mjs") { k = a[1] " " a[i + 1]; if (a[i + 2] == "--phase") k = k a[i + 3] }
-        if (a[i] == "--out") k = "probe " a[i + 1]
-      }
-      if (k != "" && seen[k]++) print "twice: " k
-    }
-    /^CALL / { check(); n = 0; next }
-    /^A / { a[++n] = substr($0, 3) }
-    END { check() }
-  ' "$CO/state/log"
+  calls_of '^(exec|cp)$' | awk '{ k = ""; n = split($0, a, " "); if (a[1] == "cp") k = "cp " a[n]
+      for (i = 2; i < n; i++) { if (a[i] == "/twin/twin-harness.mjs") { k = a[2] " " a[i + 1]; if (a[i + 2] == "--phase") k = k a[i + 3] }
+        if (a[i] == "--out") k = "probe " a[i + 1] }
+      if (k != "" && seen[k]++) print "twice: " k }'
 }
-env_leaks() { grep -l -E '^(DOCKER_HOST|NODE_OPTIONS)=' "$CO"/state/env.* 2>/dev/null || true; }
-# The exact /twin copy set (plan § Twin runner, amended to add twin-judges.mjs): one line per
-# twin listing the basenames docker cp'd to /twin/<name>; every twin must get exactly this set.
-COPY_SET=$(printf '%s\n' twin-harness.mjs twin-judges.mjs twin-trace-hook.mjs mcp-probe.mjs fd-watch.mjs \
-  net-probe.mjs pin-bump-v1-plan.json twin-negative-plan.json twin-rehearse-plan.json \
+env_leaks() { grep -l -E '^(DOCKER_HOST|NODE_OPTIONS|DOCKER_API_VERSION|DOCKER_DEFAULT_PLATFORM)=' "$CO"/state/env.* 2>/dev/null || true; }
+env_positive() { # every stub call left an env file, and each shows the runner's fixed PATH
+  local f c=0
+  for f in "$CO"/state/env.*; do [ -e "$f" ] && c=$((c + 1)); done
+  [ "$c" = "$(calls)" ] &&
+    [ -z "$(grep -L -x 'PATH=/usr/bin:/bin:/usr/sbin:/sbin' "$CO"/state/env.* 2>/dev/null)" ]
+}
+# The exact /twin copy set (plan § Twin runner, amended for twin-judges.mjs and
+# twin-embed-judge.mjs): one line per twin listing the basenames docker cp'd to /twin/<name>.
+COPY_SET=$(printf '%s\n' twin-harness.mjs twin-judges.mjs twin-embed-judge.mjs twin-trace-hook.mjs mcp-probe.mjs \
+  fd-watch.mjs net-probe.mjs pin-bump-v1-plan.json twin-negative-plan.json twin-rehearse-plan.json \
   expected-added-tools-3.84.0.txt ruflo-bridge-verdict.mjs is-main-module.mjs | LC_ALL=C sort | tr '\n' ' ')
 copy_sets() {
-  awk 'function f() { if (c == "cp" && d ~ /:\/twin\/[^\/]+$/) { split(d, p, ":/twin/"); print p[1], p[2] } c = ""; k = 0 }
-    /^CALL /{ f(); next } /^A /{ k++; if (k == 1) c = substr($0, 3); if (k == 3) d = substr($0, 3) } END { f() }' \
-    "$CO/state/log" | LC_ALL=C sort | awk '$1 != id { if (id != "") print s; id = $1; s = "" } { s = s $2 " " } END { if (id != "") print s }'
+  calls_of '^cp$' | awk '$3 ~ /:\/twin\/[^\/]+$/ { split($3, p, ":/twin/"); print p[1], p[2] }' | LC_ALL=C sort |
+    awk '$1 != id { if (id != "") print s; id = $1; s = "" } { s = s $2 " " } END { if (id != "") print s }'
 }
 
 CPUS=$(sed -n "s/^    cpus: '\${SKILLSMITH_RUFLO_DOCKER_CPUS:-\([0-9.]*\)}'\$/\1/p" "$REPO/docker-compose.yml")
@@ -221,14 +256,13 @@ for args in "" "bogus $G" "probe" "version --image sha256:ABC" "version --image 
   "embed $G --bridge on --profile r6" "embed $G --bridge off --profile r7" "contend $G extra" "rehearse $G --control-image $CTL" \
   "rehearse $G --control-image $CTL --backup $CO/sh/backups/missing.tgz" "rehearse $G --control-image $CTL --backup /etc/hosts" \
   "version $G --bridge on" "version $G skillsmith-ruflo-1" "rehearse $G --control-image $CTL --backup skillsmith-ruflo-data.tgz"; do
-  fresh
-  run $args
+  fresh && run $args
   want_rc "grammar [$args]" 2
   row "grammar-zero-calls [$args]" "$([ "$(calls)" = 0 ] && echo 0 || echo 1)" "$(calls) stub calls"
 done
-fresh
 mkdir -p "$TMP/outside" && echo a >"$TMP/outside/x.tgz" && ln -s "$ARCH" "$CO/sh/backups/link.tgz"
-for b in "$TMP/outside/x.tgz" "$CO/sh/backups/link.tgz" "$CO/sh/backups"; do
+echo a >"$CO/sh/backups/a:b.tgz" && echo a >"$CO/sh/backups/a,b.tgz"
+for b in "$TMP/outside/x.tgz" "$CO/sh/backups/link.tgz" "$CO/sh/backups" "$CO/sh/backups/a:b.tgz" "$CO/sh/backups/a,b.tgz"; do
   fresh && run rehearse $G --control-image "$CTL" --backup "$b"
   want_rc "archive-arg [$b]" 2 && row "archive-arg-zero-calls [$b]" "$([ "$(calls)" = 0 ] && echo 0 || echo 1)" "calls"
 done
@@ -237,15 +271,22 @@ want_rc "not-privileged" 2 && row not-privileged-zero-calls "$([ "$(calls)" = 0 
 fresh && run probe $G --control-image "skillsmith-ruflo-1"
 want_rc live-name-argv 2
 
-# ---- versions: exit 2 before any volume exists ------------------------------------
+# ---- images and versions: refused before any volume or twin ------------------------
+fresh && touch "$CO/state/img_volumes" && run probe $G --control-image "$CTL"
+want_rc image-declares-volumes 4
+row image-volumes-reason "$(yes0 err_has 'declares volumes')" "stderr lacks 'declares volumes'"
+row image-volumes-no-create "$([ "$(called create)$(called run)" = 00 ] && echo 0 || echo 1)" "a container was created"
 fresh && echo 3.83.0 >"$CO/state/version.${CAND#sha256:}" && run probe $G --control-image "$CTL"
 want_rc version-image-mismatch 2 && row version-no-volume "$(called volume create)" "volume creates"
+row version-image-reason "$([ "$(called create)" -ge 1 ] && err_has 'reports @claude-flow/cli 3.83.0' && echo 0 || echo 1)" "no version read or reason"
 fresh && echo 3.84.0 >"$CO/state/version.${CTL#sha256:}" && run probe $G --control-image "$CTL"
 want_rc version-control-mismatch 2 && row version-control-no-volume "$(called volume create)" "volume creates"
+row version-control-reason "$([ "$(called create)" -ge 2 ] && err_has 'reports @claude-flow/cli 3.84.0, expected 3.56.1' && echo 0 || echo 1)" "reason"
 fresh && run contend $G --control
 want_rc version-contend-control-needs-3.56.1 2
+row version-contend-reason "$(yes0 err_has 'expected 3.56.1')" "reason"
 
-# ---- every mode: exit 0, argv confinement, outputs once, env scrubbed, cleanup ------
+# ---- every mode: exit 0, exact argv, confinement, outputs once, env scrubbed, cleanup --
 for m in "version" "probe --control-image $CTL" "natives" "offline" "embed --bridge on" "embed --bridge off" \
   "embed --bridge off --profile r6" "contend" "contend --control" "rehearse --control-image $CTL --backup $ARCH"; do
   fresh
@@ -254,19 +295,29 @@ for m in "version" "probe --control-image $CTL" "natives" "offline" "embed --bri
   want_rc "mode [$m]" 0
   v=$(argv_violations "${m%% *}")
   row "argv [$m]" "$([ -z "$v" ] && echo 0 || echo 1)" "$v"
-  row "runs-checked [$m]" "$([ "$(called run)$(called create)" != 00 ] && echo 0 || echo 1)" "no run/create call seen"
+  want=$(expected_calls $m) && got=$(actual_calls)
+  row "argv-exact [$m]" "$([ -n "$want" ] && [ "$want" = "$got" ] && echo 0 || echo 1)" "$(diff <(echo "$want") <(echo "$got") | tr '\n' ' ' | cut -c1-600)"
   d=$(dup_outputs)
   row "outputs-once [$m]" "$([ -z "$d" ] && echo 0 || echo 1)" "$d"
-  cs=$(copy_sets)
-  bad=$(printf '%s\n' "$cs" | grep -vxF "$COPY_SET" | grep . || true)
+  cs=$(copy_sets) && bad=$(printf '%s\n' "$cs" | grep -vxF "$COPY_SET" | grep . || true)
   row "copy-set [$m]" "$([ -z "$bad" ] && { [ -n "$cs" ] || [ "$m" = version ]; } && echo 0 || echo 1)" "twin copy set differs: $bad"
   l=$(env_leaks)
-  row "env-scrubbed [$m]" "$([ -z "$l" ] && echo 0 || echo 1)" "DOCKER_HOST/NODE_OPTIONS reached: $l"
-  removed=$(awk '/^CALL /{ k = 0; next } /^A /{ k++; v[k] = substr($0, 3); if (k == 3 && v[1] == "rm" && v[2] == "-f") print v[3] }' "$CO/state/log" | sort)
+  row "env-scrubbed [$m]" "$([ -z "$l" ] && echo 0 || echo 1)" "a scrubbed variable reached docker: $l"
+  row "env-positive [$m]" "$(yes0 env_positive)" "an env file is missing or lacks the runner's fixed PATH"
+  removed=$(calls_of '^rm$' | awk '$2 == "-f" { print $3 }' | sort)
   issued=$(sort "$CO/state/issued" 2>/dev/null)
   row "cleanup-exact [$m]" "$([ "$removed" = "$issued" ] && echo 0 || echo 1)" "rm -f set differs from issued IDs"
   row "summary [$m]" "$([ -n "$(summary)" ] && [ -z "$(summary | grep -Ev ' PASS |^COLLECTED ')" ] && echo 0 || echo 1)" "$(summary)"
 done
+row collected-only-allowed "$(summary | grep -q '^COLLECTED V-11c' && echo 0 || echo 1)" "the last mode's COLLECTED row is missing"
+
+# ---- identity: an ID docker returns is verified before any use ----------------------
+fresh && touch "$CO/state/bad_inspect" && run natives $G
+want_rc unverified-invalid 3
+FIRST=$(head -n 1 "$CO/state/issued")
+row unverified-used-once "$([ "$(grep -c "^A $FIRST\$" "$CO/state/log")" = 1 ] && echo 0 || echo 1)" "the unverified ID was used beyond its inspect"
+row unverified-row "$(summary | grep -q '^VERDICT run INVALID' && echo 0 || echo 1)" "no run INVALID row"
+row unverified-no-volume "$(called volume create)" "the run went on past an unverified container"
 
 # ---- cleanup: foreign labelled object untouched -> INVALID; leftover -> 4 -----------
 fresh && printf '%064d\n' 0 | tr 0 f >"$CO/state/foreign_containers" && run probe $G --control-image "$CTL"
@@ -274,18 +325,18 @@ want_rc cleanup-foreign-invalid 3
 FOREIGN=$(printf '%064d' 0 | tr 0 f)
 row cleanup-foreign-listed "$(grep -q "^A ps\$" "$CO/state/log" && echo 0 || echo 1)" "cleanup never listed the label"
 row cleanup-foreign-untouched "$(grep -q "^A $FOREIGN\$" "$CO/state/log" && echo 1 || echo 0)" "foreign ID was passed to docker"
-row cleanup-foreign-row "$(grep -q '^VERDICT cleanup INVALID' "$CO/out.txt" && echo 0 || echo 1)" "no cleanup INVALID row"
+row cleanup-foreign-row "$(summary | grep -q '^VERDICT cleanup INVALID' && echo 0 || echo 1)" "no cleanup INVALID row in SUMMARY"
 fresh && touch "$CO/state/rm_keep" && run natives $G
-want_rc cleanup-leftover 4
+want_rc cleanup-leftover 4 && row cleanup-leftover-reason "$(yes0 err_has 'still exists after cleanup')" "reason"
 
-# ---- volume verification: each mismatch exits 4 ------------------------------------
+# ---- volume verification and the daemon clock: each mismatch exits 4 ------------------
 for c in 'vol_options|{"device":"tmpfs","type":"tmpfs"}|has options' 'vol_driver|nfs|driver is' \
-  'vol_label|<no value>|label is' 'vol_created|2000-01-01T00:00:00Z|is before the run start'; do
+  'vol_label|<no value>|label is' 'vol_created|2000-01-01T00:00:00Z|is before the run start' \
+  'systemtime|2999-01-01T00:00:00.5Z|is before the run start' 'systemtime|yesterday|SystemTime unparsable'; do
   key=${c%%|*} && rest=${c#*|} && why=${rest#*|}
   fresh && echo "${rest%%|*}" >"$CO/state/$key" && run natives $G
-  want_rc "volume [$key]" 4
-  row "volume-reason [$key]" "$(grep -q "$why" "$CO/err.txt" && echo 0 || echo 1)" "stderr lacks '$why'"
-  row "volume-removed [$key]" "$([ "$(called volume rm)" -ge 1 ] && echo 0 || echo 1)" "volume not removed"
+  want_rc "volume [$key ${rest%%|*}]" 4
+  row "volume-reason [$key ${rest%%|*}]" "$(yes0 err_has "$why")" "stderr lacks '$why'"
 done
 
 # ---- archive members: each refused type and name exits 4 before any volume -----------
@@ -296,31 +347,40 @@ for t in 'lrwxrwxrwx root/root 0 2026-11-17 03:29 ./x -> /etc/passwd' 'hrw-r--r-
   '-rw-r--r-- root/root 1 2026-11-17 03:29 /etc/x' '-rw-r--r-- root/root 1 2026-11-17 03:29 ./a/../../x'; do
   fresh && echo "$t" >>"$CO/state/tarlist" && run rehearse $R
   want_rc "tar [${t%% *} ${t##* }]" 4
-  row "tar-reason [${t%% *}]" "$(grep -q 'archive refused' "$CO/err.txt" && echo 0 || echo 1)" "not refused by the member check"
+  row "tar-reason [${t%% *}]" "$(yes0 err_has 'archive refused')" "not refused by the member check"
   row "tar-no-volume [${t%% *}]" "$(called volume create)" "volume created before the refusal"
 done
 fresh && echo /srv/ruflo/odd >"$CO/state/find" && run rehearse $R
-want_rc restored-non-regular 4
+want_rc restored-non-regular 4 && row restored-non-regular-reason "$(yes0 err_has 'non-regular entries')" "reason"
 
-# ---- verdict -> exit code; a not-run row is INVALID ----------------------------------
+# ---- verdict -> exit code; the harness exit status binds its rows ---------------------
 P="probe $G --control-image $CTL"
-for c in "1 V-1 FAIL" "3 V-1 INVALID" "3 V-1 MAYBE" "0 V-1 PASS"; do
+setv() { sed -e "$1" "$CO/state/h.compare" >"$CO/state/h.x" && mv "$CO/state/h.x" "$CO/state/h.compare"; }
+for c in "1 FAIL 1" "3 INVALID 3" "3 MAYBE 0" "0 PASS 0" "3 PASS 2" "3 PASS 1" "3 FAIL 0" "3 FAIL 3"; do
   set -- $c
-  fresh && sed -i.bak "s/^VERDICT V-1 PASS x\$/VERDICT V-1 $3 x/" "$CO/state/h.compare" && run $P
-  want_rc "verdict [$3]" "$1"
+  fresh && setv "s/^VERDICT V-1 PASS x\$/VERDICT V-1 $2 x/" && echo "$3" >"$CO/state/hrc.compare" && run $P
+  want_rc "verdict [V-1 $2, harness rc $3]" "$1"
 done
-fresh && sed -i.bak 's/^VERDICT V-2 PASS x$/VERDICT V-2 FAIL x/; s/^VERDICT V-1 PASS x$/VERDICT V-1 INVALID x/' "$CO/state/h.compare" && run $P
+row harness-rc-row "$(summary | grep -qx 'VERDICT V-1 INVALID harness-rc-3' && echo 0 || echo 1)" "$(summary | tr '\n' ';')"
+fresh && echo 2 >"$CO/state/hrc.compare" && run $P
+want_rc harness-rc-2 3
+row harness-rc-2-rows "$([ "$(summary | grep -c 'INVALID harness-rc-2$')" = 4 ] && echo 0 || echo 1)" "$(summary | tr '\n' ';')"
+fresh && setv 's/^VERDICT V-2 PASS x$/VERDICT V-2 FAIL x/; s/^VERDICT V-1 PASS x$/VERDICT V-1 INVALID x/' && echo 1 >"$CO/state/hrc.compare" && run $P
 want_rc verdict-fail-and-invalid 1
-fresh && sed -i.bak '/^VERDICT V-2 /d' "$CO/state/h.compare" && run $P
+fresh && setv '/^VERDICT V-2 /d' && run $P
 want_rc verdict-not-run 3
 row verdict-not-run-row "$(summary | grep -qx 'VERDICT V-2 INVALID not-run' && echo 0 || echo 1)" "$(summary | tr '\n' ';')"
+fresh && setv 's/^VERDICT V-1 PASS x$/COLLECTED V-1 x/' && run $P
+want_rc collected-not-allowed 3
+row collected-not-allowed-row "$(summary | grep -qx 'VERDICT V-1 INVALID collected-not-allowed' && echo 0 || echo 1)" "$(summary | tr '\n' ';')"
+fresh && echo 'VERDICT V-1 PASS y' >>"$CO/state/h.compare" && run $P
+want_rc duplicate-rows 3 && row duplicate-rows-row "$(summary | grep -qx 'VERDICT V-1 INVALID duplicate-rows' && echo 0 || echo 1)" "row"
 fresh && echo 'C /root/.config/ruflo' >"$CO/state/diff" && run $P
 want_rc v10-diff-outside 1
+row v10-diff-reason "$(summary | grep -q '^VERDICT V-10-diff FAIL .*/root/.config/ruflo' && echo 0 || echo 1)" "reason"
 
 # ---- checkout parses: commented line, wrong block, outside prefix -> 4 ---------------
-sub() { # file sed-expr: edit a checkout file in place
-  sed "$2" "$R1/$1" >"$R1/$1.new" && mv "$R1/$1.new" "$R1/$1"
-}
+sub() { sed "$2" "$R1/$1" >"$R1/$1.new" && mv "$R1/$1.new" "$R1/$1"; } # file sed-expr
 m_xdg_comment() { R1=$1 && sub docker-compose.yml 's|^      - XDG_CONFIG_HOME=|      # - XDG_CONFIG_HOME=|'; }
 m_xdg_block() { R1=$1 && sub docker-compose.yml 's|^  ruflo:$|  ruflo-renamed:|'; }
 m_xdg_prefix() { R1=$1 && sub docker-compose.yml 's|^      - XDG_CONFIG_HOME=.*|      - XDG_CONFIG_HOME=/tmp/ruflo|'; }
@@ -331,16 +391,13 @@ m_df_block() { R1=$1 && sub Dockerfile 's|digest verification passed|digest veri
 m_df_name() { R1=$1 && sub Dockerfile 's|verify "config.json"|verify "../config.json"|'; }
 m_pin_twice() { printf 'RUFLO_CLI_PIN=3.84.0\nRUFLO_CLI_PIN=3.84.0\n' >"$1/scripts/mcp-ruflo-launcher.sh"; }
 for m in m_xdg_comment m_xdg_block m_xdg_prefix m_xdg_dotdot m_tc_prefix m_df_comment m_df_block m_df_name m_pin_twice; do
-  mk "$m" "$m"
-  run version $G
+  mk "$m" "$m" && run version $G
   want_rc "parse [$m]" 4
-  row "parse-reason [$m]" "$(grep -Eq 'docker-compose.yml: |Dockerfile: |RUFLO_CLI_PIN= line' "$CO/err.txt" && echo 0 || echo 1)" "not refused by a parse rule"
+  row "parse-reason [$m]" "$(yes0 grep -Eq 'docker-compose.yml: |Dockerfile: |RUFLO_CLI_PIN= line' "$CO/err.txt")" "not refused by a parse rule"
   row "parse-zero-calls [$m]" "$([ "$(calls)" = 0 ] && echo 0 || echo 1)" "docker called before the parse refusal"
 done
-mk dirty && echo '# edit' >>"$CO/sh/repo/Dockerfile"
-run version $G
-want_rc binding-path-dirty 4
-row binding-path-reason "$(grep -q 'binding path' "$CO/err.txt" && echo 0 || echo 1)" "stderr lacks 'binding path'"
+mk dirty && echo '# edit' >>"$CO/sh/repo/Dockerfile" && run version $G
+want_rc binding-path-dirty 4 && row binding-path-reason "$(yes0 err_has 'binding path')" "stderr lacks 'binding path'"
 
 echo "ruflo-twin rows: $PASSED passed, $FAILED failed"
 [ "$FAILED" = 0 ]
