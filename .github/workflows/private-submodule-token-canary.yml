@@ -1,0 +1,88 @@
+# SMI-7345 Wave 2. STRATEGY_SUBMODULE_PAT expired around 2026-11-30 and nothing
+# noticed for two weeks. The fail-closed fetch action now makes a bad token
+# visible on the next PR that needs a private submodule, but a quiet week can
+# still hide it, and nothing warned before expiry. This daily job runs
+# `fetch-private-submodules.sh canary`:
+#   - the same ls-remote auth probe the fetch action uses, against every private
+#     remote in .gitmodules (only a credential rejection blames the token);
+#   - GitHub's github-authentication-token-expiration header, read from
+#     api.github.com/rate_limit (does not count against the rate limit), failing
+#     14 days before expiry. An absent header is reported, not failed.
+# It keeps ONE GitHub Issue (label private-submodule-token) open while the
+# canary fails and closes it on the next clean run. Dedup is by label.
+#
+# The pull_request trigger is limited to this file and the script, so a change
+# to the canary runs it on its own PR with the real secret (a trusted PR; fork
+# PRs get no secrets and the job fails at "the canary needs" -- acceptable for
+# a change to CI itself). Issues are only touched on schedule and dispatch.
+#
+# No Docker and no npm: bash, git and curl on the runner only. The SMI-4647
+# `# audit:carveout-pure-js` marker gates jobs declaring `needs: docker-build`
+# and does not apply here.
+name: Private Submodule Token Canary
+
+on:
+  schedule:
+    # 13:41 UTC daily, off the :00 / :30 clusters.
+    - cron: '41 13 * * *'
+  workflow_dispatch: {}
+  pull_request:
+    types: [opened, synchronize, reopened]
+    paths:
+      - '.github/workflows/private-submodule-token-canary.yml'
+      - 'scripts/ci/fetch-private-submodules.sh'
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: private-submodule-token-canary-${{ github.event.pull_request.number || 'scheduled' }}
+  cancel-in-progress: false
+
+jobs:
+  canary:
+    name: Private submodule token canary
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      ISSUE_LABEL: private-submodule-token
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Probe the token and its expiry
+        id: canary
+        env:
+          TOKEN: ${{ secrets.STRATEGY_SUBMODULE_PAT }}
+        run: bash scripts/ci/fetch-private-submodules.sh canary
+
+      - name: Open or update the alert issue
+        if: failure() && github.event_name != 'pull_request'
+        run: |
+          set -euo pipefail
+          RUN_URL="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          gh label create "$ISSUE_LABEL" --repo "${{ github.repository }}" --color B60205 \
+            --description "SMI-7345: the private-submodule token canary is failing" --force
+          EXISTING="$(gh issue list --repo "${{ github.repository }}" --label "$ISSUE_LABEL" --state open --json number --jq '.[0].number // empty')"
+          if [ -n "$EXISTING" ]; then
+            gh issue comment "$EXISTING" --repo "${{ github.repository }}" --body "Still failing: $RUN_URL"
+          else
+            BODY="$RUNNER_TEMP/canary-issue.md"
+            printf '%s\n\n%s\n' \
+              "The daily private-submodule token canary failed: $RUN_URL" \
+              "Its log names the fault: the token was rejected by a private repo, GitHub could not be reached, or the token expires within 14 days. Rotate STRATEGY_SUBMODULE_PAT (Contents: read on smith-horn/skillsmith-docs and smith-horn/skillsmith-strategy) and re-run the workflow. This issue closes on the next clean run. See SMI-7345." \
+              > "$BODY"
+            gh issue create --repo "${{ github.repository }}" --label "$ISSUE_LABEL" \
+              --title "CI: STRATEGY_SUBMODULE_PAT canary failing ($(date -u +%Y-%m-%d))" \
+              --body-file "$BODY"
+          fi
+
+      - name: Close the alert issue after a clean run
+        if: success() && github.event_name != 'pull_request'
+        run: |
+          set -euo pipefail
+          for n in $(gh issue list --repo "${{ github.repository }}" --label "$ISSUE_LABEL" --state open --json number --jq '.[].number'); do
+            gh issue close "$n" --repo "${{ github.repository }}" --comment "Canary passed: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          done

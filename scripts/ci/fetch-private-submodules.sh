@@ -7,6 +7,8 @@
 #   fetch   : (decision=run) auth probe per remote, submodule update, verify.
 #   cleanup : remove the persisted credential rewrite from global git config.
 #   classes : print the lane classes `decide` accepts (the classifier contract).
+#   canary  : daily token check: probe every private remote, then fail when the
+#             token's expiry header is under FETCH_EXPIRY_WARN_DAYS (14) away.
 #
 # A trusted run that cannot fetch FAILS with a message naming the fault. Only a
 # fork PR, or a Dependabot PR that touches no requested mount, may run without
@@ -20,7 +22,8 @@
 # config until `cleanup` removes them.
 #
 # Test seams (the action sets none of these): FETCH_REWRITE_FROM,
-# FETCH_REWRITE_TO ("{token}" is substituted), FETCH_RETRY_WAIT (seconds).
+# FETCH_REWRITE_TO ("{token}" is substituted), FETCH_RETRY_WAIT (seconds),
+# FETCH_EXPIRY_API, FETCH_NOW (epoch seconds).
 set -uo pipefail
 shopt -u patsub_replacement 2>/dev/null || true
 
@@ -293,11 +296,58 @@ cmd_cleanup() {
   printf '%s cleanup: no persisted credential rewrite remains\n' "$LOG"
 }
 
+# Read GitHub's github-authentication-token-expiration header for the token and
+# fail when it is closer than WARN_DAYS. The token goes to curl on stdin, never
+# in argv. An absent header is reported, not failed: some token types do not
+# send it. An unparseable one fails, because then the instrument is broken.
+check_expiry() {
+  local api="${FETCH_EXPIRY_API:-https://api.github.com/rate_limit}"
+  local warn_days="${FETCH_EXPIRY_WARN_DAYS:-14}" hdr rc=0 exp exp_s now_s left
+  hdr="$(printf 'Authorization: Bearer %s\n' "$TOKEN" |
+    curl -sS --max-time 20 -o /dev/null -D - -H @- "$api" 2>&1)" || rc=$?
+  if [[ "$rc" -ne 0 ]]; then
+    printf '%s\n' "$(scrub "$hdr")" >&2
+    fail "could not read the token's expiry from $api (curl exit $rc). Re-run the job."
+  fi
+  exp="$(printf '%s' "$hdr" | tr -d '\r' |
+    awk 'tolower($0) ~ /^github-authentication-token-expiration:/ { sub(/^[^:]*:[ \t]*/, ""); print; exit }')"
+  if [[ -z "$exp" ]]; then
+    printf '%s expiry: the API sent no github-authentication-token-expiration header; this canary alerts on a failed probe only\n' "$LOG"
+    emit_output expiry none
+    return 0
+  fi
+  exp_s="$(date -u -d "$exp" +%s 2>/dev/null)" ||
+    fail "the token expiry header ('$exp') could not be parsed; the canary cannot judge it."
+  now_s="${FETCH_NOW:-$(date -u +%s)}"
+  left=$(((exp_s - now_s) / 86400))
+  emit_output expiry "$exp"
+  if [[ "$left" -lt "$warn_days" ]]; then
+    fail "STRATEGY_SUBMODULE_PAT expires on $exp ($left days left, under $warn_days). Rotate it before then; see SMI-7345."
+  fi
+  printf '%s expiry: %s (%s days left)\n' "$LOG" "$exp" "$left"
+}
+
+# Daily canary: probe every private remote in .gitmodules, then check expiry.
+cmd_canary() {
+  [[ -n "${TOKEN:-}" ]] || fail "the canary needs STRATEGY_SUBMODULE_PAT, which is empty in this run."
+  local url
+  while read -r _ url; do
+    cred_url "$url" >/dev/null || continue
+    case " ${REMOTES[*]-} " in *" $url "*) continue ;; esac
+    REMOTES+=("$url")
+  done < <(git config -f .gitmodules --get-regexp '^submodule\..*\.url$' 2>/dev/null)
+  [[ "${#REMOTES[@]}" -gt 0 ]] || fail "no private remotes under $REWRITE_FROM were found in .gitmodules."
+  PERSIST=false
+  for url in "${REMOTES[@]}"; do probe_remote "$url"; done
+  check_expiry
+}
+
 case "${1:-}" in
   resolve) cmd_resolve ;;
   decide) cmd_decide ;;
   fetch) cmd_fetch ;;
   cleanup) cmd_cleanup ;;
   classes) cmd_classes ;;
-  *) fail "usage: fetch-private-submodules.sh resolve|decide|fetch|cleanup|classes" ;;
+  canary) cmd_canary ;;
+  *) fail "usage: fetch-private-submodules.sh resolve|decide|fetch|cleanup|classes|canary" ;;
 esac

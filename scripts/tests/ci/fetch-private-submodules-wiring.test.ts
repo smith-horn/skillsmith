@@ -326,3 +326,44 @@ describe('pointer-check passes the decision to the script', () => {
     expect(fetch.with?.['base-sha']).toBe('${{ github.event.pull_request.base.sha }}')
   })
 })
+
+describe('token canary workflow (Wave 2)', () => {
+  const steps = loadJobs('private-submodule-token-canary.yml').canary.steps
+
+  it('only the canary step receives the private token', () => {
+    // The secrets expression, not the name: the alert text names the secret
+    // for the reader without receiving it.
+    const holders = steps.filter((s) =>
+      JSON.stringify(s).includes('secrets.STRATEGY_SUBMODULE_PAT')
+    )
+    // Presence: exactly one step holds it, and it is the canary step.
+    expect(holders.map((s) => s.id)).toEqual(['canary'])
+    expect(holders[0].env?.TOKEN).toBe(PAT)
+    expect(holders[0].run).toBe('bash scripts/ci/fetch-private-submodules.sh canary')
+  })
+
+  it('issues are opened or closed only on schedule and dispatch, never on a PR run', () => {
+    const issueSteps = steps.filter((s) => (s.run ?? '').includes('gh issue'))
+    expect(issueSteps.length).toBe(2) // presence: the open and close steps exist
+    for (const s of issueSteps) expect(s.if).toContain("github.event_name != 'pull_request'")
+  })
+})
+
+describe('every workflow that reads STRATEGY_SUBMODULE_PAT is accounted for', () => {
+  it('the secret appears only in the five fetch sites and the canary', () => {
+    const dir = join(REPO_ROOT, '.github', 'workflows')
+    const ls = spawnSync('ls', [dir], { encoding: 'utf8' }).stdout.split('\n').filter(Boolean)
+    const readers = ls
+      .filter((f) => /\.ya?ml$/.test(f))
+      .filter((f) => codeLines(read(`.github/workflows/${f}`)).some((l) => l.includes(PAT)))
+      .sort()
+    // A new reader must go through the action (or be the canary) and be added here.
+    expect(readers).toEqual([
+      'concurrency-audit-pr.yml',
+      'docs-folder-index.yml',
+      'openapi-spec-sync.yml',
+      'private-submodule-token-canary.yml',
+      'submodule-pointer-check.yml',
+    ])
+  })
+})
