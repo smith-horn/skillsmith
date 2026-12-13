@@ -51,10 +51,15 @@ ALTER TABLE public.skills RESET (
 COMMIT;
 `
 
-/** Everything from the first line that is neither blank nor a `--` comment line, to the end of the file. */
+/**
+ * Everything from the first line that is neither blank nor a `--` comment line of printable ASCII, to the end of the
+ * file. Restricting header lines to printable ASCII means a NUL, a control character or an invalid UTF-8 byte (which
+ * decodes to U+FFFD) in a header line starts the body there, so the exact-body check fails: with the body pinned byte
+ * for byte, every byte of the file is constrained.
+ */
 function body(text: string): string {
   const lines = text.split('\n')
-  const first = lines.findIndex((line) => !/^(--.*)?$/.test(line))
+  const first = lines.findIndex((line) => !/^(--[\x20-\x7E]*)?$/.test(line))
   return first === -1 ? '' : lines.slice(first).join('\n')
 }
 
@@ -78,6 +83,15 @@ describe('SMI-7348 body splitter (known positives and negatives)', () => {
   })
   it('a block comment in the header starts the body early', () => {
     expect(body(`/* x */\n${file}`)).not.toBe(MIGRATION_BODY)
+  })
+  it('a NUL byte inside a header comment line starts the body there', () => {
+    expect(body(file.replace('-- header line', `-- header${String.fromCharCode(0)}line`))).not.toBe(
+      MIGRATION_BODY
+    )
+  })
+  it('an invalid UTF-8 byte (decoded as U+FFFD) inside a header comment line starts the body there', () => {
+    const decoded = new TextDecoder('utf-8').decode(Buffer.from([0x2d, 0x2d, 0x20, 0xff]))
+    expect(body(`${decoded}\n${file}`)).not.toBe(MIGRATION_BODY)
   })
   it('a BOM before the header makes the whole file the body', () => {
     expect(body(`${String.fromCharCode(0xfeff)}${file}`)).not.toBe(MIGRATION_BODY)
