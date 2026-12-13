@@ -173,10 +173,24 @@ cmd_decide() {
   emit_output decision "$decision"
 }
 
+# The probe runs from an empty directory outside any repository. Inside the
+# parent repo it would also read that repo's local config, where actions/checkout
+# stores the job's own GITHUB_TOKEN as an http extraheader; GitHub then sees that
+# token instead of ours and answers "Repository not found" (PR #3366's first live
+# run). Submodule clones live in their own git dir and never read that config.
+# Created in the main shell (never inside $(...), whose EXIT trap would delete
+# it on return) by the first probe, and removed when the script exits.
+PROBE_DIR=""
+ensure_probe_dir() {
+  [[ -n "$PROBE_DIR" ]] && return 0
+  PROBE_DIR="$(mktemp -d)" || fail "could not create a scratch directory for the auth probe."
+  trap 'rm -rf "$PROBE_DIR"' EXIT
+}
+
 # Returns 0 ok, 1 credential rejected, 2 anything else. Output in PROBE_ERR.
 probe_once() {
   local rc=0
-  PROBE_ERR="$(gitc ls-remote "$1" HEAD 2>&1 >/dev/null)" || rc=$?
+  PROBE_ERR="$(gitc -C "$PROBE_DIR" ls-remote "$1" HEAD 2>&1 >/dev/null)" || rc=$?
   [[ "$rc" -eq 0 ]] && return 0
   if printf '%s' "$PROBE_ERR" | grep -qE 'Invalid username or token|Authentication failed for|Repository not found'; then
     return 1
@@ -186,6 +200,7 @@ probe_once() {
 
 probe_remote() { # url
   local url="$1" slug rc=0
+  ensure_probe_dir
   slug="$(slug_of "$url")"
   probe_once "$url" || rc=$?
   if [[ "$rc" -eq 2 ]]; then

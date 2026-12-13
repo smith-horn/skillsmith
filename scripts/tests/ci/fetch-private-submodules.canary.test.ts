@@ -4,6 +4,7 @@
  * seam). GitHub's API is the only stand-in: a `curl` shim on PATH that records
  * its argv and stdin and prints the headers a test chooses.
  */
+import { spawnSync } from 'node:child_process'
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
@@ -140,6 +141,51 @@ describe('canary: token handling', () => {
     expect(r.status).toBe(1)
     expect(r.stderr).toContain('STRATEGY_SUBMODULE_PAT was rejected by owner/docs')
     expect(existsSync(curl.argvFile)).toBe(false) // curl never ran
+  })
+
+  /**
+   * PR #3366's first live canary run: actions/checkout stores the job's own
+   * GITHUB_TOKEN as an http extraheader in the PARENT repo's local config. A
+   * probe run inside the parent sent that header too, so GitHub saw the job
+   * token, not STRATEGY_SUBMODULE_PAT, and answered "Repository not found".
+   * A file:// fixture cannot carry HTTP headers, so this stands in with a parent
+   * local setting that breaks any transport run from inside the parent. The
+   * property is the same: the probe must not read the parent repo's config.
+   */
+  it('the auth probe ignores the parent repo config (checkout extraheader regression)', () => {
+    const fx = buildFixture()
+    const poison = (on: boolean) =>
+      spawnSync(
+        'git',
+        on
+          ? ['config', '--local', 'protocol.file.allow', 'never']
+          : ['config', '--local', '--unset', 'protocol.file.allow'],
+        { cwd: fx.parent, env: fx.env }
+      )
+    // Control: the poison is real -- ls-remote run from inside the parent fails.
+    expect(poison(true).status).toBe(0)
+    const inParent = spawnSync('git', ['ls-remote', join(fx.authDir, 'owner', 'docs.git')], {
+      cwd: fx.parent,
+      env: fx.env,
+      encoding: 'utf8',
+    })
+    expect(inParent.status).not.toBe(0)
+
+    const curl = makeCurl(fx, header(EXPIRY))
+    const r = canary(fx, curl, { FETCH_NOW: String(EXPIRY_EPOCH - 60 * DAY) })
+    expect(r.stdout).toContain('probe ok: owner/docs')
+    expect(r.stdout).toContain('probe ok: owner/strategy')
+    expect(r.status).toBe(0)
+
+    // The fetch action's probe takes the same path.
+    const f = runFetch(fx, 'fetch', {
+      TOUCHED: 'docs/internal',
+      TOKEN,
+      VERIFY: 'checkout',
+      PERSIST: 'false',
+    })
+    expect(f.stdout).toContain('probe ok: owner/docs')
+    expect(poison(false).status).toBe(0)
   })
 
   it('an empty token fails at once', () => {
