@@ -303,7 +303,7 @@ main() {
             echo "::error::[pointer-autorepair] check-submodule-pointer.sh exited ${EXIT_CODE} with no ${MOUNT} FAIL line. Only exit 1 is a content verdict; 2 means this script invoked it wrongly, and anything else means it crashed, was signalled, or could not run at all. See its output above. Not treating this as 'nothing to do'."
             return 1
         fi
-        echo "[pointer-autorepair] exit 1 with no blocking-mount FAIL line for $MOUNT — nothing actionable (the only FAIL lines were on non-blocking mounts, which print WARN; an R-FETCH or R-UNINIT on $MOUNT prints a FAIL line and is handled by the rule dispatch below)."
+        echo "[pointer-autorepair] exit 1 with no blocking-mount FAIL line for $MOUNT — nothing actionable (the only FAIL lines were on non-blocking mounts, which print WARN; an R-FETCH on $MOUNT prints a FAIL line and is handled by the rule dispatch below)."
         return 0
     fi
 
