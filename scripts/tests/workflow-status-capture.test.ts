@@ -10,6 +10,8 @@
  *   was dead code (EXECUTED with a stub `node`, for exit status 0 and 1).
  * - wasm-env-snapshot.yml: the step needs `docker build`, which no unit harness runs, so a text pin
  *   scoped to that step is the smallest check there is.
+ * - concurrency-audit-pr.yml `scan_diff` (SMI-7346): the step refuses any input that is not
+ *   website source before calling scan-diff.sh (EXECUTED, with a stub scan-diff.sh).
  */
 import { spawnSync } from 'node:child_process'
 import {
