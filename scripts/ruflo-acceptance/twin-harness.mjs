@@ -6,7 +6,7 @@
 //   xdg --phase before|after | compare | rehearse | store --phase before|after
 //   embed --bridge on|off [--profile r6] --root <dir> --digest <name>=<hex> x4
 //   offline --session-packets N --control-packets N | natives
-//   contend --target <path> [--allowed --arm sequential|simultaneous|native-off|native-off-present] [--control]   (twin-contend.mjs)
+//   contend --target <path> [--allowed --arm sequential|simultaneous|native-off|native-off-present|guard-recovery] [--control]   (twin-contend.mjs)
 import { spawn, spawnSync } from 'node:child_process'
 import fs from 'node:fs'
 import { createRequire } from 'node:module'

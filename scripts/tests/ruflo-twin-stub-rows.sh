@@ -145,7 +145,7 @@ mk() { # name [mutation-function] -> CO (checkout root holds sh/ = Smith-Horn, s
   printf 'RUFLO_CLI_PIN=3.84.0\n' >"$r/scripts/mcp-ruflo-launcher.sh"
   for f in $COPY_SET; do : >"$r/scripts/ruflo-acceptance/$f"; done
   for f in ruflo-twin-stub-rows.sh ruflo-twin.test.ts ruflo-twin-judges.test.ts; do : >"$r/scripts/tests/$f"; done
-  mv "$r/scripts/ruflo-acceptance/ruflo-bridge-verdict.mjs" "$r/scripts/ruflo-acceptance/is-main-module.mjs" "$r/scripts/lib/"
+  mv "$r/scripts/ruflo-acceptance/ruflo-bridge-verdict.mjs" "$r/scripts/ruflo-acceptance/is-main-module.mjs" "$r/scripts/lib/" && mv "$r/scripts/ruflo-acceptance/ruflo-launch-guard.mjs" "$r/scripts/"
   [ $# -ge 2 ] && "$2" "$r"
   git -C "$r" init -q && git -C "$r" add -A
   git -C "$r" -c user.name=t -c user.email=t@example.invalid -c core.hooksPath=/dev/null \
@@ -164,7 +164,7 @@ fresh() { # reset stub state and outputs; default fixtures: every row PASS
   printf 'VERDICT V-2b-negative PASS x\nVERDICT V-2b-a PASS x\nVERDICT V-2b-b PASS x\nVERDICT R-6 PASS x\n' >"$S/h.embed"
   local arm mrow
   { printf 'VERDICT V-13 PASS x\nVERDICT V-13-control PASS x\n'
-    for arm in sequential simultaneous native-off native-off-present; do printf 'VERDICT V-13-allowed-%s PASS x\nVERDICT V-13-allowed-%s-control PASS x\n' "$arm" "$arm"; done
+    for arm in sequential simultaneous native-off native-off-present; do printf 'VERDICT V-13-allowed-%s PASS x\nVERDICT V-13-allowed-%s-control PASS x\n' "$arm" "$arm"; done; printf 'VERDICT V-16 PASS x\nCOLLECTED V-16-steps n\nCOLLECTED V-16-counts n\n'
     for mrow in $MROWS; do printf 'COLLECTED %s n\n' "$mrow"; done; } >"$S/h.contend"
   printf 'VERDICT 5c PASS x\nVERDICT V-11-gen PASS x\nVERDICT V-11a PASS x\nVERDICT V-11b PASS x\nCOLLECTED V-11c n\n' >"$S/h.rehearse"
   printf '%s\n' 'drwxr-xr-x root/root 0 2026-11-17 03:29 ./' 'drwxr-xr-x root/root 0 2026-11-17 03:29 ./.swarm/' \
@@ -243,7 +243,7 @@ contend_rows() { # mode-words -> the SUMMARY row names, in order
   local s='' a=''
   case " $* " in *" --control "*) s=-control ;; esac
   a=$(arm_of "$@")
-  if [ -n "$a" ]; then echo "V-13-allowed-$a$s $MROWS "; else echo "V-13$s "; fi
+  case $a in guard-recovery) echo "V-16 V-16-steps V-16-counts V-13m-seed " ;; '') echo "V-13$s " ;; *) echo "V-13-allowed-$a$s $MROWS " ;; esac
 }
 actual_calls() {
   local runid
@@ -267,7 +267,7 @@ env_positive() { # every stub call left an env file, and each shows the runner's
 # The exact /twin copy set (plan § Twin runner, amended for twin-judges.mjs and
 # twin-embed-judge.mjs): one line per twin listing the basenames docker cp'd to /twin/<name>.
 COPY_SET=$(printf '%s\n' twin-harness.mjs twin-judges.mjs twin-embed-judge.mjs twin-trace-hook.mjs mcp-probe.mjs \
-  fd-watch.mjs twin-store-trace.mjs twin-native-off.mjs net-probe.mjs pin-bump-v1-plan.json twin-negative-plan.json twin-rehearse-plan.json \
+  fd-watch.mjs twin-store-trace.mjs twin-native-off.mjs twin-guard-recovery.mjs ruflo-launch-guard.mjs net-probe.mjs pin-bump-v1-plan.json twin-negative-plan.json twin-rehearse-plan.json \
   twin-contend.mjs twin-contend-lib.mjs twin-allowed-a-plan.json twin-allowed-b-plan.json \
   expected-added-tools-3.84.0.txt ruflo-bridge-verdict.mjs is-main-module.mjs | LC_ALL=C sort | tr '\n' ' ')
 copy_sets() {
@@ -297,7 +297,7 @@ done
 # The two contend refusals, each for its own stated reason.
 for args in "contend $G --arm sequential" "contend $G --allowed"; do
   fresh && run $args
-  row "contend-pair-reason [$args]" "$(yes0 err_has 'contend: --allowed needs --arm sequential|simultaneous|native-off|native-off-present, and --arm needs --allowed')" "stderr: $(tr '\n' ' ' <"$CO/err.txt" | cut -c1-200)"
+  row "contend-pair-reason [$args]" "$(yes0 err_has 'contend: --allowed needs --arm sequential|simultaneous|native-off|native-off-present|guard-recovery, and --arm needs --allowed')" "stderr: $(tr '\n' ' ' <"$CO/err.txt" | cut -c1-200)"
 done
 mkdir -p "$TMP/outside" && echo a >"$TMP/outside/x.tgz" && ln -s "$ARCH" "$CO/sh/backups/link.tgz"
 echo a >"$CO/sh/backups/a:b.tgz" && echo a >"$CO/sh/backups/a,b.tgz"
@@ -331,7 +331,7 @@ for m in "version" "probe --control-image $CTL" "natives" "offline" "embed --bri
   "contend --allowed --arm simultaneous" "contend --allowed --arm sequential --control" \
   "contend --allowed --arm simultaneous --control" "contend --allowed --arm native-off" \
   "contend --allowed --arm native-off --control" "contend --allowed --arm native-off-present" \
-  "contend --allowed --arm native-off-present --control" "rehearse --control-image $CTL --backup $ARCH"; do
+  "contend --allowed --arm native-off-present --control" "contend --allowed --arm guard-recovery" "rehearse --control-image $CTL --backup $ARCH"; do
   fresh
   case "$m" in contend*--control) echo 3.56.1 >"$CO/state/version.${CAND#sha256:}" ;; esac
   run ${m%% *} $G ${m#"${m%% *}"}

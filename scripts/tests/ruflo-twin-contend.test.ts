@@ -11,6 +11,7 @@
  */
 import { spawn, spawnSync } from 'node:child_process'
 import fs from 'node:fs'
+import { createRequire } from 'node:module'
 import os from 'node:os'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -28,9 +29,14 @@ const FILES = [
   'twin-native-off.mjs',
   'twin-contend.mjs',
   'twin-contend-lib.mjs',
+  'twin-guard-recovery.mjs',
   'mcp-probe.mjs',
   'fd-watch.mjs',
 ]
+// The shipped guard, as the runner copies it into a twin; red-tests point this at a mutant.
+const GUARD = process.env.TWIN_GUARD_PATH ?? path.join(REPO, 'scripts/ruflo-launch-guard.mjs')
+// The guard's only dependency, resolved here the way its operator override names it.
+const SQLITE = path.dirname(createRequire(import.meta.url).resolve('better-sqlite3/package.json'))
 const PLANS = ['twin-allowed-a-plan.json', 'twin-allowed-b-plan.json', 'twin-rehearse-plan.json']
 const ROOTS: string[] = []
 afterAll(() => {
@@ -50,6 +56,7 @@ function twin() {
   for (const f of PLANS) fs.copyFileSync(path.join(ACC, f), path.join(t, f))
   for (const f of ['ruflo-bridge-verdict.mjs', 'is-main-module.mjs'])
     fs.copyFileSync(path.join(REPO, 'scripts/lib', f), path.join(t, f))
+  fs.copyFileSync(GUARD, path.join(t, 'ruflo-launch-guard.mjs'))
   fs.writeFileSync(path.join(t, 'fake-cli.mjs'), FAKE)
   return {
     root,
@@ -77,7 +84,8 @@ const INIT = '[AgentDB] Initialized with better-sqlite3 + ruvector vector backen
 // FAKE_REWRITE (appends to the target), FAKE_UTIMES (moves only the target's times),
 // FAKE_WRITE_ELSEWHERE (writes <srv>/agentdb.rvf, as 3.56.1's RVF fallback does),
 // FAKE_CREATE_REMOVE (creates the absent target, then removes it).
-// FAKE_SEED_NO_TARGET: the seed never creates the target.
+// FAKE_SEED_NO_TARGET: the seed never creates the target. FAKE_RUVECTOR_PKG: a working
+// 'ruvector' package beside the backend, so an unstubbed import succeeds (a native start).
 const FAKE = `
 import fs from 'node:fs'
 import path from 'node:path'
@@ -98,6 +106,13 @@ async function nativeFails() {
   if (!E.FAKE_NATIVE || n === 1) return false
   const dir = path.join(srv, '..', 'pkg', 'backends', 'ruvector')
   fs.mkdirSync(dir, { recursive: true })
+  if (E.FAKE_RUVECTOR_PKG) {
+    // A working 'ruvector' the backend resolves when no stub intercepts it.
+    const pkg = path.join(srv, '..', 'pkg', 'node_modules', 'ruvector')
+    fs.mkdirSync(pkg, { recursive: true })
+    fs.writeFileSync(path.join(pkg, 'package.json'), '{"name":"ruvector","type":"module","main":"index.js"}')
+    fs.writeFileSync(path.join(pkg, 'index.js'), 'export class VectorDb {}\\n')
+  }
   const file = path.join(dir, E.FAKE_NATIVE_FILE ?? 'RuVectorBackend.js')
   fs.writeFileSync(file, "export default async () => { const m = await import('ruvector'); return new m.VectorDb() }\\n")
   try {
@@ -223,11 +238,19 @@ function contend(arm: string, knobs: Record<string, string> = {}, extra: string[
     {
       encoding: 'utf8',
       timeout: 120_000,
-      env: { ...process.env, FAKE_TARGET: c.target, FAKE_SRV: c.srv, ...knobs },
+      env: {
+        ...process.env,
+        FAKE_TARGET: c.target,
+        FAKE_SRV: c.srv,
+        RUFLO_GUARD_SQLITE_MODULE: SQLITE,
+        ...knobs,
+      },
     }
   )
   const rec = JSON.parse(fs.readFileSync(path.join(c.t, 'out', 'contend.json'), 'utf8'))
-  const row = rec.rows.find((x: { row: string }) => x.row.startsWith('V-13-allowed-'))
+  const row = rec.rows.find(
+    (x: { row: string }) => x.row.startsWith('V-13-allowed-') || x.row === 'V-16'
+  )
   return { r, rec, row, c }
 }
 const lib = async (t: string) =>
@@ -387,6 +410,65 @@ describe('contend --allowed --arm native-off-present: the seed keeps a redb targ
       row.reason
     ).toEqual(['INVALID', true])
   }, 120_000)
+})
+
+describe('contend --allowed --arm guard-recovery (V-16): the shipped guard, end to end', () => {
+  const RECOVER = { FAKE_NATIVE: '1', FAKE_RVF_WRITE: '1', FAKE_RUVECTOR_PKG: '1' }
+  const steps = (rec: { steps: { name: string; ok: boolean }[] }) =>
+    rec.steps.map((s) => `${s.name}:${s.ok}`)
+  it('PASS: the guard refuses the RVF store, and the recovery path restores a redb store', () => {
+    const { row, rec, c } = contend('guard-recovery', RECOVER)
+    expect([row.row, row.status], row.reason).toEqual(['V-16', 'PASS'])
+    expect(steps(rec)).toEqual([
+      '2 native-off start:true',
+      '3 guard on RVF:true',
+      '4 guard on absent, no marker:true',
+      '5 guard on absent, marker:true',
+      '6 native start:true',
+      '7 guard on redb, no marker:true',
+    ])
+    // The RVF file and its idmap were quarantined, never deleted; the marker is gone.
+    expect(rec.quarantined.sort()).toEqual([
+      'agentdb-memory.db.ruvector',
+      'agentdb-memory.db.ruvector.idmap.json',
+    ])
+    expect(fs.existsSync(path.join(c.srv, '.swarm', '.allow-store-create'))).toBe(false)
+    const names = rec.rows.map((x: { row: string }) => x.row)
+    expect(names).toEqual(['V-13m-seed', 'V-16-steps', 'V-16-counts', 'V-16'])
+  }, 120_000)
+  it('INVALID when the native-off start leaves no RVF file: nothing to test the guard on', () => {
+    const { row, rec } = contend('guard-recovery', { FAKE_NATIVE: '1', FAKE_RUVECTOR_PKG: '1' })
+    expect([row.status, steps(rec)], row.reason).toEqual(['INVALID', ['2 native-off start:false']])
+  }, 120_000)
+  it('FAIL at step 6 when the supervised start falls back again instead of creating redb', () => {
+    const { row, rec } = contend('guard-recovery', { FAKE_NATIVE: '1', FAKE_RVF_WRITE: '1' })
+    expect([row.status, row.reason.startsWith('step 6')], row.reason).toEqual(['FAIL', true])
+    expect(steps(rec).at(-1)).toBe('6 native start:false')
+  }, 120_000)
+  it('refuses --control: the store check is 3.84.0 work (exit 2)', () => {
+    const c = twin()
+    const r = spawnSync(
+      process.execPath,
+      [
+        path.join(c.t, 'twin-harness.mjs'),
+        'contend',
+        '--target',
+        c.target,
+        '--allowed',
+        '--arm',
+        'guard-recovery',
+        '--control',
+        '--out-dir',
+        path.join(c.t, 'out'),
+        '--srv-dir',
+        c.srv,
+        '--twin-dir',
+        c.t,
+      ],
+      { encoding: 'utf8' }
+    )
+    expect([r.status, r.stderr.includes('candidate only')], r.stderr).toEqual([2, true])
+  })
 })
 
 describe('contend --allowed: more measurement cases against a fake CLI', () => {

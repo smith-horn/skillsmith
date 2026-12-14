@@ -7,7 +7,7 @@
 # (scripts/tests/ruflo-twin-stub-rows.sh tests a copy whose DOCKER_BIN line names a stub).
 #   /bin/bash -p <checkout>/scripts/ruflo-twin.sh <mode> --image sha256:<64hex> [options]
 #   mode := version | probe --control-image ID | natives | offline | embed --bridge on|off [--profile r6]
-#         | contend [--allowed --arm sequential|simultaneous|native-off|native-off-present] [--control] | rehearse --control-image ID --backup <X.tgz>
+#         | contend [--allowed --arm sequential|simultaneous|native-off|native-off-present|guard-recovery] [--control] | rehearse --control-image ID --backup <X.tgz>
 # Exit: 0 every row PASS; 1 any FAIL; 3 any INVALID and no FAIL (a row that did not run, an
 # unverified container); 2 usage (grammar: no docker call; version mismatch: before any
 # volume); 4 infrastructure (parse, image volumes, volume check, leftover, dirty binding path).
@@ -32,10 +32,10 @@ readonly MODEL_NAMES='onnx/model.onnx config.json tokenizer.json tokenizer_confi
 readonly ID_RE='^sha256:[0-9a-f]{64}$' CID_RE='^[0-9a-f]{64}$'
 readonly TS_RE='^([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})(\.[0-9]+)?(Z|\+00:00)$'
 readonly MROWS='V-13m-seed V-13m-snapshot-control V-13m-snapshots V-13m-fdflags V-13m-inventory V-13m-stacks V-13m-store-ops'
-readonly COLLECTABLE=" V-3-rvf V-12-modules V-11c $MROWS "
+readonly COLLECTABLE=" V-3-rvf V-12-modules V-11c V-16-steps V-16-counts $MROWS "
 # Copied into every twin at /twin/<basename>: the exact set.
 readonly TWIN_FILES='scripts/ruflo-acceptance/twin-harness.mjs scripts/ruflo-acceptance/twin-judges.mjs scripts/ruflo-acceptance/twin-embed-judge.mjs
-scripts/ruflo-acceptance/twin-trace-hook.mjs scripts/ruflo-acceptance/mcp-probe.mjs scripts/ruflo-acceptance/fd-watch.mjs scripts/ruflo-acceptance/twin-store-trace.mjs scripts/ruflo-acceptance/twin-native-off.mjs
+scripts/ruflo-acceptance/twin-trace-hook.mjs scripts/ruflo-acceptance/mcp-probe.mjs scripts/ruflo-acceptance/fd-watch.mjs scripts/ruflo-acceptance/twin-store-trace.mjs scripts/ruflo-acceptance/twin-native-off.mjs scripts/ruflo-acceptance/twin-guard-recovery.mjs scripts/ruflo-launch-guard.mjs
 scripts/ruflo-acceptance/net-probe.mjs scripts/ruflo-acceptance/pin-bump-v1-plan.json scripts/ruflo-acceptance/twin-contend.mjs scripts/ruflo-acceptance/twin-contend-lib.mjs
 scripts/ruflo-acceptance/twin-negative-plan.json scripts/ruflo-acceptance/twin-rehearse-plan.json
 scripts/ruflo-acceptance/twin-allowed-a-plan.json scripts/ruflo-acceptance/twin-allowed-b-plan.json
@@ -94,7 +94,7 @@ case "$MODE" in
     case "$PROFILE" in '') ;; r6) [ "$BRIDGE" = off ] || die 2 "--profile r6 needs --bridge off" ;; *) die 2 "unknown profile" ;; esac
     ;;
   contend) allow control allowed
-    case "$ALLOWED:$ARM" in : | 1:sequential | 1:simultaneous | 1:native-off | 1:native-off-present) ;; *) die 2 "contend: --allowed needs --arm sequential|simultaneous|native-off|native-off-present, and --arm needs --allowed" ;; esac ;;
+    case "$ALLOWED:$ARM" in : | 1:sequential | 1:simultaneous | 1:native-off | 1:native-off-present | 1:guard-recovery) ;; *) die 2 "contend: --allowed needs --arm sequential|simultaneous|native-off|native-off-present|guard-recovery, and --arm needs --allowed" ;; esac ;;
   rehearse) allow ctl backup && { [ -n "$BACKUP" ] || die 2 "rehearse needs --backup"; } ;;
   *) die 2 "unknown mode: $MODE" ;;
 esac
@@ -447,7 +447,7 @@ case "$MODE" in
     t=/srv/ruflo/.swarm/agentdb-memory.db.ruvector sfx=''
     [ -z "$CONTROL_FLAG" ] || t=/srv/ruflo/ruvector.db sfx=-control
     EXPECTED="V-13$sfx" cargs=(--target "$t")
-    [ -z "$ARM" ] || EXPECTED="V-13-allowed-$ARM$sfx $MROWS" cargs+=(--allowed --arm "$ARM")
+    [ -z "$ARM" ] || { case $ARM in guard-recovery) EXPECTED='V-16 V-16-steps V-16-counts V-13m-seed' ;; *) EXPECTED="V-13-allowed-$ARM$sfx $MROWS" ;; esac; cargs+=(--allowed --arm "$ARM"); }
     [ -z "$CONTROL_FLAG" ] || cargs+=(--control)
     start_twin cont "$IMAGE"
     hx contend contend "${cargs[@]}"

@@ -3,7 +3,7 @@
 //   contend --target <path> [--control]
 //     A and B run twin-rehearse-plan.json under the trace hook on a fresh volume; fd-watch
 //     observes the target; V-13 (or V-13-control) is judged by contendVerdict.
-//   contend --target <path> --allowed --arm sequential|simultaneous|native-off|native-off-present [--control]
+//   contend --target <path> --allowed --arm sequential|simultaneous|native-off|native-off-present|guard-recovery [--control]
 //     The D-10 measurement. Seeds the volume (a throwaway server calls memory_bridge_status
 //     once and EXITS, then only the target is deleted (kept for native-off-present), so memory.db and agentdb-memory.db
 //     stay as the launcher's check 4(d) requires) and writes an active session file, then
@@ -56,7 +56,8 @@ import {
   walk,
 } from './twin-judges.mjs'
 
-export const ARMS = ['sequential', 'simultaneous', ...NATIVE_ARMS]
+// guard-recovery is V-16's twin case (twin-guard-recovery.mjs), not a V-13m arm.
+export const ARMS = ['sequential', 'simultaneous', ...NATIVE_ARMS, 'guard-recovery']
 let T = { twin: '/twin', cli: CLI, stallMs: 240000, exitMs: 60000 }
 const plan = (name) => path.join(T.twin, name)
 const f = (n) => path.join(OUT, `contend-${n}`)
@@ -463,12 +464,19 @@ export async function cmdContend(o) {
   if (!o.target) usage('contend needs --target')
   if (o.arm !== undefined && !o.allowed) usage('--arm needs --allowed')
   if (o.allowed && !ARMS.includes(o.arm))
-    usage('--allowed needs --arm sequential|simultaneous|native-off|native-off-present')
+    usage(
+      '--allowed needs --arm sequential|simultaneous|native-off|native-off-present|guard-recovery'
+    )
   T = {
     twin: o['twin-dir'] ?? T.twin,
     cli: o.cli ?? T.cli,
     stallMs: Number(o['stall-ms'] ?? T.stallMs),
     exitMs: Number(o['exit-ms'] ?? T.exitMs),
+  }
+  if (o.arm === 'guard-recovery') {
+    const { contendGuardRecovery } = await import('./twin-guard-recovery.mjs')
+    const helpers = { T, f, STORE, seed, startProbe, waitFor, waitServerExit, readLog }
+    return contendGuardRecovery(o, helpers)
   }
   return o.allowed ? contendAllowed(o) : contendPlain(o)
 }
