@@ -93,6 +93,7 @@ SERVICE_ROLE_FUNCTIONS=(
   "sso-domain-reverify"
   "indexer-lock-starvation-monitor"
   "registry-audit-volume-monitor"
+  "vacuum-overdue-monitor"
 )
 
 echo ""

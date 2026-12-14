@@ -631,6 +631,10 @@ const NO_VERIFY_JWT_FUNCTIONS = [
   // monitor for client-reported registry audit rows (ADR-178 property 5).
   // Authenticates its caller in-handler with isServiceRoleCallerBySecretCompare.
   'registry-audit-volume-monitor',
+  // SMI-7348: vacuum-overdue-monitor — pg_cron-invoked hourly monitor that alerts
+  // when a watched table is overdue for autovacuum. Authenticates its caller
+  // in-handler with isServiceRoleCallerBySecretCompare.
+  'vacuum-overdue-monitor',
 ]
 
 const CONFIG_TOML_PATH = 'supabase/config.toml'

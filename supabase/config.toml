@@ -517,6 +517,13 @@ verify_jwt = false
 [functions.registry-audit-volume-monitor]
 verify_jwt = false
 
+# vacuum-overdue-monitor: pg_cron-invoked, service-role internal (SMI-7348 —
+# hourly monitor that alerts when a watched table is overdue for autovacuum).
+# Deploy WITH --no-verify-jwt. Like registry-audit-volume-monitor, the handler
+# authenticates its caller with isServiceRoleCallerBySecretCompare (401 otherwise).
+[functions.vacuum-overdue-monitor]
+verify_jwt = false
+
 # status-check: pg_cron-invoked, service-role internal (SMI-5752, public
 # status page Wave 2). Deploy WITH --no-verify-jwt; mirrors
 # webhook-heartbeat-monitor / quota-monitor.

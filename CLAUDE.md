@@ -295,6 +295,7 @@ npx supabase functions deploy release-cadence-heartbeat-monitor --no-verify-jwt
 npx supabase functions deploy sso-domain-reverify --no-verify-jwt
 npx supabase functions deploy indexer-lock-starvation-monitor --no-verify-jwt
 npx supabase functions deploy registry-audit-volume-monitor --no-verify-jwt
+npx supabase functions deploy vacuum-overdue-monitor --no-verify-jwt
 ```
 
 **Gateway-verified auth** (SMI-4291; deploy without `--no-verify-jwt`): `webhook-dlq`, `auth-device-approve`, `auth-device-preview`, `indexer-dispatch` (SMI-4852), `team-invite-send` (SMI-4294), `sync-stripe-email` (SMI-5168), `sync-oauth-email` (SMI-5173), `inventory-upload` (SMI-5389), `purge-inventory` (SMI-5510), `audit-notify` (SMI-5541), `team-sso-manage` (SMI-6204), `sso-link-notify` (SMI-6205). **CORS, auto-deploy & monitoring**: [deployment-guide.md](.claude/development/deployment-guide.md), [edge-function-patterns.md § Auto-deploy](.claude/development/edge-function-patterns.md#auto-deploy).
@@ -407,6 +408,7 @@ Fix recipes for every symptom below are in [troubleshooting.md](.claude/developm
 - Backfill dispatch switch `BACKFILL_AUTOCHAIN_DISABLE` (SMI-7112): the autochain went red on a variable-read failure (an `autochain-read-enable` error line, or the `indexer_backfill_autochain_failed` email), or `backfill-rollout-driver.sh` exits 2 with `must read exactly 1`
 - `refresh_unhealthy` alert fired (SMI-7114)
 - `refresh_observer_dead` alert fired (SMI-7114)
+- `vacuum_overdue` alert fired (SMI-7348)
 - Backfill autochain alert fired: `indexer_backfill_autochain_halted`, `_needs_intervention`, `_multiple_deferrals`, `_kill_switch_stop`, `_campaign_complete`, or the pg_cron watcher's `_stalled` / `_unreconciled` / `_resume_dispatch_failed`, or the silent-stop detector's `_silent_stop` / `_dispatch_ambiguous` (SMI-7121, SMI-7142, SMI-7167)
 - `fatal: <path>: clean filter 'git-crypt' failed` (worktree creation, `git status`, or `git-crypt unlock` itself hangs/fails with this)
 - `npm install`/`npm ci` fails with `EACCES` on a `rename`/`rmdir` under `node_modules` on the HOST (main checkout), even though `ls -la` shows normal ownership/permissions (SMI-6034)

@@ -117,6 +117,7 @@ NO_VERIFY_JWT_FUNCTIONS=(
   stripe-webhook
   team-compliance-check
   telemetry-consent
+  vacuum-overdue-monitor
   webhook-heartbeat-monitor
 )
 
