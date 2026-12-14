@@ -191,8 +191,8 @@ jobs:
           for f in "${FILES[@]}"; do
             case "$f" in
               '') ;;
-              *..*)
-                echo "::error::scan-diff input '$f' contains '..'; refusing it (SMI-7346)."
+              .. | ../* | */.. | */../*)
+                echo "::error::scan-diff input '$f' has a '..' path component; refusing it (SMI-7346)."
                 exit 1
                 ;;
               packages/website/src/*.ts | packages/website/src/*.tsx | packages/website/src/*.astro) ;;

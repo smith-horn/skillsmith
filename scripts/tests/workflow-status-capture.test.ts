@@ -162,13 +162,18 @@ describe('concurrency-audit-pr.yml scan_diff refuses inputs outside website sour
   it('CONTROL: website files reach scan-diff', () => {
     const { cwd, marker, out } = setup()
     const r = runStep(stepRun('concurrency-audit-pr.yml', 'scan_diff'), cwd, {
-      CODE_FILES: 'packages/website/src/pages/a.astro\npackages/website/src/lib/b.ts\n',
+      // Every allowed extension, a nested path, and a legal name containing '..'.
+      CODE_FILES:
+        'packages/website/src/pages/a.astro\npackages/website/src/lib/b.ts\n' +
+        'packages/website/src/c.tsx\npackages/website/src/lib/foo..bar.ts\n',
       GITHUB_OUTPUT: out,
     })
     expect(r.status, r.stdout + r.stderr).toBe(0)
     expect(existsSync(marker), 'scan-diff ran').toBe(true)
     expect(r.stdout).toContain('arg:packages/website/src/pages/a.astro')
     expect(r.stdout).toContain('arg:packages/website/src/lib/b.ts')
+    expect(r.stdout).toContain('arg:packages/website/src/c.tsx')
+    expect(r.stdout).toContain('arg:packages/website/src/lib/foo..bar.ts')
   })
 
   it.each([
@@ -176,6 +181,12 @@ describe('concurrency-audit-pr.yml scan_diff refuses inputs outside website sour
     'supabase/functions/health/index.ts',
     'packages/website/src/a.sql',
     'packages/website/src/../../supabase/functions/x.ts',
+    '../packages/website/src/x.ts',
+    'packages/website/src/x/..',
+    // A double extension ends in .sql, which scan-diff.sh treats as SQL.
+    'packages/website/src/a.ts.sql',
+    'packages/website/src/a.tsx.sql',
+    'packages/website/src/a.astro.sql',
   ])('%s fails the step and never reaches scan-diff', (bad) => {
     const { cwd, marker, out } = setup()
     const r = runStep(stepRun('concurrency-audit-pr.yml', 'scan_diff'), cwd, {
