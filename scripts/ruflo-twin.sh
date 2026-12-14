@@ -6,8 +6,8 @@
 # service or its volume, and has no environment override or test seam
 # (scripts/tests/ruflo-twin-stub-rows.sh tests a copy whose DOCKER_BIN line names a stub).
 #   /bin/bash -p <checkout>/scripts/ruflo-twin.sh <mode> --image sha256:<64hex> [options]
-#   mode := version | probe --control-image ID | natives | offline | contend [--control]
-#         | embed --bridge on|off [--profile r6] | rehearse --control-image ID --backup <X.tgz>
+#   mode := version | probe --control-image ID | natives | offline | embed --bridge on|off [--profile r6]
+#         | contend [--allowed --arm sequential|simultaneous] [--control] | rehearse --control-image ID --backup <X.tgz>
 # Exit: 0 every row PASS; 1 any FAIL; 3 any INVALID and no FAIL (a row that did not run, an
 # unverified container); 2 usage (grammar: no docker call; version mismatch: before any
 # volume); 4 infrastructure (parse, image volumes, volume check, leftover, dirty binding path).
@@ -31,12 +31,14 @@ readonly NETSHOOT=nicolaka/netshoot@sha256:7f08c4aff13ff61a35d30e30c5c1ea8396eac
 readonly MODEL_NAMES='onnx/model.onnx config.json tokenizer.json tokenizer_config.json'
 readonly ID_RE='^sha256:[0-9a-f]{64}$' CID_RE='^[0-9a-f]{64}$'
 readonly TS_RE='^([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})(\.[0-9]+)?(Z|\+00:00)$'
-readonly COLLECTABLE=' V-3-rvf V-12-modules V-11c '
+readonly MROWS='V-13m-seed V-13m-snapshot-control V-13m-snapshots V-13m-fdflags V-13m-inventory V-13m-stacks'
+readonly COLLECTABLE=" V-3-rvf V-12-modules V-11c $MROWS "
 # Copied into every twin at /twin/<basename>: the exact set.
 readonly TWIN_FILES='scripts/ruflo-acceptance/twin-harness.mjs scripts/ruflo-acceptance/twin-judges.mjs scripts/ruflo-acceptance/twin-embed-judge.mjs
 scripts/ruflo-acceptance/twin-trace-hook.mjs scripts/ruflo-acceptance/mcp-probe.mjs scripts/ruflo-acceptance/fd-watch.mjs
-scripts/ruflo-acceptance/net-probe.mjs scripts/ruflo-acceptance/pin-bump-v1-plan.json
+scripts/ruflo-acceptance/net-probe.mjs scripts/ruflo-acceptance/pin-bump-v1-plan.json scripts/ruflo-acceptance/twin-contend.mjs
 scripts/ruflo-acceptance/twin-negative-plan.json scripts/ruflo-acceptance/twin-rehearse-plan.json
+scripts/ruflo-acceptance/twin-allowed-a-plan.json scripts/ruflo-acceptance/twin-allowed-b-plan.json
 scripts/ruflo-acceptance/expected-added-tools-3.84.0.txt scripts/lib/ruflo-bridge-verdict.mjs scripts/lib/is-main-module.mjs'
 readonly RUNNER_FILES="scripts/ruflo-twin.sh $TWIN_FILES scripts/tests/ruflo-twin-stub-rows.sh scripts/tests/ruflo-twin.test.ts
 scripts/tests/ruflo-twin-judges.test.ts"
@@ -55,12 +57,13 @@ for a in "$@"; do
   case "$a" in *skillsmith-ruflo-1* | *skillsmith-ruflo-data*) die 2 "argv names the live service or volume" ;; esac
 done
 ARGV="$*" && MODE=$1 && shift
-IMAGE='' CONTROL_IMAGE='' BACKUP='' BRIDGE='' PROFILE='' CONTROL_FLAG=''
+IMAGE='' CONTROL_IMAGE='' BACKUP='' BRIDGE='' PROFILE='' CONTROL_FLAG='' ALLOWED='' ARM=''
 unset1() { [ -z "$1" ] || die 2 "$2 given twice"; }
 while [ $# -gt 0 ]; do
   case "$1" in
     --control) unset1 "$CONTROL_FLAG" --control && CONTROL_FLAG=1 && shift && continue ;;
-    --image | --control-image | --backup | --bridge | --profile) [ $# -ge 2 ] && [ -n "$2" ] || die 2 "$1 needs a value" ;;
+    --allowed) unset1 "$ALLOWED" --allowed && ALLOWED=1 && shift && continue ;;
+    --image | --control-image | --backup | --bridge | --profile | --arm) [ $# -ge 2 ] && [ -n "$2" ] || die 2 "$1 needs a value" ;;
     *) die 2 "unknown argument: $1" ;;
   esac
   case "$1" in
@@ -69,6 +72,7 @@ while [ $# -gt 0 ]; do
     --backup) unset1 "$BACKUP" "$1" && BACKUP=$2 ;;
     --bridge) unset1 "$BRIDGE" "$1" && BRIDGE=$2 ;;
     --profile) unset1 "$PROFILE" "$1" && PROFILE=$2 ;;
+    --arm) unset1 "$ARM" "$1" && ARM=$2 ;;
   esac
   shift 2
 done
@@ -79,6 +83,7 @@ allow() { # the options this mode accepts; any other option given is a usage err
   case " $* " in *" bridge "*) ;; *) [ -z "$BRIDGE" ] || die 2 "--bridge not valid for $MODE" ;; esac
   case " $* " in *" profile "*) ;; *) [ -z "$PROFILE" ] || die 2 "--profile not valid for $MODE" ;; esac
   case " $* " in *" control "*) ;; *) [ -z "$CONTROL_FLAG" ] || die 2 "--control not valid for $MODE" ;; esac
+  case " $* " in *" allowed "*) ;; *) [ -z "$ALLOWED$ARM" ] || die 2 "--allowed/--arm not valid for $MODE" ;; esac
 }
 case "$MODE" in
   version | natives | offline) allow ;;
@@ -88,7 +93,8 @@ case "$MODE" in
     case "$BRIDGE" in on | off) ;; *) die 2 "embed needs --bridge on|off" ;; esac
     case "$PROFILE" in '') ;; r6) [ "$BRIDGE" = off ] || die 2 "--profile r6 needs --bridge off" ;; *) die 2 "unknown profile" ;; esac
     ;;
-  contend) allow control ;;
+  contend) allow control allowed
+    case "$ALLOWED:$ARM" in : | 1:sequential | 1:simultaneous) ;; *) die 2 "contend: --allowed needs --arm sequential|simultaneous, and --arm needs --allowed" ;; esac ;;
   rehearse) allow ctl backup && { [ -n "$BACKUP" ] || die 2 "rehearse needs --backup"; } ;;
   *) die 2 "unknown mode: $MODE" ;;
 esac
@@ -438,12 +444,11 @@ case "$MODE" in
     collect emb
     ;;
   contend)
-    EXPECTED='V-13'
-    cargs=(--target /srv/ruflo/.swarm/agentdb-memory.db.ruvector)
-    if [ -n "$CONTROL_FLAG" ]; then
-      EXPECTED='V-13-control'
-      cargs=(--target /srv/ruflo/ruvector.db --control)
-    fi
+    t=/srv/ruflo/.swarm/agentdb-memory.db.ruvector sfx=''
+    [ -z "$CONTROL_FLAG" ] || t=/srv/ruflo/ruvector.db sfx=-control
+    EXPECTED="V-13$sfx" cargs=(--target "$t")
+    [ -z "$ARM" ] || EXPECTED="V-13-allowed-$ARM$sfx $MROWS" cargs+=(--allowed --arm "$ARM")
+    [ -z "$CONTROL_FLAG" ] || cargs+=(--control)
     start_twin cont "$IMAGE"
     hx contend contend "${cargs[@]}"
     collect cont

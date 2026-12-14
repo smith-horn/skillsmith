@@ -13,7 +13,8 @@
 //   - every module URL resolved, via module.registerHooks;
 //   - every console.log/console.error call starting `[AgentDB]`, appended live to
 //     out/agentdb-<pid>.log. The registry filters these lines out of every stream at
-//     both served versions, so they are recorded at the call site (see below).
+//     both served versions, so they are recorded at the call site (see below), with
+//     each line's caller stack in out/agentdb-<pid>.stack (entries separated by a blank line).
 // The trace is rewritten synchronously on 'exit' and on SIGTERM/SIGINT/SIGHUP. Every
 // hook body is wrapped: a hook failure is counted in hookErrors, never thrown into
 // the process under test.
@@ -26,6 +27,7 @@ import { fileURLToPath } from 'node:url'
 const OUT_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), 'out')
 const OUT = path.join(OUT_DIR, `trace-${process.pid}.json`)
 const AGENTDB_LOG = path.join(OUT_DIR, `agentdb-${process.pid}.log`)
+const AGENTDB_STACK = path.join(OUT_DIR, `agentdb-${process.pid}.stack`)
 const MAX_MISSES = 200
 const MODEL_BASENAMES = new Set([
   'model.onnx',
@@ -149,6 +151,12 @@ for (const name of ['log', 'error']) {
         const first = String(args[0] ?? '')
         if (first.startsWith('[AgentDB]')) {
           fs.appendFileSync(AGENTDB_LOG, `${first.replace(/\n/g, ' ')}\n`)
+          // The caller's stack, beside the log (never in it, so V-13's log matching is unchanged).
+          const limit = Error.stackTraceLimit
+          Error.stackTraceLimit = 40
+          const stack = new Error().stack.split('\n').slice(2).join('\n')
+          Error.stackTraceLimit = limit
+          fs.appendFileSync(AGENTDB_STACK, `${first.replace(/\n/g, ' ')}\n${stack}\n\n`)
           trace.agentdbLines.push({ stream: name, line: first, atMs: Date.now() - t0 })
         }
       } catch {

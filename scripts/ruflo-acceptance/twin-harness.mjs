@@ -6,7 +6,7 @@
 //   xdg --phase before|after | compare | rehearse | store --phase before|after
 //   embed --bridge on|off [--profile r6] --root <dir> --digest <name>=<hex> x4
 //   offline --session-packets N --control-packets N | natives
-//   contend --target <path> [--control]   (A/B under the trace hook, fd-watch, redb)
+//   contend --target <path> [--allowed --arm sequential|simultaneous] [--control]   (twin-contend.mjs)
 import { spawn, spawnSync } from 'node:child_process'
 import fs from 'node:fs'
 import { createRequire } from 'node:module'
@@ -14,6 +14,7 @@ import path from 'node:path'
 import { pathToFileURL } from 'node:url'
 
 import { cmdEmbed } from './twin-embed-judge.mjs'
+import { cmdContend } from './twin-contend.mjs'
 import {
   CLI,
   CLI_PKG,
@@ -23,14 +24,12 @@ import {
   cmdOffline,
   cmdRehearse,
   cmdXdg,
-  contendVerdict,
   emit,
   setRoots,
   finish,
   readJson,
   resolved,
   sha256,
-  sleep,
   usage,
   verdict,
   waitFor,
@@ -285,149 +284,6 @@ async function cmdRvfChild() {
   process.exit(0)
 }
 
-async function cmdContend(o) {
-  if (!o.target) usage('contend needs --target')
-  const row = o.control ? 'V-13-control' : 'V-13'
-  const f = (n) => path.join(OUT, `contend-${n}`)
-  const pid = (t) =>
-    fs.existsSync(f(`${t}.pid`)) ? fs.readFileSync(f(`${t}.pid`), 'utf8').trim() : null
-  // The backend line never reaches a stream (the registry filters it); the trace hook
-  // records it at the call site into agentdb-<pid>.log (sh `exec` keeps the pid).
-  const agentdbLog = (t) => {
-    const file = pid(t) && path.join(OUT, `agentdb-${pid(t)}.log`)
-    return file && fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : ''
-  }
-  const start = (tag) => {
-    const c = spawn(
-      'node',
-      [
-        '/twin/mcp-probe.mjs',
-        '--out',
-        f(`${tag}.json`),
-        '--plan',
-        '/twin/twin-rehearse-plan.json',
-        '--hold-file',
-        f(`${tag}.hold`),
-        '--hold-ms',
-        '300000',
-        '--',
-        'sh',
-        '-c',
-        'echo $$ > "$1"; exec node "$3" mcp start 2>"$2"',
-        'sh',
-        f(`${tag}.pid`),
-        f(`${tag}.stderr`),
-        CLI,
-      ],
-      {
-        stdio: 'ignore',
-        env: { ...process.env, NODE_OPTIONS: '--import=/twin/twin-trace-hook.mjs' },
-      }
-    )
-    const s = {
-      exited: false,
-      line: () =>
-        agentdbLog(tag)
-          .split('\n')
-          .find((l) => /^\[AgentDB\] Using .* backend/.test(l)) ?? null,
-    }
-    c.on('exit', () => (s.exited = true))
-    return s
-  }
-  const watch = (n) => {
-    const stop = f(`fdwatch-${n}.stop`)
-    const c = spawn(
-      'node',
-      [
-        '/twin/fd-watch.mjs',
-        '--target',
-        o.target,
-        '--out',
-        f(`fdwatch-${n}.json`),
-        '--stop-file',
-        stop,
-        '--interval-ms',
-        '2',
-        '--max-ms',
-        '600000',
-      ],
-      { stdio: 'ignore' }
-    )
-    const done = new Promise((r) => c.on('exit', r))
-    return async () => {
-      fs.writeFileSync(stop, '')
-      await done
-      return readJson(f(`fdwatch-${n}.json`))?.observations ?? null
-    }
-  }
-  const A = start('A')
-  const aReady = await waitFor(() => (fs.existsSync(f('A.hold')) && A.line()) || A.exited, 240000)
-  if (!aReady || A.exited) {
-    fs.writeFileSync(f('A.hold.go'), '')
-    verdict(
-      row,
-      'INVALID',
-      `A never held the session with a backend line (exited ${A.exited}); rerun`
-    )
-    finish('contend', { target: o.target, lineA: A.line(), agentdbLogA: agentdbLog('A') })
-  }
-  const w1 = watch(1)
-  await sleep(500)
-  const o1 = await w1()
-  const w2 = watch(2)
-  const B = start('B')
-  const bLineSeen = await waitFor(() => B.line() || B.exited, 240000)
-  const w3 = watch(3)
-  await sleep(500)
-  const o3 = await w3()
-  await waitFor(() => fs.existsSync(f('B.hold')) || B.exited, 240000)
-  fs.writeFileSync(f('B.hold.go'), '')
-  await waitFor(() => B.exited, 60000)
-  const o2 = await w2()
-  fs.writeFileSync(f('A.hold.go'), '')
-  await waitFor(() => A.exited, 60000)
-  const [pa, pb] = [pid('A'), pid('B')]
-  const sleepPids = cliPidsBy((cmd) => cmd[0] === 'sleep' || cmd.includes('infinity'))
-  const holds = (obs, p) => (obs ?? []).some((x) => x.pid === p && x.path === o.target)
-  const all = [...(o1 ?? []), ...(o2 ?? []), ...(o3 ?? [])]
-  let magic = null
-  try {
-    const fd = fs.openSync(o.target, 'r')
-    const b = Buffer.alloc(16)
-    fs.readSync(fd, b, 0, 16, 0)
-    fs.closeSync(fd)
-    magic = b.toString('hex')
-  } catch {
-    magic = null
-  }
-  const data = {
-    target: o.target,
-    aReady: Boolean(aReady),
-    bLineSeen: Boolean(bLineSeen),
-    pids: { A: pa, B: pb, negative: ['1', ...sleepPids] },
-    lines: { A: A.line(), B: B.line() },
-    agentdbLogs: { A: agentdbLog('A'), B: agentdbLog('B') },
-    aBeforeB: holds(o1, pa),
-    aAfterBLine: holds(o3, pa),
-    bOpened: holds(o2, pb) || holds(o3, pb),
-    negativeHeld: all.filter((x) => x.pid === '1' || sleepPids.includes(x.pid)),
-    magic,
-    redb: magic ? Buffer.from(magic, 'hex').subarray(0, 4).toString('latin1') === 'redb' : false,
-  }
-  const v = contendVerdict(data, Boolean(o.control))
-  verdict(row, v.status, v.reason)
-  finish('contend', { ...data, observations: { w1: o1, w2: o2, w3: o3 } })
-}
-function cliPidsBy(pred) {
-  return fs.readdirSync('/proc').filter((p) => {
-    try {
-      return /^\d+$/.test(p) && pred(fs.readFileSync(`/proc/${p}/cmdline`, 'utf8').split('\0'))
-    } catch {
-      return false
-    }
-  })
-}
-
 function cmdStore(o) {
   if (!['before', 'after'].includes(o.phase)) usage('store needs --phase before|after')
   const scratch = path.join(OUT, `store-${o.phase}`)
@@ -475,7 +331,7 @@ const [sub, ...rest] = process.argv.slice(2)
 const o = { digest: [] }
 for (let i = 0; i < rest.length; i += 1) {
   const k = rest[i]
-  if (k === '--control') o.control = true
+  if (k === '--control' || k === '--allowed') o[k.slice(2)] = true
   else if (k === '--digest') o.digest.push(rest[(i += 1)])
   else if (/^--[a-z-]+$/.test(k) && i + 1 < rest.length) o[k.slice(2)] = rest[(i += 1)]
   else usage(`unknown argument ${k}`)

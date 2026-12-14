@@ -20,7 +20,8 @@
 //
 // Usage:
 //   node mcp-probe.mjs --out <evidence.json> --plan <plan.json> \
-//        [--canaries N] [--timeout-ms N] [--] <server-cmd> [server args...]
+//        [--canaries N] [--timeout-ms N] [--hold-file F [--hold-ms N]] [--start-file F] \
+//        [--] <server-cmd> [server args...]
 //
 // The server command defaults to scripts/mcp-ruflo-launcher.sh in this
 // checkout. A mutant run passes `docker run ...` instead; nothing else changes.
@@ -45,6 +46,7 @@ function parseArgs(argv) {
     publishedMutant: null,
     holdFile: null,
     holdMs: 120000,
+    startFile: null,
   }
   let i = 0
   for (; i < argv.length; i += 1) {
@@ -69,6 +71,9 @@ function parseArgs(argv) {
     // after the session ends can only ever see a checkpointed main file.
     else if (a === '--hold-file') o.holdFile = argv[(i += 1)]
     else if (a === '--hold-ms') o.holdMs = Number(argv[(i += 1)])
+    // Gates the PLAN (not the handshake) on a file the driver creates, so two sessions can
+    // be released together; <out>.waiting tells the driver this session is up.
+    else if (a === '--start-file') o.startFile = argv[(i += 1)]
     else throw new Error(`unknown argument: ${a}`)
   }
   if (o.server.length === 0) o.server = [DEFAULT_SERVER]
@@ -188,6 +193,14 @@ async function main() {
     ev.responses.push({ id: 1, method: 'initialize', message: init })
     if (init.error) sawJsonRpcError = true
     send({ jsonrpc: '2.0', method: 'notifications/initialized', params: {} })
+    if (opt.startFile) {
+      writeFileSync(`${opt.out}.waiting`, '')
+      const t0 = Date.now()
+      while (!existsSync(opt.startFile) && Date.now() - t0 < opt.holdMs)
+        // eslint-disable-next-line no-await-in-loop
+        await new Promise((r) => setTimeout(r, 5))
+      ev.startGateMs = Date.now() - t0
+    }
 
     // Blinding boundary: nothing below this line existed before the server ran.
     if (opt.published) {

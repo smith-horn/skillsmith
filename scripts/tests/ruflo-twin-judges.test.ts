@@ -26,6 +26,7 @@ const COPIED = [
   'twin-judges.mjs',
   'twin-embed-judge.mjs',
   'twin-trace-hook.mjs',
+  'twin-contend.mjs',
 ]
 let TWIN = ''
 let n = 0
@@ -454,11 +455,10 @@ describe('offline: V-12', () => {
   })
 })
 
-describe('contendVerdict: V-13', () => {
-  const CLEAN = [
-    '[AgentDB] Using RuVector backend (native)',
-    '[AgentDB] Initialized with better-sqlite3 + ruvector vector backend',
-  ].join('\n')
+describe('contendVerdict: V-13 allowlist', () => {
+  const USING = '[AgentDB] Using RuVector backend (native)'
+  const INIT = '[AgentDB] Initialized with better-sqlite3 + ruvector vector backend'
+  const CLEAN = [USING, INIT].join('\n')
   const pass = {
     agentdbLogs: { A: CLEAN, B: CLEAN },
     aBeforeB: true,
@@ -471,46 +471,122 @@ describe('contendVerdict: V-13', () => {
   // The real process-B logs (runs 20261213T231657Z-3194d6c3 and 20261213T231704Z-e4dbdde6),
   // with each run's own observations: a first-line reading called the 3.84.0 one PASS.
   const B_3840 = [
-    '[AgentDB] Using RuVector backend (native)',
+    USING,
     '[AgentDB] RuVector initialization failed, trying RVF backend',
     '[AgentDB] Reason: RuVector initialization failed. Please install: npm install ruvector',
     '[AgentDB] Falling back to sql.js RVF backend',
     '[AgentDB] Using sql.js RVF backend (built-in fallback)',
-    '[AgentDB] Using RuVector backend (native)',
-    '[AgentDB] Initialized with better-sqlite3 + ruvector vector backend',
+    USING,
+    INIT,
   ].join('\n')
   const B_3561 = [
-    '[AgentDB] Using RuVector backend (native)',
+    USING,
     '[AgentDB] RuVector initialization failed, trying RVF backend',
     '[AgentDB] Reason: RuVector initialization failed. Please install: npm install ruvector',
     '[AgentDB] Using RVF backend (N-API fallback)',
     '[AgentDB] Initialized with better-sqlite3 + rvf vector backend',
   ].join('\n')
-  const judgeV13 = async () =>
+  // Every non-approved wording agentdb's factory prints (3.10.1 factory.js:169-241).
+  const WORDINGS = [
+    '[AgentDB] Using RVF backend (N-API native)',
+    '[AgentDB] Using RVF backend (WASM)',
+    '[AgentDB] Using RVF backend (N-API fallback)',
+    '[AgentDB] Using RVF backend (WASM fallback)',
+    '[AgentDB] Using sql.js RVF backend (built-in)',
+    '[AgentDB] Using sql.js RVF backend (built-in fallback)',
+    '[AgentDB] Falling back to sql.js RVF backend',
+    '[AgentDB] Using HNSWLib backend (fallback)',
+    '[AgentDB] Falling back to HNSWLib',
+    '[AgentDB] RuVector initialization failed, trying RVF backend',
+    '[AgentDB] Using RuVector backend (WASM)',
+  ]
+  const judge = async () =>
     (await import(pathToFileURL(path.join(TWIN, 'twin-judges.mjs')).href)).contendVerdict
-  it('FAIL on the real logs: a later RuVector init does not undo a fallback, control included', async () => {
-    const contendVerdict = await judgeV13()
-    const cand = { ...pass, agentdbLogs: { A: CLEAN, B: B_3840 } }
-    expect(contendVerdict(cand, false).status).toBe('FAIL')
-    // The control's B never held the shared path: the fallback FAIL still wins.
-    const ctl = { ...pass, agentdbLogs: { A: CLEAN, B: B_3561 }, bOpened: false }
-    expect(contendVerdict(ctl, true).status).toBe('FAIL')
+  it('PASS on a clean pair, candidate and control', async () => {
+    const v = await judge()
+    expect(v(pass, false).status).toBe('PASS')
+    expect(v(pass, true).status).toBe('PASS')
   })
-  it('PASS on a clean pair; INVALID without the known-positive or known-negative', async () => {
-    const contendVerdict = await judgeV13()
-    expect(contendVerdict(pass, false).status).toBe('PASS')
-    expect(contendVerdict(pass, true).status).toBe('PASS')
-    expect(contendVerdict({ ...pass, aBeforeB: false }, false).status).toBe('INVALID')
-    expect(contendVerdict({ ...pass, negativeHeld: undefined }, false).status).toBe('INVALID')
+  it('FAIL on the real logs: a later RuVector init does not undo a fallback', async () => {
+    const v = await judge()
+    expect(v({ ...pass, agentdbLogs: { A: CLEAN, B: B_3840 } }, false).status).toBe('FAIL')
+    expect(v({ ...pass, agentdbLogs: { A: CLEAN, B: B_3561 } }, true).status).toBe('FAIL')
   })
-  it('INVALID when either backend line is missing, or contention was not established', async () => {
-    const contendVerdict = await judgeV13()
-    const noA = { ...pass, agentdbLogs: { A: '', B: CLEAN } }
-    const noB = { ...pass, agentdbLogs: { A: CLEAN, B: '' } }
-    expect(contendVerdict(noA, false).status).toBe('INVALID')
-    expect(contendVerdict(noB, false).status).toBe('INVALID')
-    expect(contendVerdict({ ...pass, aAfterBLine: false }, false).status).toBe('INVALID')
-    expect(contendVerdict({ ...pass, bOpened: false }, false).status).toBe('INVALID')
+  it.each(WORDINGS)('FAIL on a single non-approved line on process A: %s', async (line) => {
+    const v = await judge()
+    expect(v({ ...pass, agentdbLogs: { A: line, B: CLEAN } }, false).status).toBe('FAIL')
+  })
+  it('INVALID on a truncated log, an empty log and absent logs', async () => {
+    const v = await judge()
+    expect(v({ ...pass, agentdbLogs: { A: USING, B: CLEAN } }, false).status).toBe('INVALID')
+    expect(v({ ...pass, agentdbLogs: { A: CLEAN, B: '' } }, false).status).toBe('INVALID')
+    expect(v({ ...pass, agentdbLogs: undefined }, false).status).toBe('INVALID')
+  })
+  it('orders the allowlist FAIL before the preconditions (each case one setting from PASS)', async () => {
+    const v = await judge()
+    expect(v({ ...pass, agentdbLogs: { A: CLEAN, B: B_3561 } }, true).status).toBe('FAIL')
+    expect(v({ ...pass, bOpened: false }, true).status).toBe('INVALID')
+  })
+  it('INVALID when contention was not established', async () => {
+    const v = await judge()
+    expect(v({ ...pass, aBeforeB: false }, false).status).toBe('INVALID')
+    expect(v({ ...pass, negativeHeld: undefined }, false).status).toBe('INVALID')
+    expect(v({ ...pass, aAfterBLine: false }, false).status).toBe('INVALID')
+  })
+  it('FAIL when the shared file is not redb afterwards, control included', async () => {
+    const v = await judge()
+    const notRedb = { ...pass, magic: '53514c69746520666f726d6174203300', redb: false }
+    expect(v(notRedb, true).status).toBe('FAIL')
+    expect(v(notRedb, false).status).toBe('FAIL')
+  })
+})
+
+// The D-10 measurement (twin-contend.mjs): its grammar refusals and two pure instruments.
+describe('contend --allowed: grammar and instruments', () => {
+  const contend = (...args: string[]) =>
+    spawnSync(process.execPath, [path.join(TWIN, 'twin-harness.mjs'), 'contend', ...args], {
+      encoding: 'utf8',
+    })
+  it('refuses --arm without --allowed, --allowed without --arm, and an unknown arm (exit 2)', () => {
+    for (const [args, why] of [
+      [['--target', '/x', '--arm', 'sequential'], '--arm needs --allowed'],
+      [['--target', '/x', '--allowed'], '--allowed needs --arm'],
+      [['--target', '/x', '--allowed', '--arm', 'both'], '--allowed needs --arm'],
+    ] as const) {
+      const r = contend(...args)
+      expect([r.status, r.stderr.includes(why)], r.stderr).toEqual([2, true])
+    }
+  })
+  const mod = async () => await import(pathToFileURL(path.join(TWIN, 'twin-contend.mjs')).href)
+  it('snapshot: a no-writer pair matches; a write changes the hash and size; absent is absent', async () => {
+    const { snapshot } = await mod()
+    const d = dirs()
+    const p = path.join(d.srv, 'target')
+    fs.writeFileSync(p, 'redb')
+    const [a, b] = [snapshot(p), snapshot(p)]
+    expect(a).toEqual(b)
+    fs.appendFileSync(p, 'x')
+    const c = snapshot(p)
+    expect([c.sha256 !== a.sha256, c.size, c.ino]).toEqual([true, 5, a.ino])
+    expect(snapshot(path.join(d.srv, 'nope'))).toEqual({ exists: false })
+  })
+  it('inventory: every file with its size, inode and first 16 bytes, leftovers included', async () => {
+    const { inventory } = await mod()
+    const d = dirs()
+    fs.writeFileSync(path.join(d.srv, 'agentdb.rvf'), 'SFVR0123456789abcdefXYZ')
+    fs.writeFileSync(path.join(d.srv, '.swarm', 'agentdb-memory.db.ruvector.tmp'), '')
+    fs.writeFileSync(path.join(d.srv, '.swarm', 'agentdb-memory.db.ruvector.agentdb.lock'), '1')
+    const inv = await inventory(d.srv)
+    const byName = Object.fromEntries(
+      inv.files.map((x: { path: string }) => [path.relative(d.srv, x.path), x])
+    )
+    expect(Object.keys(byName).sort()).toEqual([
+      '.swarm/agentdb-memory.db.ruvector.agentdb.lock',
+      '.swarm/agentdb-memory.db.ruvector.tmp',
+      'agentdb.rvf',
+    ])
+    expect(byName['agentdb.rvf'].head).toBe(Buffer.from('SFVR0123456789ab').toString('hex'))
+    expect([byName['agentdb.rvf'].size, inv.errors]).toEqual([23, []])
   })
 })
 
@@ -544,6 +620,19 @@ describe('twin-trace-hook: [AgentDB] recorder and model-lookup misses', () => {
     // The filter still filters; after the restore the line prints (positive pair).
     expect(r.stderr.includes('Using RuVector')).toBe(false)
     expect(r.stderr.includes('Using RVF backend')).toBe(true)
+  })
+  it('writes each [AgentDB] line with its caller stack beside the log, never into it', () => {
+    const { r, lines } = runHook(
+      `${PID} function namedCaller() { console.error('[AgentDB] Using RuVector backend (native)') }` +
+        ' namedCaller(); console.error("not an agentdb line")'
+    )
+    const pid = r.stdout.split('\n')[0]
+    const stack = fs.readFileSync(path.join(TWIN, 'out', `agentdb-${pid}.stack`), 'utf8')
+    const entries = stack.split('\n\n').filter(Boolean)
+    expect(lines).toEqual(['[AgentDB] Using RuVector backend (native)'])
+    expect(entries).toHaveLength(1)
+    expect(entries[0].split('\n')[0]).toBe('[AgentDB] Using RuVector backend (native)')
+    expect(entries[0]).toMatch(/at namedCaller /)
   })
   it('records a line under a console.log filter (3.56.1 shape) and leaves stdout clean', () => {
     const { r, lines } = runHook(

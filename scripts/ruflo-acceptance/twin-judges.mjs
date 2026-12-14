@@ -360,51 +360,54 @@ export function cmdRehearse() {
   finish('rehearse', { before, after, swarmBefore: sb?.swarm, swarmAfter: sa?.swarm })
 }
 
-// A persistent fallback selection anywhere in a process's [AgentDB] log. agentdb 3.10.1
-// hands every backend in its auto chain the same `${dbPath}.ruvector` storage path
-// (core/AgentDB.js:49-53); the log never names the path, so any such line fails closed.
-export const PERSISTENT_FALLBACK_RE =
-  /^\[AgentDB\] (Using RVF backend|Falling back to sql\.js RVF backend|Using sql\.js RVF backend)/
+// V-13 allowlist (plan § Verification "V-13 criteria"). agentdb 3.10.1 hands every backend
+// in its auto chain the same `${dbPath}.ruvector` path (core/AgentDB.js:49-53), and the log
+// never names a path, so only the clean RuVector pair is accepted. Both versions print these
+// two lines verbatim (3.10.1 core/AgentDB.js:62 and factory.js:193 via console.error;
+// 3.0.0-alpha.20 core/AgentDB.js:59 and factory.js:193 via console.log).
+export const V13_APPROVED = [
+  '[AgentDB] Using RuVector backend (native)',
+  '[AgentDB] Initialized with better-sqlite3 + ruvector vector backend',
+]
+// Fail closed: any [AgentDB] line touching a backend, fallback, failure, retry or init.
+export const V13_RELEVANT_RE =
+  /backend|fall(ing)? ?back|fail|trying|retry|initiali[sz]|reason|not available|wasm|sql\.js|rvf|hnsw/i
 const logLines = (log) =>
   String(log ?? '')
     .split('\n')
     .filter(Boolean)
 
-// V-13 from the recorded observations (twin-harness.mjs cmdContend gathers them). Each
-// process is judged on its WHOLE [AgentDB] log, not its first line: a process can select a
-// fallback and later initialize RuVector (measured, 3.84.0 process B). A persistent fallback
-// in either process is FAIL, for the candidate and the 3.56.1 control alike, and is checked
-// before the preconditions so an unmet precondition cannot hide it. Unmet preconditions are
-// otherwise INVALID (contention not established: rerun); a missing or non-redb file is FAIL
-// on the candidate only.
-export function contendVerdict(d, control) {
+// V-13 from the recorded observations (twin-contend.mjs gathers them). Order: a non-approved
+// line in either process is FAIL first; then each process's last relevant line must be the
+// approved init line (else INVALID, log incomplete); then the contention preconditions are
+// INVALID when unmet; then the shared file must be redb, for the candidate and the control.
+export function contendVerdict(d) {
   const logs = { A: logLines(d.agentdbLogs?.A), B: logLines(d.agentdbLogs?.B) }
+  const relevant = (p) => logs[p].filter((l) => V13_RELEVANT_RE.test(l))
   for (const p of ['A', 'B']) {
-    const hit = logs[p].find((l) => PERSISTENT_FALLBACK_RE.test(l))
-    if (hit)
-      return {
-        status: 'FAIL',
-        reason: `process ${p} selected a persistent fallback: "${hit}" (the log does not name its storage path; failing closed)`,
-      }
+    const hit = relevant(p).find((l) => !V13_APPROVED.includes(l))
+    if (hit) return { status: 'FAIL', reason: `process ${p} printed a non-approved line: "${hit}"` }
   }
-  const backend = (p) => logs[p].some((l) => /^\[AgentDB\] Using .* backend/.test(l))
-  const pre =
-    !backend('A') || !backend('B')
-      ? 'a backend line is missing from an [AgentDB] log'
-      : !d.aBeforeB
-        ? 'known-positive failed: A not seen holding the file before B'
-        : d.negativeHeld?.length !== 0
-          ? 'known-negative failed: the twin PID 1/sleep held the file (or was not checked)'
-          : !d.aAfterBLine
-            ? 'A not seen holding the file after B printed its backend line'
-            : !d.bOpened
-              ? 'B never seen holding the shared path'
-              : null
+  for (const p of ['A', 'B'])
+    if (relevant(p).at(-1) !== V13_APPROVED[1] || relevant(p)[0] !== V13_APPROVED[0])
+      return {
+        status: 'INVALID',
+        reason: `process ${p} log incomplete: not a Using…Initialized pair; rerun`,
+      }
+  const pre = !d.aBeforeB
+    ? 'known-positive failed: A not seen holding the file before B'
+    : d.negativeHeld?.length !== 0
+      ? 'known-negative failed: the twin PID 1/sleep held the file (or was not checked)'
+      : !d.aAfterBLine
+        ? 'A not seen holding the file after B printed its backend line'
+        : !d.bOpened
+          ? 'B never seen holding the shared path'
+          : null
   if (pre) return { status: 'INVALID', reason: `${pre}; rerun` }
-  if (!control && (!d.magic || !d.redb))
+  if (!d.magic || !d.redb)
     return { status: 'FAIL', reason: `file present ${Boolean(d.magic)}; redb ${d.redb}` }
   return {
     status: 'PASS',
-    reason: `A [${logs.A.join(' / ')}] | B [${logs.B.join(' / ')}]; both held the file; redb ${d.redb}`,
+    reason: `A [${logs.A.join(' / ')}] | B [${logs.B.join(' / ')}]; both held the file; redb`,
   }
 }

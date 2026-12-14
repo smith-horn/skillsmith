@@ -104,7 +104,16 @@ function sweep() {
       } catch {
         /* exited */
       }
+      // The descriptor's open flags (octal, as /proc/<pid>/fdinfo/<fd> prints them).
+      let flags = null
+      try {
+        flags =
+          /^flags:\s*(\S+)/m.exec(fs.readFileSync(`/proc/${pid}/fdinfo/${fd}`, 'utf8'))?.[1] ?? null
+      } catch {
+        /* the descriptor closed */
+      }
       observations.push({
+        flags,
         atMs: Date.now() - t0,
         pid,
         fd,

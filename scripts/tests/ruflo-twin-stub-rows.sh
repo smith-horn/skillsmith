@@ -24,6 +24,8 @@ CAND="sha256:$(printf '%064d' 0 | tr 0 c)"
 CTL="sha256:$(printf '%064d' 0 | tr 0 b)"
 NETSHOOT=nicolaka/netshoot@sha256:7f08c4aff13ff61a35d30e30c5c1ea8396eac6ab4ce19fd02d5a4b3b5d0d09a2
 LIVE_LINE='readonly DOCKER_BIN=/usr/local/bin/docker'
+# The D-10 measurement rows (COLLECTED), pinned here independently of the runner's own list.
+MROWS='V-13m-seed V-13m-snapshot-control V-13m-snapshots V-13m-fdflags V-13m-inventory V-13m-stacks'
 export DOCKER_HOST=tcp://127.0.0.1:9 NODE_OPTIONS=--require=/nonexistent-preload.js DOCKER_API_VERSION=1.0 \
   DOCKER_DEFAULT_PLATFORM=linux/s390x
 
@@ -160,7 +162,10 @@ fresh() { # reset stub state and outputs; default fixtures: every row PASS
   printf 'VERDICT V-3-census PASS x\nVERDICT V-3-imports PASS x\nCOLLECTED V-3-rvf line\n' >"$S/h.natives"
   printf 'VERDICT V-12 PASS x\nCOLLECTED V-12-modules n\n' >"$S/h.offline"
   printf 'VERDICT V-2b-negative PASS x\nVERDICT V-2b-a PASS x\nVERDICT V-2b-b PASS x\nVERDICT R-6 PASS x\n' >"$S/h.embed"
-  printf 'VERDICT V-13 PASS x\nVERDICT V-13-control PASS x\n' >"$S/h.contend"
+  local arm mrow
+  { printf 'VERDICT V-13 PASS x\nVERDICT V-13-control PASS x\n'
+    for arm in sequential simultaneous; do printf 'VERDICT V-13-allowed-%s PASS x\nVERDICT V-13-allowed-%s-control PASS x\n' "$arm" "$arm"; done
+    for mrow in $MROWS; do printf 'COLLECTED %s n\n' "$mrow"; done; } >"$S/h.contend"
   printf 'VERDICT 5c PASS x\nVERDICT V-11-gen PASS x\nVERDICT V-11a PASS x\nVERDICT V-11b PASS x\nCOLLECTED V-11c n\n' >"$S/h.rehearse"
   printf '%s\n' 'drwxr-xr-x root/root 0 2026-11-17 03:29 ./' 'drwxr-xr-x root/root 0 2026-11-17 03:29 ./.swarm/' \
     '-rw-r--r-- root/root 4096 2026-11-17 03:29 ./.swarm/memory.db' >"$S/tarlist"
@@ -226,6 +231,19 @@ expected_calls() { # mode-words
       x_twin cand "$CAND" "$TC" && x_twin ctl "$CTL" "$TC" ;;
   esac
 }
+contend_exec() { # mode-words -> the one harness exec a contend variant makes
+  local t=/srv/ruflo/.swarm/agentdb-memory.db.ruvector extra=''
+  case " $* " in *" --control "*) t=/srv/ruflo/ruvector.db ;; esac
+  case " $* " in *" --arm sequential "*) extra=' --allowed --arm sequential' ;; *" --arm simultaneous "*) extra=' --allowed --arm simultaneous' ;; esac
+  case " $* " in *" --control "*) extra="$extra --control" ;; esac
+  echo "exec CID node /twin/twin-harness.mjs contend --target $t$extra"
+}
+contend_rows() { # mode-words -> the SUMMARY row names, in order
+  local s='' a=''
+  case " $* " in *" --control "*) s=-control ;; esac
+  case " $* " in *" --arm sequential "*) a=sequential ;; *" --arm simultaneous "*) a=simultaneous ;; esac
+  if [ -n "$a" ]; then echo "V-13-allowed-$a$s $MROWS "; else echo "V-13$s "; fi
+}
 actual_calls() {
   local runid
   runid=$(sed -n 's/^A app\.skillsmith\.ruflo-twin=//p' "$CO/state/log" | head -n 1)
@@ -249,6 +267,7 @@ env_positive() { # every stub call left an env file, and each shows the runner's
 # twin-embed-judge.mjs): one line per twin listing the basenames docker cp'd to /twin/<name>.
 COPY_SET=$(printf '%s\n' twin-harness.mjs twin-judges.mjs twin-embed-judge.mjs twin-trace-hook.mjs mcp-probe.mjs \
   fd-watch.mjs net-probe.mjs pin-bump-v1-plan.json twin-negative-plan.json twin-rehearse-plan.json \
+  twin-contend.mjs twin-allowed-a-plan.json twin-allowed-b-plan.json \
   expected-added-tools-3.84.0.txt ruflo-bridge-verdict.mjs is-main-module.mjs | LC_ALL=C sort | tr '\n' ' ')
 copy_sets() {
   calls_of '^cp$' | awk '$3 ~ /:\/twin\/[^\/]+$/ { split($3, p, ":/twin/"); print p[1], p[2] }' | LC_ALL=C sort |
@@ -265,11 +284,19 @@ G="--image $CAND"
 for args in "" "bogus $G" "probe" "version --image sha256:ABC" "version --image ${CAND}0" "version $G --image $CAND" \
   "probe $G" "probe $G --control-image nope" "natives $G --control" "embed $G" "embed $G --bridge maybe" \
   "embed $G --bridge on --profile r6" "embed $G --bridge off --profile r7" "contend $G extra" "rehearse $G --control-image $CTL" \
+  "contend $G --arm sequential" "contend $G --allowed" "contend $G --allowed --arm both" "contend $G --allowed --arm" \
+  "contend $G --allowed --allowed --arm sequential" "contend $G --allowed --arm sequential --arm simultaneous" \
+  "natives $G --allowed" "probe $G --control-image $CTL --arm sequential" \
   "rehearse $G --control-image $CTL --backup $CO/sh/backups/missing.tgz" "rehearse $G --control-image $CTL --backup /etc/hosts" \
   "version $G --bridge on" "version $G skillsmith-ruflo-1" "rehearse $G --control-image $CTL --backup skillsmith-ruflo-data.tgz"; do
   fresh && run $args
   want_rc "grammar [$args]" 2
   row "grammar-zero-calls [$args]" "$([ "$(calls)" = 0 ] && echo 0 || echo 1)" "$(calls) stub calls"
+done
+# The two contend refusals, each for its own stated reason.
+for args in "contend $G --arm sequential" "contend $G --allowed"; do
+  fresh && run $args
+  row "contend-pair-reason [$args]" "$(yes0 err_has 'contend: --allowed needs --arm sequential|simultaneous, and --arm needs --allowed')" "stderr: $(tr '\n' ' ' <"$CO/err.txt" | cut -c1-200)"
 done
 mkdir -p "$TMP/outside" && echo a >"$TMP/outside/x.tgz" && ln -s "$ARCH" "$CO/sh/backups/link.tgz"
 echo a >"$CO/sh/backups/a:b.tgz" && echo a >"$CO/sh/backups/a,b.tgz"
@@ -299,9 +326,11 @@ row version-contend-reason "$(yes0 err_has 'expected 3.56.1')" "reason"
 
 # ---- every mode: exit 0, exact argv, confinement, outputs once, env scrubbed, cleanup --
 for m in "version" "probe --control-image $CTL" "natives" "offline" "embed --bridge on" "embed --bridge off" \
-  "embed --bridge off --profile r6" "contend" "contend --control" "rehearse --control-image $CTL --backup $ARCH"; do
+  "embed --bridge off --profile r6" "contend" "contend --control" "contend --allowed --arm sequential" \
+  "contend --allowed --arm simultaneous" "contend --allowed --arm sequential --control" \
+  "contend --allowed --arm simultaneous --control" "rehearse --control-image $CTL --backup $ARCH"; do
   fresh
-  [ "$m" = "contend --control" ] && echo 3.56.1 >"$CO/state/version.${CAND#sha256:}"
+  case "$m" in contend*--control) echo 3.56.1 >"$CO/state/version.${CAND#sha256:}" ;; esac
   run ${m%% *} $G ${m#"${m%% *}"}
   want_rc "mode [$m]" 0
   v=$(argv_violations "${m%% *}")
@@ -319,6 +348,12 @@ for m in "version" "probe --control-image $CTL" "natives" "offline" "embed --bri
   issued=$(sort "$CO/state/issued" 2>/dev/null)
   row "cleanup-exact [$m]" "$([ "$removed" = "$issued" ] && echo 0 || echo 1)" "rm -f set differs from issued IDs"
   row "summary [$m]" "$([ -n "$(summary)" ] && [ -z "$(summary | grep -Ev ' PASS |^COLLECTED ')" ] && echo 0 || echo 1)" "$(summary)"
+  case "$m" in contend*) # the harness argv per variant, and exactly the rows that variant expects
+    want=$(contend_exec $m) && got=$(calls_of '^exec$' | grep ' /twin/twin-harness.mjs ' | sed 's/^exec [0-9a-f]\{64\} /exec CID /')
+    row "harness-argv-exact [$m]" "$([ "$want" = "$got" ] && echo 0 || echo 1)" "want [$want] got [$got]"
+    want=$(contend_rows $m) && got=$(summary | awk '{ print $2 }' | tr '\n' ' ')
+    row "contend-rows [$m]" "$([ "$want" = "$got" ] && echo 0 || echo 1)" "want [$want] got [$got]" ;;
+  esac
 done
 # Each COLLECTED-allowed row, in its own fresh run: accepted as COLLECTED, and the run exits 0.
 for c in "V-3-rvf|natives $G" "V-12-modules|offline $G" "V-11c|rehearse $G --control-image $CTL --backup $ARCH"; do
