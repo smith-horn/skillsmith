@@ -184,6 +184,24 @@ jobs:
           fi
           # Collect files into a bash array, then call scan-diff.
           mapfile -t FILES <<< "$CODE_FILES"
+          # SMI-7346: this job holds no git-crypt key. scan-diff.sh's Pattern 4
+          # greps supabase/functions (encrypted) for tables named in .sql input,
+          # so only website source may reach it. Anything else fails here rather
+          # than letting the scan read ciphertext and pass quietly.
+          for f in "${FILES[@]}"; do
+            case "$f" in
+              '') ;;
+              *..*)
+                echo "::error::scan-diff input '$f' contains '..'; refusing it (SMI-7346)."
+                exit 1
+                ;;
+              packages/website/src/*.ts | packages/website/src/*.tsx | packages/website/src/*.astro) ;;
+              *)
+                echo "::error::scan-diff input '$f' is not website source. This job has no git-crypt key; declare a git-crypt lane before widening its inputs (SMI-7346)."
+                exit 1
+                ;;
+            esac
+          done
           OUTPUT=$(bash .claude/skills/concurrency-auditor/scripts/scan-diff.sh "${FILES[@]}" 2>&1) || EXIT=$?
           EXIT=${EXIT:-0}
           echo "$OUTPUT"

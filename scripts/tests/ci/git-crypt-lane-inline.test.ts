@@ -385,22 +385,6 @@ describe('concurrency-audit-pr.yml scans no path that needs the git-crypt key', 
     ).toBe(EXPECTED)
   })
 
-  it('CODE_FILES has one source: the pinned command, passed through the diff output', () => {
-    const text = read('.github/workflows/concurrency-audit-pr.yml')
-    // One shell assignment (the pinned command) and no append anywhere.
-    expect(text.match(/\bCODE_FILES\+?=/g), 'shell assignments of CODE_FILES').toEqual([
-      'CODE_FILES=',
-    ])
-    // The diff step writes the code_files output once; the scan step reads only that.
-    expect(text.match(/code_files<</g)?.length, 'code_files output writes').toBe(1)
-    const steps = workflow('concurrency-audit-pr.yml').jobs.audit.steps
-    const readers = steps.filter((s) => s.env?.CODE_FILES !== undefined)
-    expect(
-      readers.map((s) => s.env?.CODE_FILES),
-      'every env CODE_FILES comes from the diff step'
-    ).toEqual(['${{ steps.diff.outputs.code_files }}'])
-  })
-
   it('no step calls the unlock action and no step keeps the old unlock id', () => {
     const text = read('.github/workflows/concurrency-audit-pr.yml')
     expect(text).not.toMatch(UNLOCK_CALL)
