@@ -343,19 +343,49 @@ describe.skipIf(noLiveTestPg)(
         expect(r.lines).toEqual([`${SKILLS}|ok|7|0.05|12|0.0000|true|false`])
       })
 
-      it('the overdue branch is reachable: zero threshold and zero scale put any analyzed table at overdue', async () => {
+      it('a zero effective threshold is never overdue (known-negative for the positive-threshold guard)', async () => {
         const r = await inTxn(ctl, [
           `CREATE TABLE public.skills_search_tiered (id int) WITH (autovacuum_vacuum_threshold = 0, autovacuum_vacuum_scale_factor = 0);`,
-          `CREATE TABLE public.skills_category_rank (id int);`,
           `INSERT INTO public.skills_search_tiered SELECT g FROM generate_series(1, 10) g;`,
-          `INSERT INTO public.skills_category_rank SELECT g FROM generate_series(1, 10) g;`,
           `ANALYZE public.skills_search_tiered;`,
-          `ANALYZE public.skills_category_rank;`,
-          lineFor('skills_search_tiered'),
-          lineFor('skills_category_rank'),
+          `SELECT s.out_relname || '=' || s.out_state || ',eff=' || s.out_effective_threshold || ',dead=' || s.out_n_dead_tup ` +
+            `FROM public.vacuum_overdue_stats() s WHERE s.out_relname = 'skills_search_tiered';`,
         ])
         expect(r.stderr).not.toMatch(/ERROR/)
-        expect(r.lines).toEqual(['skills_search_tiered=overdue', 'skills_category_rank=ok'])
+        // eff = 0 and dead = 0 satisfied `dead >= 1.5 * eff` before the `eff > 0` guard (F4).
+        expect(r.lines).toEqual(['skills_search_tiered=ok,eff=0,dead=0'])
+      })
+
+      // n_dead_tup comes from the cumulative statistics system, which a transaction never sees until it
+      // ends, and which every always-rolled-back `inTxn` would never flush. So this arm COMMITS. The
+      // fixture is deleted in the same transaction as pg_stat_force_next_flush() (PG15+; guarded, a no-op
+      // on 14), which flushes this backend's pending counts when that transaction ends; a bounded poll
+      // then covers a version without the function and the stats collector's own latency. Threshold 5,
+      // scale 0: effective threshold 5, so 100 dead rows is far above the 1.5 factor (7.5). Autovacuum
+      // could in principle vacuum the table first; the fixture lives for well under its 1 minute naptime.
+      it('the overdue branch is reachable with real dead rows (committed, stats flushed, polled)', async () => {
+        const setup = await ctl.send(
+          `CREATE TABLE public.skills_search_tiered (id int) WITH (autovacuum_vacuum_threshold = 5, autovacuum_vacuum_scale_factor = 0);\n` +
+            `INSERT INTO public.skills_search_tiered SELECT g FROM generate_series(1, 100) g;\n` +
+            `ANALYZE public.skills_search_tiered;\n` +
+            `BEGIN;\n` +
+            `DELETE FROM public.skills_search_tiered;\n` +
+            `DO $f$ BEGIN IF to_regproc('pg_stat_force_next_flush') IS NOT NULL THEN PERFORM pg_stat_force_next_flush(); END IF; END $f$;\n` +
+            `COMMIT;`
+        )
+        expect(setup.stderr, setup.stderr).not.toMatch(/ERROR/)
+        const probe =
+          `SELECT s.out_state || ',dead=' || s.out_n_dead_tup || ',eff=' || s.out_effective_threshold ` +
+          `FROM public.vacuum_overdue_stats() s WHERE s.out_relname = 'skills_search_tiered';`
+        let line = ''
+        for (let i = 0; i < 20; i++) {
+          line = await scalarQuery(ctl, probe)
+          if (line.startsWith('overdue')) break
+          await new Promise((r) => setTimeout(r, 500))
+        }
+        expect(line, 'presence: dead rows reached the stats view and the row is overdue').toBe(
+          'overdue,dead=100,eff=5'
+        )
       })
 
       it.each([

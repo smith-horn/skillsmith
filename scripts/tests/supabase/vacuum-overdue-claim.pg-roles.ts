@@ -117,12 +117,15 @@ export function registerRoleTests(ctx: Ctx): void {
           `SELECT 'calls=' || count(*) FROM net.calls;`,
           `SELECT 'url=' || url FROM net.calls;`,
           `SELECT 'auth=' || (headers->>'Authorization') FROM net.calls;`,
+          `SELECT 'timeout=' || timeout_ms FROM net.calls;`,
         ])
         expect(r.stderr).not.toMatch(/ERROR/)
-        expect(r.lines.slice(-3)).toEqual([
+        // The stub defaults timeout_ms to 5000, so 60000 proves the dispatcher passed it (F9).
+        expect(r.lines.slice(-4)).toEqual([
           'calls=1',
           'url=https://x.example/functions/v1/vacuum-overdue-monitor',
           'auth=Bearer key-123',
+          'timeout=60000',
         ])
       })
 

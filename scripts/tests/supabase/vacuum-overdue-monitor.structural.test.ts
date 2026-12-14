@@ -274,19 +274,91 @@ describeDecrypted(
         expect(stats.split(`split_part(o, '=', 1) = '${key}'`).length - 1, `${key} read once`).toBe(
           1
         )
-      expect(stats).toMatch(/v_option_re\s+CONSTANT TEXT\s+:= '\^\[0-9\]\+\(\\\.\[0-9\]\+\)\?\$';/)
       expect(stats).toMatch(
         /CASE WHEN r\.raw_thr ~ v_option_re THEN r\.raw_thr::NUMERIC ELSE v_global_thr END/
       )
       expect(stats).toMatch(
         /CASE WHEN r\.raw_scale ~ v_option_re THEN r\.raw_scale::NUMERIC ELSE v_global_scale END/
       )
-      expect(stats).toMatch(/r\.raw_enabled IN \('false', 'off', '0'\)/)
+      expect(stats).toMatch(
+        /btrim\(r\.raw_enabled\) ~\* v_bool_re\s+THEN NOT pg_catalog\.btrim\(r\.raw_enabled\)::BOOLEAN/
+      )
+      expect(stats, 'F3: the old exact-string read is gone').not.toMatch(/raw_enabled IN \('false'/)
+      expect(stats, 'F3: an unparseable boolean sets the parse error').toMatch(
+        /r\.raw_enabled IS NOT NULL AND pg_catalog\.btrim\(r\.raw_enabled\) !~\* v_bool_re/
+      )
       expect(stats).toMatch(/AS parse_error/)
       expect(stats).toMatch(/c\.relnamespace = 'public'::pg_catalog\.regnamespace/)
       expect(stats).toMatch(
         /LEFT JOIN pg_catalog\.pg_stat_user_tables AS s ON s\.relid = p\.reloid/
       )
+    })
+
+    /** The SQL literal of a `v_x CONSTANT TEXT := '...';` declaration, as a JS RegExp. */
+    const sqlRegex = (body: string, name: string, flags = ''): RegExp => {
+      const lit = new RegExp(`${name}\\s+CONSTANT TEXT\\s+:= '([^']*)';`).exec(body)?.[1]
+      if (lit === undefined) throw new Error(`${name} literal not found`)
+      return new RegExp(lit, flags)
+    }
+
+    it('F5: the numeric reloption regex accepts .05 and 5e-2 and still rejects malformed values', () => {
+      const re = sqlRegex(stats, 'v_option_re')
+      for (const ok of ['0.2', '5', '.05', '5e-2', '5E+3', '5.', '100'])
+        expect(re.test(ok), `accepts ${ok}`).toBe(true)
+      for (const bad of ['', '.', 'e5', '5e', '-1', '0.2.3', 'abc', '1e9999', '5 '])
+        expect(re.test(bad), `rejects ${JSON.stringify(bad)}`).toBe(false)
+      // Known-negative: the pre-fix pattern cannot see the new forms, so this predicate can fail.
+      const oldRe = /^[0-9]+(\.[0-9]+)?$/
+      expect(oldRe.test('.05') || oldRe.test('5e-2')).toBe(false)
+    })
+
+    it('F3: autovacuum_enabled is read as a Postgres boolean literal, case-insensitively, else parse error', () => {
+      const re = sqlRegex(stats, 'v_bool_re', 'i')
+      for (const f of ['false', 'FALSE', 'f', 'fa', 'off', 'of', 'no', 'n', '0'])
+        expect(re.test(f), `accepts ${f}`).toBe(true)
+      for (const t of ['true', 'on', 'yes', 'y', 't', '1'])
+        expect(re.test(t), `accepts ${t}`).toBe(true)
+      for (const bad of ['o', '', 'nope', 'disabled', '2', 'falsey', 'ofx'])
+        expect(re.test(bad), `rejects ${JSON.stringify(bad)}`).toBe(false)
+      // Known-negative: a regex that drops the 'of' prefix is visible to this predicate.
+      expect(
+        new RegExp(re.source.replace('|of|', '|'), 'i').test('of'),
+        'known-negative: dropping of is visible'
+      ).toBe(false)
+      expect(stats).toMatch(/pg_catalog\.btrim\(r\.raw_enabled\)::BOOLEAN/)
+    })
+
+    it('F4: overdue needs a positive effective threshold; F8: the disabled branch tests NOT v_global_on', () => {
+      expect(stats).toMatch(
+        /WHEN k\.eff IS NOT NULL AND k\.eff > 0 AND k\.dead >= v_overdue_factor \* k\.eff THEN 'overdue'/
+      )
+      expect(
+        stats.replace(' AND k.eff > 0', ''),
+        'known-negative: removing the guard is visible'
+      ).not.toMatch(/k\.eff > 0 AND k\.dead/)
+      expect(stats).toMatch(/WHEN NOT v_global_on OR k\.tbl_disabled\s+THEN 'disabled'/)
+      expect(
+        stats.replace('NOT v_global_on OR ', ''),
+        'known-negative: dropping the global test is visible'
+      ).not.toMatch(/WHEN NOT v_global_on OR k\.tbl_disabled/)
+      expect(stats).toMatch(
+        /v_global_on\s+BOOLEAN := pg_catalog\.current_setting\('autovacuum'\) = 'on';/
+      )
+    })
+
+    it('F10: the header says settle matches relname AND token, never "token only"', () => {
+      expect(rawA).toMatch(/settle a claim, matched on relname AND the claim token/)
+      expect(rawA).not.toMatch(/token only/)
+    })
+
+    it('F9: the dispatcher passes a 60000 ms pg_net timeout, and the harness stub accepts the named parameter', () => {
+      expect(b).toMatch(/body\s+:= '\{\}'::jsonb,\s+timeout_milliseconds := 60000\s+\);/)
+      expect(b.replace('timeout_milliseconds := 60000', ''), 'known-negative').not.toMatch(
+        /timeout_milliseconds := 60000/
+      )
+      const helpers = load('scripts/tests/supabase/vacuum-overdue-claim.test-helpers.ts')
+      expect(helpers, 'presence: the stub is read').toContain('CREATE FUNCTION net.http_post(')
+      expect(helpers).toMatch(/net\.http_post\([^)]*timeout_milliseconds INT/)
     })
 
     it('P-5 claim: sorted per-name loop, named conflict target, strict 24h and 2h comparisons, p_live over shadow', () => {

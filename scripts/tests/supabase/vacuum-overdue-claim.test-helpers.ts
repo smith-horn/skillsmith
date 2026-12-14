@@ -141,9 +141,9 @@ CREATE FUNCTION cron.unschedule(job_name TEXT) RETURNS BOOLEAN
 CREATE SCHEMA vault;
 CREATE TABLE vault.decrypted_secrets (name TEXT, decrypted_secret TEXT);
 CREATE SCHEMA net;
-CREATE TABLE net.calls (url TEXT, headers JSONB, body JSONB);
-CREATE FUNCTION net.http_post(url TEXT, headers JSONB, body JSONB) RETURNS BIGINT
-  LANGUAGE sql AS $h$ INSERT INTO net.calls VALUES (url, headers, body) RETURNING 1::bigint $h$;
+CREATE TABLE net.calls (url TEXT, headers JSONB, body JSONB, timeout_ms INT);
+CREATE FUNCTION net.http_post(url TEXT, headers JSONB, body JSONB, timeout_milliseconds INT DEFAULT 5000) RETURNS BIGINT
+  LANGUAGE sql AS $h$ INSERT INTO net.calls VALUES (url, headers, body, timeout_milliseconds) RETURNING 1::bigint $h$;
 `
 }
 
