@@ -196,6 +196,11 @@ describe('concurrency-audit-pr.yml scan_diff refuses inputs outside website sour
     expect(r.status, 'exit').toBe(1)
     expect(r.stdout, 'names the input').toContain(`'${bad}'`)
     expect(r.stdout, 'names the reason').toContain('SMI-7346')
+    // Only a mid-path '..' can also match a website allow glob, so this case must be
+    // refused by the traversal arm itself, not by the default refusal.
+    if (bad.includes('/../')) {
+      expect(r.stdout, 'traversal arm').toContain("has a '..' path component")
+    }
     expect(existsSync(marker), 'scan-diff never ran').toBe(false)
   })
 })
