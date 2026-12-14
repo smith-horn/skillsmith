@@ -8,6 +8,7 @@ import { spawnSync } from 'node:child_process'
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
+import { makeFixtureEnv } from '../_lib/git-fixture-env.js'
 import {
   TOKEN,
   buildFixture,
@@ -48,6 +49,9 @@ function makeCurl(fx: Fixture, headers: string, rc = 0): CurlShim {
   chmodSync(join(dir, 'curl'), 0o755)
   return { dir, argvFile, stdinFile }
 }
+
+/** Git env for this file's own spawns: the fixture's env, re-sanitised (SMI-4693). */
+const gitEnv = (fx: Fixture) => makeFixtureEnv(fx.env as Record<string, string>)
 
 const header = (v: string) => `HTTP/2 200\r\ngithub-authentication-token-expiration: ${v}\r\n\r\n`
 
@@ -160,13 +164,13 @@ describe('canary: token handling', () => {
         on
           ? ['config', '--local', 'protocol.file.allow', 'never']
           : ['config', '--local', '--unset', 'protocol.file.allow'],
-        { cwd: fx.parent, env: fx.env }
+        { cwd: fx.parent, env: gitEnv(fx) }
       )
     // Control: the poison is real -- ls-remote run from inside the parent fails.
     expect(poison(true).status).toBe(0)
     const inParent = spawnSync('git', ['ls-remote', join(fx.authDir, 'owner', 'docs.git')], {
       cwd: fx.parent,
-      env: fx.env,
+      env: gitEnv(fx),
       encoding: 'utf8',
     })
     expect(inParent.status).not.toBe(0)
@@ -200,11 +204,11 @@ describe('canary: token handling', () => {
         'submodule.extra.url',
         'https://example.invalid/attacker/extra.git',
       ],
-      { cwd: fx.parent, env: fx.env }
+      { cwd: fx.parent, env: gitEnv(fx) }
     )
     spawnSync('git', ['config', '-f', '.gitmodules', 'submodule.extra.path', 'extra'], {
       cwd: fx.parent,
-      env: fx.env,
+      env: gitEnv(fx),
     })
     const rec = join(fx.root, 'git-calls')
     const r = canary(
