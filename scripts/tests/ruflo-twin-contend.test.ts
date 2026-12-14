@@ -364,6 +364,8 @@ describe('twin-contend-lib: instruments and the gate', () => {
       ],
       ['watchers', { w1: {}, w2: { sweeps: 9 }, w3: { sweeps: 2 } }, 'fd-watch w1 never swept'],
       ['exits', { A: { exited: false, state: 'error', error: 'EACCES' } }, 'A server did not exit'],
+      ['exits', {}, 'A server exit not recorded'],
+      ['watchers', {}, 'fd-watch w2 missing'],
       ['beforeRelease', { exists: true }, 'before the simultaneous release'],
       ['waits', { 'both backend lines': false }, 'both backend lines not reached'],
       ['exits', { A: { exited: false, state: 'running' } }, 'A server did not exit'],

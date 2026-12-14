@@ -65,8 +65,9 @@ export function seedLeftovers(target, files) {
 }
 
 // A server pid's state: 'gone' (no /proc entry), 'zombie' (exited, unreaped: the twin's
-// PID 1 is `sleep`, which never reaps), or 'running'. A zombie's /proc/<pid>/stat field 52
-// is its wait status (Linux >= 3.5).
+// PID 1 is `sleep`, which never reaps), 'running', or 'error' (any /proc read error other than
+// ENOENT/ESRCH; never counted as exited). A zombie's /proc/<pid>/stat field 52 is its wait
+// status (Linux >= 3.5).
 export function pidState(pid) {
   let stat
   try {
@@ -125,6 +126,10 @@ export function collectLogs(out, pids, exclude) {
 // Everything that makes an --allowed measurement unproven, or null. Each reason is INVALID.
 export function allowedGate(g) {
   const reasons = []
+  // What the gate judges must be present: an empty set never reads as healthy.
+  for (const k of ['A', 'B']) if (!g.exits?.[k]) reasons.push(`${k} server exit not recorded`)
+  for (const k of ['w2', 'w3'])
+    if (!(k in (g.watchers ?? {}))) reasons.push(`fd-watch ${k} missing`)
   if (!g.seed.ok) reasons.push(`seed: ${g.seed.why}`)
   for (const [tag, x] of Object.entries(g.exits ?? {}))
     if (!x?.exited) reasons.push(`${tag} server did not exit (${x?.why ?? x?.state ?? 'unknown'})`)
