@@ -71,7 +71,10 @@ const INIT = '[AgentDB] Initialized with better-sqlite3 + ruvector vector backen
 // VectorDb; a throw is the fallback), FAKE_SQLITE_PERSIST=write|refuse (a fallback server's
 // session-end runs db-fallback.js persistSqlJsDatabase's protocol: takes <target>.agentdb.lock
 // with 'wx'; write: opens the temp with 'wx', writes SQLite by fd, renames it onto an absent
-// target; refuse: releases the lock without writing, as its state check does).
+// target; refuse: releases the lock without writing, as its state check does). On a fallback:
+// FAKE_RVF_WRITE (creates an absent target as an RVF file with an idmap sidecar, as the N-API RVF
+// fallback did in the D-10 rerun), FAKE_TOUCH (reads the target, as sql.js's load does),
+// FAKE_REWRITE (appends to the target). FAKE_SEED_NO_TARGET: the seed never creates the target.
 const FAKE = `
 import fs from 'node:fs'
 import path from 'node:path'
@@ -114,6 +117,18 @@ function persist() {
   }
   fs.unlinkSync(lock)
 }
+function onFallback() {
+  if (E.FAKE_TOUCH && fs.existsSync(target)) fs.readFileSync(target)
+  if (E.FAKE_REWRITE && fs.existsSync(target)) fs.appendFileSync(target, 'x')
+  if (E.FAKE_RVF_WRITE && !fs.existsSync(target)) {
+    const rfd = fs.openSync(target, 'w+')
+    fs.writeSync(rfd, Buffer.concat([Buffer.from('SFVR'), Buffer.alloc(12)]))
+    fs.closeSync(rfd)
+    const tmp = target + '.idmap.json.' + process.pid + '.tmp'
+    fs.writeFileSync(tmp, '{}')
+    fs.renameSync(tmp, target + '.idmap.json')
+  }
+}
 if (E.FAKE_CREATE_AT_START && n > 1) open()
 if (E.FAKE_LINGER_MS) process.on('SIGTERM', () => {})
 const reply = (id, result) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id, result }) + '\\n')
@@ -134,7 +149,8 @@ async function handle(m) {
         fellBack = true
         console.error('[AgentDB] RuVector initialization failed, trying RVF backend')
         console.error('[AgentDB] Falling back to sql.js RVF backend')
-      } else {
+        onFallback()
+      } else if (!(E.FAKE_SEED_NO_TARGET && n === 1)) {
         open()
         console.error(${JSON.stringify(INIT)})
       }
@@ -250,22 +266,25 @@ describe('contend --allowed --arm native-off: B alone, its native backend stubbe
   it('PASS when the persist is entered and refuses: the target stays absent, the stub caused it', () => {
     const { row, rec } = contend('native-off', { FAKE_NATIVE: '1', FAKE_SQLITE_PERSIST: 'refuse' })
     expect([row.row, row.status], row.reason).toEqual(['V-13-allowed-native-off', 'PASS'])
-    expect(rec.nativeOff).toEqual({
-      intercepts: 1,
-      ctors: 1,
-      fallback: true,
-      persistEntered: true,
-    })
+    expect(rec.nativeOff).toEqual({ intercepts: 1, ctors: 1, fallback: true })
+    expect(rec.evidence).toEqual({ touched: true, wrote: true })
     expect([rec.snaps.beforeStart, rec.snaps.bExit]).toEqual([{ exists: false }, { exists: false }])
     expect(rec.exits.A).toBeUndefined()
     // The persist was entered (lock taken and released) and wrote nothing.
     const ops = rec.rows.find((x: { row: string }) => x.row === 'V-13m-store-ops').reason
     expect(ops).toBe('B: openSync(wx):<lock> unlinkSync:<lock>')
   }, 120_000)
-  it('INVALID when the fallback never enters its persist: "still absent" proves nothing', () => {
+  it('INVALID when the target stays absent and no fallback write is seen: "still absent" proves nothing', () => {
     const { row, rec } = contend('native-off', { FAKE_NATIVE: '1' })
-    expect([row.status, rec.nativeOff.persistEntered], row.reason).toEqual(['INVALID', false])
-    expect(row.reason).toContain('the fallback store write was never entered')
+    expect([row.status, rec.evidence.wrote, rec.gate], row.reason).toEqual(['INVALID', false, null])
+    expect(row.reason).toContain('no fallback write was seen')
+  }, 120_000)
+  it('FAIL when the fallback creates an RVF file at the redb path (the D-10 rerun), with no lock', () => {
+    const { row, rec } = contend('native-off', { FAKE_NATIVE: '1', FAKE_RVF_WRITE: '1' })
+    expect([row.status, /left a RVF file/.test(row.reason)], row.reason).toEqual(['FAIL', true])
+    const ops = rec.rows.find((x: { row: string }) => x.row === 'V-13m-store-ops').reason
+    expect(ops).toContain('openSync(w+):<target>')
+    expect(ops).not.toContain('<lock>')
   }, 120_000)
   it('FAIL when the fallback writes SQLite at the redb path; the persist is in V-13m-store-ops', () => {
     const { row, rec } = contend('native-off', { FAKE_NATIVE: '1', FAKE_SQLITE_PERSIST: 'write' })
@@ -290,6 +309,40 @@ describe('contend --allowed --arm native-off: B alone, its native backend stubbe
       'INVALID',
       true,
     ])
+  }, 120_000)
+})
+
+describe('contend --allowed --arm native-off-present: the seed keeps a redb target, B alone', () => {
+  it('PASS when the fallback reads the redb target and leaves it byte-identical', () => {
+    const { row, rec } = contend('native-off-present', { FAKE_NATIVE: '1', FAKE_TOUCH: '1' })
+    expect([row.row, row.status], row.reason).toEqual(['V-13-allowed-native-off-present', 'PASS'])
+    expect(rec.evidence.touched).toBe(true)
+    expect(rec.snaps.bExit.sha256).toBe(rec.snaps.beforeStart.sha256)
+    expect(rec.snaps.beforeStart.exists).toBe(true)
+  }, 120_000)
+  it('FAIL when the fallback changes the retained redb target', () => {
+    const { row, rec } = contend('native-off-present', { FAKE_NATIVE: '1', FAKE_REWRITE: '1' })
+    expect([row.status, /changed the redb target/.test(row.reason)], row.reason).toEqual([
+      'FAIL',
+      true,
+    ])
+    expect(rec.snaps.bExit.sha256).not.toBe(rec.snaps.beforeStart.sha256)
+  }, 120_000)
+  it('INVALID when the fallback never reaches the target: "unchanged" proves nothing', () => {
+    const { row, rec } = contend('native-off-present', { FAKE_NATIVE: '1' })
+    expect([row.status, rec.evidence.touched, rec.gate], row.reason).toEqual([
+      'INVALID',
+      false,
+      null,
+    ])
+    expect(row.reason).toContain('never reached the target')
+  }, 120_000)
+  it('INVALID when the seed leaves no redb target to keep', () => {
+    const { row } = contend('native-off-present', { FAKE_NATIVE: '1', FAKE_SEED_NO_TARGET: '1' })
+    expect(
+      [row.status, row.reason.includes('seed: the seed left no redb target')],
+      row.reason
+    ).toEqual(['INVALID', true])
   }, 120_000)
 })
 
@@ -510,38 +563,120 @@ describe('twin-contend-lib: instruments and the gate', () => {
       exits: { B: { exited: true } },
       plans: { B: [] },
       storeOps: { B: [] },
-      nativeOff: { intercepts: 1, ctors: 1, fallback: true, persistEntered: true },
+      nativeOff: { intercepts: 1, ctors: 1, fallback: true },
     }
     expect(allowedGate(off)).toBeNull()
-    const ok = { intercepts: 1, ctors: 1, fallback: true, persistEntered: true }
+    const ok = { intercepts: 1, ctors: 1, fallback: true }
     for (const [v, why] of [
       [{ ...ok, intercepts: 0 }, 'native-off stub never intercepted'],
       [{ ...ok, ctors: 0 }, 'native-off stub VectorDb never constructed'],
       [{ ...ok, fallback: false }, 'B logged no RuVector fallback'],
-      [{ ...ok, persistEntered: false }, 'the fallback store write was never entered'],
     ] as const)
       expect(allowedGate({ ...off, nativeOff: v }) ?? '(null)', why).toContain(why)
     expect(allowedGate({ ...off, beforeRelease: { exists: true } }) ?? '(null)').toContain(
       'before the native-off start'
     )
     expect(allowedGate({ ...off, exits: {} }) ?? '(null)').toContain('B server exit not recorded')
+    // native-off-present: the same known-positives, and a readable redb target at the start.
+    const present = { ...off, arm: 'native-off-present', beforeRelease: s }
+    expect(allowedGate(present)).toBeNull()
+    expect(allowedGate({ ...present, nativeOff: { ...ok, ctors: 0 } }) ?? '(null)').toContain(
+      'never constructed'
+    )
+    for (const b of [{ exists: false }, { exists: true, sha256: null }])
+      expect(
+        allowedGate({ ...present, beforeRelease: b }) ?? '(null)',
+        JSON.stringify(b)
+      ).toContain('before the native-off-present start')
   })
-  it('nativeOffVerdict: absent or redb PASS; SQLite or anything else at the redb path FAILs', async () => {
+  it('nativeOffVerdict: non-redb FAILs on its own; absent PASSes only with a write seen elsewhere', async () => {
     const c = twin()
     const { nativeOffVerdict } = await lib(c.t)
     const hex = (s: string) => Buffer.from(s, 'latin1').toString('hex')
-    expect(nativeOffVerdict({ exists: false }, null).status).toBe('PASS')
-    expect(nativeOffVerdict({ exists: true }, hex('redb\x1a\x0a')).status).toBe('PASS')
-    const sq = nativeOffVerdict({ exists: true }, hex('SQLite format 3\0'))
-    expect([sq.status, sq.reason.includes('SQLite')]).toEqual(['FAIL', true])
-    const junk = nativeOffVerdict({ exists: true }, hex('JUNK'))
-    expect([junk.status, junk.reason.includes('unrecognised')]).toEqual(['FAIL', true])
-    const empty = nativeOffVerdict({ exists: true }, '')
+    expect(nativeOffVerdict({ exists: false }, null, { wrote: true }).status).toBe('PASS')
+    expect(nativeOffVerdict({ exists: false }, null, { wrote: false }).status).toBe('INVALID')
+    expect(nativeOffVerdict({ exists: true }, hex('redb\x1a\x0a'), { wrote: true }).status).toBe(
+      'INVALID'
+    )
+    for (const [head, kind] of [
+      ['SFVR', 'RVF'],
+      ['SQLite format 3\0', 'SQLite'],
+      ['JUNK', 'unrecognised'],
+    ]) {
+      // No write evidence needed: a non-redb file at the target is FAIL by itself.
+      const v = nativeOffVerdict({ exists: true }, hex(head), { wrote: false })
+      expect([v.status, v.reason.includes(kind)], head).toEqual(['FAIL', true])
+    }
+    const empty = nativeOffVerdict({ exists: true }, '', { wrote: false })
     expect([empty.status, empty.reason.includes('empty or unread')]).toEqual(['FAIL', true])
   })
-  it('readJsonl and persistEntered: a truncated trace is marked; only a taken target lock counts', async () => {
+  it('nativeOffPresentVerdict: any change FAILs; unchanged PASSes only if the fallback reached it', async () => {
     const c = twin()
-    const { readJsonl, persistEntered } = await lib(c.t)
+    const { nativeOffPresentVerdict } = await lib(c.t)
+    const redb = Buffer.from('redb\x1a\x0a', 'latin1').toString('hex')
+    const b = { exists: true, sha256: 'aa', size: 9, ino: '7' }
+    expect(nativeOffPresentVerdict(b, b, redb, { touched: true }).status).toBe('PASS')
+    expect(nativeOffPresentVerdict(b, b, redb, { touched: false }).status).toBe('INVALID')
+    for (const after of [
+      { ...b, sha256: 'bb' },
+      { ...b, size: 10 },
+      { ...b, ino: '8' },
+      { exists: false },
+    ])
+      expect(
+        nativeOffPresentVerdict(b, after, redb, { touched: true }).status,
+        JSON.stringify(after)
+      ).toBe('FAIL')
+    const rvf = Buffer.from('SFVR', 'latin1').toString('hex')
+    expect(nativeOffPresentVerdict(b, b, rvf, { touched: true }).status).toBe('FAIL')
+  })
+  it('fallbackEvidence: what counts as reaching and as writing the target', async () => {
+    const c = twin()
+    const { fallbackEvidence } = await lib(c.t)
+    const t = '/s/.swarm/agentdb-memory.db.ruvector'
+    const ev = (recs: object[], extra: object = {}) =>
+      fallbackEvidence({
+        recs,
+        target: t,
+        fdObs: [],
+        bPid: '9',
+        control: false,
+        files: [],
+        ...extra,
+      })
+    expect(ev([])).toEqual({ touched: false, wrote: false })
+    expect(ev([{ op: 'loaded' }])).toEqual({ touched: false, wrote: false })
+    // Reading the target reaches it without writing.
+    expect(ev([{ op: 'readFileSync', path: t, ok: true }])).toEqual({ touched: true, wrote: false })
+    for (const r of [
+      { op: 'openSync', flags: 'wx', ok: true, path: `${t}.agentdb.lock` },
+      { op: 'renameSync', ok: true, path: '/s/.swarm/x.tmp', to: `${t}.idmap.json` },
+      { op: 'renameSync', ok: true, path: `/s/.swarm/.agentdb-memory.db.ruvector.1.u.tmp`, to: t },
+      { op: 'writeFileSync', ok: true, path: t },
+      { op: 'openSync', flags: 'w+', ok: true, path: t },
+    ])
+      expect(ev([r]), JSON.stringify(r)).toEqual({ touched: true, wrote: true })
+    for (const r of [
+      { op: 'openSync', flags: 'wx', ok: false, code: 'EEXIST', path: `${t}.agentdb.lock` },
+      { op: 'openSync', flags: 'r', ok: true, path: t },
+      { op: 'writeFileSync', ok: true, path: '/s/.swarm/other.db' },
+    ])
+      expect(ev([r]).wrote, JSON.stringify(r)).toBe(false)
+    // fd-watch: B holding the target counts as reaching it; with write access, as writing.
+    const hold = (flags: string, pid = '9') => ({ fdObs: [{ pid, path: t, flags }] })
+    expect(ev([], hold('02400000'))).toEqual({ touched: true, wrote: false })
+    expect(ev([], hold('02400002'))).toEqual({ touched: true, wrote: true })
+    expect(ev([], hold('02400001'))).toEqual({ touched: true, wrote: true })
+    expect(ev([], hold('02400002', '8'))).toEqual({ touched: false, wrote: false })
+    // The control's RVF fallback writes natively: a new .rvf after the seed is the evidence.
+    const rvf = [{ path: '/srv/ruflo/agentdb.rvf' }]
+    expect(ev([], { control: true, files: rvf }).wrote).toBe(true)
+    expect(ev([], { control: false, files: rvf }).wrote).toBe(false)
+    expect(ev([], { control: true, files: rvf, seedFiles: rvf }).wrote).toBe(false)
+  })
+  it('readJsonl: a missing trace is null; unparsed lines and a failed append are marked', async () => {
+    const c = twin()
+    const { readJsonl } = await lib(c.t)
     const file = path.join(c.t, 'out', 'store-9.jsonl')
     expect(readJsonl(file)).toBeNull()
     fs.writeFileSync(file, '{"op":"loaded"}\nnot json\n')
@@ -552,24 +687,6 @@ describe('twin-contend-lib: instruments and the gate', () => {
       'unparsed',
       'append-failed',
     ])
-    const t = '/s/.swarm/agentdb-memory.db.ruvector'
-    const took = { op: 'openSync', flags: 'wx', ok: true, path: `${t}.agentdb.lock` }
-    expect(persistEntered([took], t, false, [])).toBe(true)
-    for (const r of [
-      { ...took, ok: false, code: 'EEXIST' },
-      { ...took, flags: 'w' },
-      { ...took, path: '/s/other.agentdb.lock' },
-    ])
-      expect(persistEntered([r], t, false, []), JSON.stringify(r)).toBe(false)
-    expect(persistEntered(null, t, false, [])).toBe(false)
-    // The control's RVF fallback is seen only through the file it writes.
-    const rvf = [{ path: '/srv/ruflo/agentdb.rvf' }]
-    expect([persistEntered([], t, true, rvf), persistEntered([], t, false, rvf)]).toEqual([
-      true,
-      false,
-    ])
-    // An .rvf the seed already left proves nothing about B.
-    expect(persistEntered([], t, true, rvf, rvf)).toBe(false)
   })
   it('storeOpsSummary: counted by role, failures with their errno, a missing trace unread', async () => {
     const c = twin()
@@ -618,10 +735,21 @@ describe('twin-contend-lib: instruments and the gate', () => {
       true,
     ])
     expect(decideAllowed(fb, null, 'sequential', null).status).toBe('FAIL')
-    // native-off ignores the (intended) fallback line and judges what is at the target.
+    // The native arms ignore the (intended) fallback line and judge what is at the target.
+    const absent = { bExit: { exists: false } }
     expect(
-      decideAllowed({ ...fb, magic: null }, null, 'native-off', { exists: false }).status
+      decideAllowed({ ...fb, magic: null }, null, 'native-off', absent, { wrote: true }).status
     ).toBe('PASS')
+    const s = { exists: true, sha256: 'aa', size: 9, ino: '7' }
+    const redb = Buffer.from('redb', 'latin1').toString('hex')
+    const kept = { beforeStart: s, bExit: s }
+    expect(
+      decideAllowed({ ...fb, magic: redb }, null, 'native-off-present', kept, { touched: true })
+        .status
+    ).toBe('PASS')
+    // A gate reason on a native arm never cites the allowlist judge.
+    const g = decideAllowed(fb, 'x', 'native-off-present', kept, { touched: true })
+    expect([g.status, g.reason.includes('allowlist judge')]).toEqual(['INVALID', false])
   })
 })
 

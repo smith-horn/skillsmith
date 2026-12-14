@@ -7,7 +7,7 @@
 # (scripts/tests/ruflo-twin-stub-rows.sh tests a copy whose DOCKER_BIN line names a stub).
 #   /bin/bash -p <checkout>/scripts/ruflo-twin.sh <mode> --image sha256:<64hex> [options]
 #   mode := version | probe --control-image ID | natives | offline | embed --bridge on|off [--profile r6]
-#         | contend [--allowed --arm sequential|simultaneous|native-off] [--control] | rehearse --control-image ID --backup <X.tgz>
+#         | contend [--allowed --arm sequential|simultaneous|native-off|native-off-present] [--control] | rehearse --control-image ID --backup <X.tgz>
 # Exit: 0 every row PASS; 1 any FAIL; 3 any INVALID and no FAIL (a row that did not run, an
 # unverified container); 2 usage (grammar: no docker call; version mismatch: before any
 # volume); 4 infrastructure (parse, image volumes, volume check, leftover, dirty binding path).
@@ -94,7 +94,7 @@ case "$MODE" in
     case "$PROFILE" in '') ;; r6) [ "$BRIDGE" = off ] || die 2 "--profile r6 needs --bridge off" ;; *) die 2 "unknown profile" ;; esac
     ;;
   contend) allow control allowed
-    case "$ALLOWED:$ARM" in : | 1:sequential | 1:simultaneous | 1:native-off) ;; *) die 2 "contend: --allowed needs --arm sequential|simultaneous|native-off, and --arm needs --allowed" ;; esac ;;
+    case "$ALLOWED:$ARM" in : | 1:sequential | 1:simultaneous | 1:native-off | 1:native-off-present) ;; *) die 2 "contend: --allowed needs --arm sequential|simultaneous|native-off|native-off-present, and --arm needs --allowed" ;; esac ;;
   rehearse) allow ctl backup && { [ -n "$BACKUP" ] || die 2 "rehearse needs --backup"; } ;;
   *) die 2 "unknown mode: $MODE" ;;
 esac

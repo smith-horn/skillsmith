@@ -164,7 +164,7 @@ fresh() { # reset stub state and outputs; default fixtures: every row PASS
   printf 'VERDICT V-2b-negative PASS x\nVERDICT V-2b-a PASS x\nVERDICT V-2b-b PASS x\nVERDICT R-6 PASS x\n' >"$S/h.embed"
   local arm mrow
   { printf 'VERDICT V-13 PASS x\nVERDICT V-13-control PASS x\n'
-    for arm in sequential simultaneous native-off; do printf 'VERDICT V-13-allowed-%s PASS x\nVERDICT V-13-allowed-%s-control PASS x\n' "$arm" "$arm"; done
+    for arm in sequential simultaneous native-off native-off-present; do printf 'VERDICT V-13-allowed-%s PASS x\nVERDICT V-13-allowed-%s-control PASS x\n' "$arm" "$arm"; done
     for mrow in $MROWS; do printf 'COLLECTED %s n\n' "$mrow"; done; } >"$S/h.contend"
   printf 'VERDICT 5c PASS x\nVERDICT V-11-gen PASS x\nVERDICT V-11a PASS x\nVERDICT V-11b PASS x\nCOLLECTED V-11c n\n' >"$S/h.rehearse"
   printf '%s\n' 'drwxr-xr-x root/root 0 2026-11-17 03:29 ./' 'drwxr-xr-x root/root 0 2026-11-17 03:29 ./.swarm/' \
@@ -297,7 +297,7 @@ done
 # The two contend refusals, each for its own stated reason.
 for args in "contend $G --arm sequential" "contend $G --allowed"; do
   fresh && run $args
-  row "contend-pair-reason [$args]" "$(yes0 err_has 'contend: --allowed needs --arm sequential|simultaneous|native-off, and --arm needs --allowed')" "stderr: $(tr '\n' ' ' <"$CO/err.txt" | cut -c1-200)"
+  row "contend-pair-reason [$args]" "$(yes0 err_has 'contend: --allowed needs --arm sequential|simultaneous|native-off|native-off-present, and --arm needs --allowed')" "stderr: $(tr '\n' ' ' <"$CO/err.txt" | cut -c1-200)"
 done
 mkdir -p "$TMP/outside" && echo a >"$TMP/outside/x.tgz" && ln -s "$ARCH" "$CO/sh/backups/link.tgz"
 echo a >"$CO/sh/backups/a:b.tgz" && echo a >"$CO/sh/backups/a,b.tgz"
@@ -330,7 +330,8 @@ for m in "version" "probe --control-image $CTL" "natives" "offline" "embed --bri
   "embed --bridge off --profile r6" "contend" "contend --control" "contend --allowed --arm sequential" \
   "contend --allowed --arm simultaneous" "contend --allowed --arm sequential --control" \
   "contend --allowed --arm simultaneous --control" "contend --allowed --arm native-off" \
-  "contend --allowed --arm native-off --control" "rehearse --control-image $CTL --backup $ARCH"; do
+  "contend --allowed --arm native-off --control" "contend --allowed --arm native-off-present" \
+  "contend --allowed --arm native-off-present --control" "rehearse --control-image $CTL --backup $ARCH"; do
   fresh
   case "$m" in contend*--control) echo 3.56.1 >"$CO/state/version.${CAND#sha256:}" ;; esac
   run ${m%% *} $G ${m#"${m%% *}"}

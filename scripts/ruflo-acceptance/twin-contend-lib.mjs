@@ -143,19 +143,39 @@ export function readJsonl(file) {
   return recs
 }
 export const TRUNCATED_OPS = new Set(['dropped', 'unparsed', 'append-failed'])
-// native-off's known-positive that the fallback store write was attempted: 3.84.0's sql.js
-// persist takes `<target>.agentdb.lock` with 'wx' first (db-fallback.js persistSqlJsDatabase),
-// so a successful take of exactly that lock is the earliest proof the persist was entered.
-// 3.56.1's fallback is the native RVF backend, which writes agentdb.rvf without any fs call
-// the trace sees; for the control, an .rvf file that was not there after the seed is the
-// (weaker) proof.
-export function persistEntered(recs, target, control, files, seedFiles = []) {
+export const NATIVE_ARMS = ['native-off', 'native-off-present']
+// The native arms' evidence (plan § Twin runner, V-13m arms), from B's store trace and B's
+// fd-watch observations. touched: B reached the target or a file named after it (load, lock,
+// idmap, temp, rename) or held it open. wrote: B took sql.js's persist lock, wrote or renamed
+// onto the target or `<target>.idmap.json` (the N-API RVF fallback's sidecar), or held the
+// target with write access; for the control, whose RVF fallback writes agentdb.rvf natively,
+// an .rvf file that was not there after the seed. A write access mode is O_WRONLY (1) or
+// O_RDWR (2) in fdinfo's octal flags.
+export function fallbackEvidence({ recs, target, fdObs, bPid, control, files, seedFiles }) {
+  const base = path.basename(target)
   const lock = `${target}.agentdb.lock`
-  const took = (recs ?? []).some(
-    (r) => r.op === 'openSync' && r.flags === 'wx' && r.ok === true && r.path === lock
-  )
-  const seeded = new Set(seedFiles.map((x) => x.path))
-  return took || (control && files.some((x) => /\.rvf$/.test(x.path) && !seeded.has(x.path)))
+  const idmap = `${target}.idmap.json`
+  const named = (p) => {
+    const b = path.basename(String(p ?? ''))
+    return b === base || b.startsWith(`${base}.`) || b.startsWith(`.${base}.`)
+  }
+  const ops = (recs ?? []).filter((r) => r.op !== 'loaded')
+  const held = (fdObs ?? []).filter((o) => o.pid === bPid && o.path === target)
+  const writes = (o) => (parseInt(o.flags, 8) & 3) !== 0
+  const seeded = new Set((seedFiles ?? []).map((x) => x.path))
+  const wrote =
+    ops.some((r) => r.ok === true && r.op === 'openSync' && r.flags === 'wx' && r.path === lock) ||
+    ops.some(
+      (r) =>
+        r.ok === true &&
+        ((r.op === 'writeFileSync' && [target, idmap].includes(r.path)) ||
+          (r.op === 'renameSync' && [target, idmap].includes(r.to)) ||
+          (r.op === 'openSync' && r.path === target && /[wa+]/.test(r.flags ?? '')))
+    ) ||
+    held.some(writes) ||
+    Boolean(control && (files ?? []).some((x) => /\.rvf$/.test(x.path) && !seeded.has(x.path)))
+  const touched = wrote || held.length > 0 || ops.some((r) => named(r.path) || named(r.to))
+  return { touched, wrote }
 }
 // V-13m-store-ops: each process's store-file calls, counted, with the target, its persist
 // lock and its persist temp named by role. null records (no preload) read "unread".
@@ -181,28 +201,56 @@ export function storeOpsSummary(byTag, target) {
     })
     .join('; ')
 }
-// The native-off verdict: what the fallback session left at the redb path once it closed.
-export function nativeOffVerdict(s, hex) {
+const headOf = (hex) => (hex ? Buffer.from(hex, 'hex').toString('latin1') : '')
+const kindOf = (hex) => {
+  const head = headOf(hex)
+  if (head.startsWith('SQLite format 3')) return 'SQLite'
+  if (head.startsWith('SFVR')) return 'RVF'
+  return hex ? `unrecognised (magic ${hex})` : 'empty or unread'
+}
+// native-off (target absent at start; B alone). A file there afterwards that is not redb is FAIL
+// on its own evidence: nothing else ran. Absent: PASS only if the fallback's write was seen to go
+// elsewhere. Present and redb: INVALID, since nothing native ran to create it.
+export function nativeOffVerdict(s, hex, ev) {
   if (s?.exists === false)
-    return { status: 'PASS', reason: 'the target is still absent after the fallback session' }
-  const head = hex ? Buffer.from(hex, 'hex').toString('latin1') : ''
-  if (head.startsWith('redb')) return { status: 'PASS', reason: 'the target is redb' }
-  const kind = head.startsWith('SQLite format 3')
-    ? 'SQLite'
-    : hex
-      ? `unrecognised (magic ${hex})`
-      : 'empty or unread'
+    return ev?.wrote
+      ? { status: 'PASS', reason: 'the target is still absent; the fallback wrote elsewhere' }
+      : { status: 'INVALID', reason: 'the target is absent and no fallback write was seen; rerun' }
+  if (headOf(hex).startsWith('redb'))
+    return { status: 'INVALID', reason: 'a redb target appeared with no native backend; rerun' }
   return {
     status: 'FAIL',
-    reason: `the fallback session left a ${kind} file at the path the native backend opens as redb`,
+    reason: `the fallback session left a ${kindOf(hex)} file at the path the native backend opens as redb`,
   }
+}
+// native-off-present (redb target at start; B alone). Any change to its bytes, size or inode,
+// or losing redb magic, is FAIL. Unchanged: PASS only if the fallback reached the file.
+export function nativeOffPresentVerdict(before, after, hex, ev) {
+  const same =
+    after?.exists === true &&
+    after.sha256 === before?.sha256 &&
+    after.size === before?.size &&
+    after.ino === before?.ino
+  const isRedb = headOf(hex).startsWith('redb')
+  if (!same || !isRedb)
+    return {
+      status: 'FAIL',
+      reason: !after?.exists
+        ? 'the fallback session removed the redb target'
+        : isRedb
+          ? `the fallback session changed the redb target's bytes, size or inode (${after.size} B)`
+          : `the fallback session changed the redb target into a ${kindOf(hex)} file`,
+    }
+  return ev?.touched
+    ? { status: 'PASS', reason: 'the fallback reached the redb target and left it unchanged' }
+    : { status: 'INVALID', reason: 'the fallback never reached the target; rerun' }
 }
 
 // Everything that makes an --allowed measurement unproven, or null. Each reason is INVALID.
 // native-off runs B alone; the other arms run A and B.
 export function allowedGate(g) {
   const reasons = []
-  const procs = g.arm === 'native-off' ? ['B'] : ['A', 'B']
+  const procs = NATIVE_ARMS.includes(g.arm) ? ['B'] : ['A', 'B']
   // What the gate judges must be present: an empty set never reads as healthy.
   for (const k of procs) if (!g.exits?.[k]) reasons.push(`${k} server exit not recorded`)
   for (const k of procs)
@@ -228,15 +276,16 @@ export function allowedGate(g) {
   for (const [k, ok] of Object.entries(g.waits ?? {})) if (!ok) reasons.push(`${k} not reached`)
   if (g.beforeRelease?.exists !== false && g.arm === 'simultaneous')
     reasons.push('the target existed (or was unreadable) before the simultaneous release')
-  if (g.arm === 'native-off') {
-    if (g.beforeRelease?.exists !== false)
-      reasons.push('the target existed (or was unreadable) before the native-off start')
-    // Known-positives: the fallback happened, the stub caused it, and its store write was
-    // attempted. Without the last, "the target is still absent" proves nothing.
+  if (g.arm === 'native-off' && g.beforeRelease?.exists !== false)
+    reasons.push('the target existed (or was unreadable) before the native-off start')
+  if (g.arm === 'native-off-present' && !(g.beforeRelease?.exists && g.beforeRelease.sha256))
+    reasons.push('the redb target was missing (or unreadable) before the native-off-present start')
+  if (NATIVE_ARMS.includes(g.arm)) {
+    // Known-positives: the fallback happened and the stub caused it. Whether its write was
+    // seen is judged by the arm's verdict (fallbackEvidence), so a FAIL is never hidden here.
     if (!(g.nativeOff?.intercepts > 0)) reasons.push('native-off stub never intercepted')
     if (!(g.nativeOff?.ctors > 0)) reasons.push('native-off stub VectorDb never constructed')
     if (!g.nativeOff?.fallback) reasons.push('B logged no RuVector fallback')
-    if (!g.nativeOff?.persistEntered) reasons.push('the fallback store write was never entered')
   }
   if (g.inventoryErrors?.length) reasons.push(`inventory errors ${g.inventoryErrors.length}`)
   return reasons.length ? reasons.join('; ') : null
