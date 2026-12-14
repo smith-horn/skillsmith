@@ -177,14 +177,6 @@
  *     or state.lock.reclaim is in a state the 3.84.0 runtime will never
  *     clear by itself: unresolved, or failing its dead-owner predicate, or
  *     an orphaned .reclaim -- needs the operator recovery the line names
- *   8 (SMI-7320 D-10) the vector store <cwd>/.swarm/agentdb-memory.db.ruvector
- *     is present but not redb, unreadable, or absent with no one-shot
- *     creation marker <cwd>/.swarm/.allow-store-create. Measured in a twin:
- *     with the file absent and the native backend failing, 3.84.0's RVF
- *     fallback creates this path as an RVF file, so absence is never served
- *     silently. The marker is consumed (deleted) before this start proceeds;
- *     only the cutover's step 7.6b and the owner-approved store re-creation
- *     write it, never this guard. Never repaired in place.
  *   7 internal error (a bug here, or a broken image: also the catch-all
  *     for any uncaught exception from main(), and for a better-sqlite3
  *     that cannot be loaded at all -- which is an image defect, not a
@@ -192,6 +184,16 @@
  *     database file" advice). Also a malformed
  *     RUFLO_GUARD_TEST_UNREADABLE_IDENTITY under vitest, which production
  *     cannot reach: outside vitest that seam is ignored.
+ *   8 (SMI-7320 D-10) the vector store <cwd>/.swarm/agentdb-memory.db.ruvector
+ *     is present but not redb, unreadable, or absent while no creation
+ *     marker <cwd>/.swarm/.allow-store-create (a regular file) exists.
+ *     Measured in a twin: with the file absent and the native backend
+ *     failing, 3.84.0's RVF fallback creates this path as an RVF file, so
+ *     absence is never served silently. The marker only permits ABSENCE,
+ *     never a wrong file. The guard only reads it: the operator writes it
+ *     for one supervised start (cutover step 7.6b, or the owner-approved
+ *     store re-creation, both under a moratorium) and removes it once that
+ *     start left a redb file. Never repaired in place.
  *
  * Operator override (honoured everywhere, NOT a test seam, not gated):
  *   RUFLO_GUARD_SQLITE_MODULE -- absolute path to better-sqlite3;
@@ -416,15 +418,17 @@ function lockRecoveryHint(path) {
 }
 
 /** Recovery line for exit 8. It never repairs in place and never deletes:
- * the steps are the owner-approved store re-creation (troubleshooting.md). */
+ * the steps are the owner-approved store re-creation (troubleshooting.md, the
+ * "[ruflo] guard:" row, exit 8; claude-flow-guide.md's guard exit-code table). */
 function storeRecoveryHint(target) {
   return (
-    `recover (owner approval required; troubleshooting.md "[ruflo] guard: exit 8"): ` +
-    `never repair this file in place. 1) record its first bytes, size and mtime; ` +
+    `recover (owner approval required; see troubleshooting.md's "[ruflo] guard:" row, ` +
+    `exit 8): never repair this file in place. 1) record its first bytes, size and mtime; ` +
     `2) move it, and ${target}.idmap.json if present, into .swarm/backups/ with a dated ` +
-    `name (delete nothing); 3) record agentdb-memory.db's entry count; 4) write the ` +
-    `one-shot marker (docker exec ${RUFLO_CONTAINER} touch ${STORE_MARKER_HINT}) and run ` +
-    `one verified start: the file must come back redb with native init lines`
+    `name (delete nothing); 3) record agentdb-memory.db's entry count; 4) under a ` +
+    `moratorium, write the creation marker (docker exec ${RUFLO_CONTAINER} touch ` +
+    `${STORE_MARKER_HINT}), run one start, check the file is now redb with native init ` +
+    `lines, then remove the marker`
   )
 }
 
@@ -433,11 +437,12 @@ const STORE_MARKER = '.allow-store-create'
 const STORE_MARKER_HINT = `/srv/ruflo/.swarm/${STORE_MARKER}`
 
 /**
- * SMI-7320 D-10 (exit 8). Reads, never writes, the vector store; the one
- * write is consuming the creation marker. Present: proceed only on `redb`
- * magic. Absent: proceed only by deleting the marker first, so one marker
- * authorises exactly one start (two launchers racing for it: one unlink
- * succeeds, the other gets ENOENT and refuses).
+ * SMI-7320 D-10 (exit 8). Reads only: the vector store and the creation
+ * marker. Present: proceed only on `redb` magic, marker or not. Absent:
+ * proceed only while the marker exists as a regular file. The guard never
+ * consumes the marker, so a refusal later in this guard (mutex, state.lock)
+ * or a failed launch never spends it (SMI-7320 review); the operator removes
+ * it after the supervised start is verified.
  */
 function checkStore(swarmDir) {
   const target = join(swarmDir, STORE_FILE)
@@ -459,19 +464,30 @@ function checkStore(swarmDir) {
       )
     }
     const marker = join(swarmDir, STORE_MARKER)
+    let st
     try {
-      unlinkSync(marker)
+      st = lstatSync(marker)
     } catch (markerErr) {
       fail(
         8,
         markerErr && markerErr.code === 'ENOENT'
           ? `vector store ${target} is absent and no creation marker ${marker} exists -- ` +
               storeRecoveryHint(target)
-          : `vector store ${target} is absent and the creation marker ${marker} could not be ` +
-              `consumed: ${errMsg(markerErr)} -- ${storeRecoveryHint(target)}`
+          : `vector store ${target} is absent and the creation marker ${marker} is ` +
+              `unreadable: ${errMsg(markerErr)} -- ${storeRecoveryHint(target)}`
       )
     }
-    note(`vector store ${target} absent; creation marker consumed, this start may create it`)
+    if (!st.isFile()) {
+      fail(
+        8,
+        `vector store ${target} is absent and the creation marker ${marker} is not a regular ` +
+          `file -- ${storeRecoveryHint(target)}`
+      )
+    }
+    note(
+      `vector store ${target} absent; creation marker present, so this start may create it ` +
+        `(remove the marker once the store is verified redb)`
+    )
     return
   }
   if (head.subarray(0, 4).toString('latin1') !== 'redb') {

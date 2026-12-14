@@ -144,38 +144,53 @@ export function readJsonl(file) {
 }
 export const TRUNCATED_OPS = new Set(['dropped', 'unparsed', 'append-failed'])
 export const NATIVE_ARMS = ['native-off', 'native-off-present']
-// The native arms' evidence (plan § Twin runner, V-13m arms), from B's store trace and B's
-// fd-watch observations. touched: B reached the target or a file named after it (load, lock,
-// idmap, temp, rename) or held it open. wrote: B took sql.js's persist lock, wrote or renamed
-// onto the target or `<target>.idmap.json` (the N-API RVF fallback's sidecar), or held the
-// target with write access; for the control, whose RVF fallback writes agentdb.rvf natively,
-// an .rvf file that was not there after the seed. A write access mode is O_WRONLY (1) or
-// O_RDWR (2) in fdinfo's octal flags.
-export function fallbackEvidence({ recs, target, fdObs, bPid, control, files, seedFiles }) {
+// The native arms' evidence (plan § Twin runner, V-13m arms), from B's store trace, B's
+// fd-watch observations and the store inventory before and after B. Every trace call counts
+// only if it succeeded, and only on exact full paths.
+// - touched: B opened or read the target itself, or held it open (fd-watch).
+// - targetHeld: the target existed during B's run in B's hands: B held it open, or created,
+//   wrote, truncated, renamed onto or removed it.
+// - wroteElsewhere: B's fallback wrote a vector-store file other than the target and the files
+//   named after it (`<target>.*`, its lock and temps): a successful write, a rename onto one, or
+//   such a file present after B that was not there after the seed. Vector-store files are
+//   ruvector- or .rvf-named; the SQLite metadata store (agentdb-memory.db and its -wal/-shm)
+//   is not one, so its journal never counts. Opening read-write is not a write; only an
+//   observed write or a new file is.
+const STORE_FILE_RE = /ruvector|\.rvf$/
+export function fallbackEvidence({ recs, target, fdObs, bPid, files, seedFiles }) {
   const base = path.basename(target)
-  const lock = `${target}.agentdb.lock`
-  const idmap = `${target}.idmap.json`
-  const named = (p) => {
-    const b = path.basename(String(p ?? ''))
-    return b === base || b.startsWith(`${base}.`) || b.startsWith(`.${base}.`)
+  const dir = path.dirname(target)
+  const ownName = (p) => {
+    if (!p) return false
+    const s = String(p)
+    const b = path.basename(s)
+    return (
+      path.dirname(s) === dir &&
+      (b === base || b.startsWith(`${base}.`) || b.startsWith(`.${base}.`))
+    )
   }
-  const ops = (recs ?? []).filter((r) => r.op !== 'loaded')
-  const held = (fdObs ?? []).filter((o) => o.pid === bPid && o.path === target)
-  const writes = (o) => (parseInt(o.flags, 8) & 3) !== 0
-  const seeded = new Set((seedFiles ?? []).map((x) => x.path))
-  const wrote =
-    ops.some((r) => r.ok === true && r.op === 'openSync' && r.flags === 'wx' && r.path === lock) ||
-    ops.some(
+  const ok = (recs ?? []).filter((r) => r.ok === true)
+  const held = (fdObs ?? []).some((o) => o.pid === bPid && o.path === target)
+  const writeFlags = (r) => r.op === 'openSync' && /[wa+]/.test(r.flags ?? '')
+  const touched =
+    held || ok.some((r) => r.path === target && ['openSync', 'readFileSync'].includes(r.op))
+  const targetHeld =
+    held ||
+    ok.some(
       (r) =>
-        r.ok === true &&
-        ((r.op === 'writeFileSync' && [target, idmap].includes(r.path)) ||
-          (r.op === 'renameSync' && [target, idmap].includes(r.to)) ||
-          (r.op === 'openSync' && r.path === target && /[wa+]/.test(r.flags ?? '')))
-    ) ||
-    held.some(writes) ||
-    Boolean(control && (files ?? []).some((x) => /\.rvf$/.test(x.path) && !seeded.has(x.path)))
-  const touched = wrote || held.length > 0 || ops.some((r) => named(r.path) || named(r.to))
-  return { touched, wrote }
+        (r.path === target &&
+          (writeFlags(r) || ['writeFileSync', 'unlinkSync', 'rmSync'].includes(r.op))) ||
+        (r.op === 'renameSync' && r.to === target)
+    )
+  const elsewhere = (p) => Boolean(p) && !ownName(p) && STORE_FILE_RE.test(path.basename(p))
+  const seeded = new Set((seedFiles ?? []).map((x) => x.path))
+  const wroteElsewhere =
+    ok.some(
+      (r) =>
+        ((r.op === 'writeFileSync' || writeFlags(r)) && elsewhere(r.path)) ||
+        (r.op === 'renameSync' && elsewhere(r.to))
+    ) || (files ?? []).some((x) => !seeded.has(x.path) && elsewhere(x.path))
+  return { touched, targetHeld, wroteElsewhere }
 }
 // V-13m-store-ops: each process's store-file calls, counted, with the target, its persist
 // lock and its persist temp named by role. null records (no preload) read "unread".
@@ -209,13 +224,17 @@ const kindOf = (hex) => {
   return hex ? `unrecognised (magic ${hex})` : 'empty or unread'
 }
 // native-off (target absent at start; B alone). A file there afterwards that is not redb is FAIL
-// on its own evidence: nothing else ran. Absent: PASS only if the fallback's write was seen to go
-// elsewhere. Present and redb: INVALID, since nothing native ran to create it.
+// on its own evidence: nothing else ran. Absent: INVALID if the target existed in B's hands
+// during the run; PASS only if the fallback's write was seen landing elsewhere. Present and
+// redb: INVALID, since nothing native ran to create it.
 export function nativeOffVerdict(s, hex, ev) {
-  if (s?.exists === false)
-    return ev?.wrote
-      ? { status: 'PASS', reason: 'the target is still absent; the fallback wrote elsewhere' }
+  if (s?.exists === false) {
+    if (ev?.targetHeld)
+      return { status: 'INVALID', reason: 'the target existed during the run and is gone; rerun' }
+    return ev?.wroteElsewhere
+      ? { status: 'PASS', reason: 'the target stayed absent; the fallback wrote elsewhere' }
       : { status: 'INVALID', reason: 'the target is absent and no fallback write was seen; rerun' }
+  }
   if (headOf(hex).startsWith('redb'))
     return { status: 'INVALID', reason: 'a redb target appeared with no native backend; rerun' }
   return {
@@ -223,22 +242,20 @@ export function nativeOffVerdict(s, hex, ev) {
     reason: `the fallback session left a ${kindOf(hex)} file at the path the native backend opens as redb`,
   }
 }
-// native-off-present (redb target at start; B alone). Any change to its bytes, size or inode,
-// or losing redb magic, is FAIL. Unchanged: PASS only if the fallback reached the file.
+// native-off-present (redb target at start; B alone). Any change to its bytes, size, inode,
+// mtime or ctime, or losing redb magic, is FAIL (an identical-bytes rewrite still moves the
+// times). Unchanged: PASS only if the fallback opened or read the file itself.
 export function nativeOffPresentVerdict(before, after, hex, ev) {
-  const same =
-    after?.exists === true &&
-    after.sha256 === before?.sha256 &&
-    after.size === before?.size &&
-    after.ino === before?.ino
+  const fields = ['sha256', 'size', 'ino', 'mtimeMs', 'ctimeMs']
+  const changed = after?.exists ? fields.filter((k) => after[k] !== before?.[k]) : []
   const isRedb = headOf(hex).startsWith('redb')
-  if (!same || !isRedb)
+  if (!after?.exists || changed.length || !isRedb)
     return {
       status: 'FAIL',
       reason: !after?.exists
         ? 'the fallback session removed the redb target'
         : isRedb
-          ? `the fallback session changed the redb target's bytes, size or inode (${after.size} B)`
+          ? `the fallback session changed the redb target (${changed.join(', ')})`
           : `the fallback session changed the redb target into a ${kindOf(hex)} file`,
     }
   return ev?.touched
@@ -278,8 +295,11 @@ export function allowedGate(g) {
     reasons.push('the target existed (or was unreadable) before the simultaneous release')
   if (g.arm === 'native-off' && g.beforeRelease?.exists !== false)
     reasons.push('the target existed (or was unreadable) before the native-off start')
-  if (g.arm === 'native-off-present' && !(g.beforeRelease?.exists && g.beforeRelease.sha256))
-    reasons.push('the redb target was missing (or unreadable) before the native-off-present start')
+  if (
+    g.arm === 'native-off-present' &&
+    !(g.beforeRelease?.exists && g.beforeRelease.sha256 && headOf(g.beforeHead).startsWith('redb'))
+  )
+    reasons.push('no readable redb target before the native-off-present start')
   if (NATIVE_ARMS.includes(g.arm)) {
     // Known-positives: the fallback happened and the stub caused it. Whether its write was
     // seen is judged by the arm's verdict (fallbackEvidence), so a FAIL is never hidden here.

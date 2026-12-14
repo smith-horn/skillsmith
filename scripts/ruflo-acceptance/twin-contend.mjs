@@ -314,8 +314,10 @@ async function contendAllowed(o) {
   let B
   let w2
   let beforeRelease
+  let beforeHead = null
   if (NATIVE_ARMS.includes(o.arm)) {
     beforeRelease = snaps.beforeStart = snapshot(o.target)
+    beforeHead = magicOf(o.target).hex
     w2 = watch(o.target, 2)
     B = startProbe('B', 'twin-allowed-b-plan.json', {
       preloads: [STORE, 'twin-native-off.mjs'],
@@ -382,7 +384,6 @@ async function contendAllowed(o) {
     target: o.target,
     fdObs: [...(w.o2?.observations ?? []), ...(w.o3?.observations ?? [])],
     bPid: data.pids.B,
-    control: Boolean(o.control),
     files: inv.files,
     seedFiles: sd.inv.files,
   })
@@ -400,6 +401,7 @@ async function contendAllowed(o) {
     waits,
     arm: o.arm,
     beforeRelease,
+    beforeHead,
     inventoryErrors: inv.errors,
     storeOps,
     nativeOff,

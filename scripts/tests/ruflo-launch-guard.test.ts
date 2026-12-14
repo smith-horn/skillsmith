@@ -1367,9 +1367,7 @@ describe('ruflo-launch-guard.mjs (ADR-170 §§ 4, 7)', () => {
     })
   }
 
-  // Cleanup happens per-process-exit (mktemp dirs under the OS tmpdir), but
-  // best-effort explicit cleanup keeps a long-lived CI runner tidy too.
-  // ---- SMI-7320 D-10 (exit 8): the vector store must be redb, or created once by marker
+  // ---- SMI-7320 D-10 (exit 8): the vector store must be redb; absence needs the marker
 
   /** Exit-8 output names the store and points to the owner-approved re-creation. */
   function expectStoreRecovery(output: string, cwd: string): void {
@@ -1399,6 +1397,12 @@ describe('ruflo-launch-guard.mjs (ADR-170 §§ 4, 7)', () => {
     ],
     ['a SQLite file', Buffer.from('SQLite format 3\0'), '53514c69'],
     ['an empty file', Buffer.alloc(0), '(empty)'],
+    // Near misses: every byte of the 4-byte magic is checked, not a prefix of it.
+    ['"rubb"', Buffer.from('rubb\x1a\x0a'), '72756262'],
+    ['"redx"', Buffer.from('redx\x1a\x0a'), '72656478'],
+    ['"r" (1 byte)', Buffer.from('r'), 'first bytes 72 '],
+    ['"re" (2 bytes)', Buffer.from('re'), 'first bytes 7265 '],
+    ['"red" (3 bytes)', Buffer.from('red'), 'first bytes 726564 '],
   ] as const) {
     it.skipIf(!canRun)(
       `store: ${name} refuses with exit 8 and is left untouched (${skipReason})`,
@@ -1442,50 +1446,82 @@ describe('ruflo-launch-guard.mjs (ADR-170 §§ 4, 7)', () => {
   )
 
   it.skipIf(!canRun)(
-    `store: a marker authorises exactly one start; it is consumed, and the next start refuses (${skipReason})`,
+    `store: an unreadable store (a directory at its path) refuses with exit 8, not as absent (${skipReason})`,
+    async () => {
+      const cwd = scratchCwd()
+      rmSync(storePathOf(cwd))
+      mkdirSync(storePathOf(cwd))
+      writeFileSync(markerPathOf(cwd), '')
+      const r = await runGuard(cwd, makeCliPath(cwd))
+      expect(r.status, `output: ${r.output}`).toBe(8)
+      expect(r.output).toContain('is unreadable')
+      // A marker present doesn't turn "unreadable" into "absent".
+      expect(r.output).not.toContain('creation marker present')
+      expect(existsSync(markerPathOf(cwd))).toBe(true)
+    }
+  )
+
+  it.skipIf(!canRun)(
+    `store: an absent store with a marker proceeds; the guard never consumes the marker or creates the store (${skipReason})`,
     async () => {
       const cwd = scratchCwd()
       const cliPath = makeCliPath(cwd)
       rmSync(storePathOf(cwd))
       writeFileSync(markerPathOf(cwd), '')
-      const first = await runGuard(cwd, cliPath)
-      expect(first.status, `output: ${first.output}`).toBe(0)
-      expect(first.output).toContain('creation marker consumed')
-      expect(existsSync(markerPathOf(cwd))).toBe(false)
-      // The guard never creates the store itself.
-      expect(existsSync(storePathOf(cwd))).toBe(false)
-      const second = await runGuard(cwd, cliPath)
-      expect(second.status, `output: ${second.output}`).toBe(8)
-      expect(second.output).toContain('no creation marker')
+      for (const n of [1, 2]) {
+        const r = await runGuard(cwd, cliPath)
+        expect(r.status, `start ${n} output: ${r.output}`).toBe(0)
+        expect(r.output).toContain('creation marker present')
+        expect(existsSync(markerPathOf(cwd)), `start ${n}`).toBe(true)
+        expect(existsSync(storePathOf(cwd)), `start ${n}`).toBe(false)
+      }
+      // Once the operator removes the marker, absence refuses again.
+      rmSync(markerPathOf(cwd))
+      const after = await runGuard(cwd, cliPath)
+      expect(after.status, `output: ${after.output}`).toBe(8)
+      expect(after.output).toContain('no creation marker')
     }
   )
 
   it.skipIf(!canRun)(
-    `store: two launchers racing for one marker: exactly one proceeds (${skipReason})`,
+    `store: a later refusal (a live state.lock, exit 5) leaves the marker in place (${skipReason})`,
     async () => {
-      const cwd = scratchCwd()
-      const cliPath = makeCliPath(cwd)
-      rmSync(storePathOf(cwd))
-      writeFileSync(markerPathOf(cwd), '')
-      const [a, b] = await Promise.all([runGuard(cwd, cliPath), runGuard(cwd, cliPath)])
-      note(`store race: exits ${a.status} and ${b.status}`)
-      expect([a.status, b.status].sort(), `A: ${a.output} | B: ${b.output}`).toEqual([0, 8])
+      const sleeper = spawnSleeper()
+      try {
+        const cwd = scratchCwd()
+        rmSync(storePathOf(cwd))
+        writeFileSync(markerPathOf(cwd), '')
+        writeLockFile(
+          realLockPathOf(cwd),
+          passingRecord({ pid: sleeper.pid, acquiredAt: Date.now() }),
+          60000
+        )
+        const r = await runGuard(cwd, makeCliPath(cwd))
+        expect(r.status, `output: ${r.output}`).toBe(5)
+        // It got past the store check (the marker permitted absence) and refused later.
+        expect(r.output).toContain('creation marker present')
+        expect(existsSync(markerPathOf(cwd))).toBe(true)
+      } finally {
+        sleeper.kill()
+      }
     }
   )
 
   it.skipIf(!canRun)(
-    `store: a marker that cannot be consumed refuses rather than proceeding (${skipReason})`,
+    `store: a marker that is not a regular file refuses with exit 8 (${skipReason})`,
     async () => {
       const cwd = scratchCwd()
       rmSync(storePathOf(cwd))
-      // A directory at the marker path: unlink fails with EISDIR/EPERM, not ENOENT.
       mkdirSync(markerPathOf(cwd))
       const r = await runGuard(cwd, makeCliPath(cwd))
       expect(r.status, `output: ${r.output}`).toBe(8)
-      expect(r.output).toContain('could not be consumed')
+      expect(r.output).toContain('is not a regular file')
+      expectStoreRecovery(r.output, cwd)
     }
   )
 
+  // Cleanup happens per-process-exit (mktemp dirs under the OS tmpdir), but
+  // best-effort explicit cleanup keeps a long-lived CI runner tidy too.
   it.skipIf(!canRun)('cleanup', () => {
     for (const dir of dirs) rmSync(dir, { recursive: true, force: true })
   })
