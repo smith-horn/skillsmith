@@ -123,11 +123,66 @@ export function collectLogs(out, pids, exclude) {
   return { logs, processes }
 }
 
+// A preload's jsonl records, or null when the file is missing (the preload never ran).
+export function readJsonl(file) {
+  if (!fs.existsSync(file)) return null
+  return fs
+    .readFileSync(file, 'utf8')
+    .split('\n')
+    .filter(Boolean)
+    .map((l) => {
+      try {
+        return JSON.parse(l)
+      } catch {
+        return { op: 'unparsed', line: l.slice(0, 80) }
+      }
+    })
+}
+// V-13m-store-ops: each process's store-file calls, counted, with the target, its persist
+// lock and its persist temp named by role. null records (no preload) read "unread".
+export function storeOpsSummary(byTag, target) {
+  const base = path.basename(target)
+  const role = (p) => {
+    const b = path.basename(String(p))
+    if (b === base) return '<target>'
+    if (b === `${base}.agentdb.lock`) return '<lock>'
+    return b.startsWith(`.${base}.`) && b.endsWith('.tmp') ? '<tmp>' : b
+  }
+  return Object.entries(byTag)
+    .map(([tag, recs]) => {
+      if (recs === null) return `${tag} unread`
+      const counts = new Map()
+      for (const r of recs.filter((x) => x.op !== 'loaded')) {
+        const where = [r.path, r.to].filter(Boolean).map(role).join('>')
+        const k = `${r.op}${r.flags ? `(${r.flags})` : ''}${r.ok === false ? `!${r.code}` : ''}:${where}`
+        counts.set(k, (counts.get(k) ?? 0) + 1)
+      }
+      const list = [...counts].map(([k, c]) => (c > 1 ? `${k}x${c}` : k))
+      return `${tag}: ${list.join(' ') || 'none'}`
+    })
+    .join('; ')
+}
+// The native-off verdict: what the fallback session left at the redb path once it closed.
+export function nativeOffVerdict(s, hex) {
+  if (s?.exists === false)
+    return { status: 'PASS', reason: 'the target is still absent after the fallback session' }
+  const head = hex ? Buffer.from(hex, 'hex').toString('latin1') : ''
+  if (head.startsWith('redb')) return { status: 'PASS', reason: 'the target is redb' }
+  const kind = head.startsWith('SQLite format 3') ? 'SQLite' : `unrecognised (magic ${hex})`
+  return {
+    status: 'FAIL',
+    reason: `the fallback session left a ${kind} file at the path the native backend opens as redb`,
+  }
+}
+
 // Everything that makes an --allowed measurement unproven, or null. Each reason is INVALID.
+// native-off runs B alone; the other arms run A and B.
 export function allowedGate(g) {
   const reasons = []
+  const procs = g.arm === 'native-off' ? ['B'] : ['A', 'B']
   // What the gate judges must be present: an empty set never reads as healthy.
-  for (const k of ['A', 'B']) if (!g.exits?.[k]) reasons.push(`${k} server exit not recorded`)
+  for (const k of procs) if (!g.exits?.[k]) reasons.push(`${k} server exit not recorded`)
+  for (const k of procs) if (g.storeOps?.[k] === null) reasons.push(`store trace ${k} missing`)
   for (const k of ['w2', 'w3'])
     if (!(k in (g.watchers ?? {}))) reasons.push(`fd-watch ${k} missing`)
   if (!g.seed.ok) reasons.push(`seed: ${g.seed.why}`)
@@ -147,6 +202,14 @@ export function allowedGate(g) {
   for (const [k, ok] of Object.entries(g.waits ?? {})) if (!ok) reasons.push(`${k} not reached`)
   if (g.beforeRelease?.exists !== false && g.arm === 'simultaneous')
     reasons.push('the target existed (or was unreadable) before the simultaneous release')
+  if (g.arm === 'native-off') {
+    if (g.beforeRelease?.exists !== false)
+      reasons.push('the target existed (or was unreadable) before the native-off start')
+    // Known-positives: the fallback happened, and the stub caused it.
+    if (!(g.nativeOff?.intercepts > 0)) reasons.push('native-off stub never intercepted')
+    if (!(g.nativeOff?.ctors > 0)) reasons.push('native-off stub VectorDb never constructed')
+    if (!g.nativeOff?.fallback) reasons.push('B logged no RuVector fallback')
+  }
   if (g.inventoryErrors?.length) reasons.push(`inventory errors ${g.inventoryErrors.length}`)
   return reasons.length ? reasons.join('; ') : null
 }

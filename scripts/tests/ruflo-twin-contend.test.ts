@@ -24,6 +24,8 @@ const FILES = [
   'twin-judges.mjs',
   'twin-embed-judge.mjs',
   'twin-trace-hook.mjs',
+  'twin-store-trace.mjs',
+  'twin-native-off.mjs',
   'twin-contend.mjs',
   'twin-contend-lib.mjs',
   'mcp-probe.mjs',
@@ -61,55 +63,101 @@ const INIT = '[AgentDB] Initialized with better-sqlite3 + ruvector vector backen
 // The fake CLI. Knobs: FAKE_LINGER_MS (ignore SIGTERM, exit that long after stdin closes),
 // FAKE_FAIL_TOOL (reply isError for that tool), FAKE_NO_AGENTDB (print nothing, open nothing),
 // FAKE_CREATE_AT_START (every server after the seed opens the target at startup),
-// FAKE_LEFTOVER (the seed leaves <target>.agentdb.lock).
+// FAKE_LEFTOVER (the seed leaves <target>.agentdb.lock), FAKE_FALLBACK_N (server number N,
+// the seed being 1, logs the RuVector fallback instead of opening the target),
+// FAKE_NEED_SESSION (hooks_session-end fails without <srv>/.claude-flow/sessions/current.json,
+// as 3.84.0's does), FAKE_NATIVE (every server after the seed imports 'ruvector' from
+// <root>/pkg/backends/ruvector/<FAKE_NATIVE_FILE or RuVectorBackend.js> and constructs its
+// VectorDb; a throw is the fallback), FAKE_SQLITE_PERSIST (a fallback server's session-end
+// writes SQLite to an absent target the way db-fallback.js persistSqlJsDatabase does).
 const FAKE = `
 import fs from 'node:fs'
 import path from 'node:path'
+import { pathToFileURL } from 'node:url'
 const E = process.env, target = E.FAKE_TARGET, srv = E.FAKE_SRV
 const nf = path.join(srv, '.fake-n')
 const n = (fs.existsSync(nf) ? Number(fs.readFileSync(nf, 'utf8')) : 0) + 1
 fs.writeFileSync(nf, String(n))
 let fd = null
+let fellBack = false
 const open = () => {
   if (fd !== null) return
   fd = fs.openSync(target, 'a+')
   if (fs.fstatSync(fd).size === 0) fs.writeSync(fd, Buffer.from('726564621a0aa90d0a02000000100000', 'hex'))
 }
+async function nativeFails() {
+  if (Number(E.FAKE_FALLBACK_N) === n) return true
+  if (!E.FAKE_NATIVE || n === 1) return false
+  const dir = path.join(srv, '..', 'pkg', 'backends', 'ruvector')
+  fs.mkdirSync(dir, { recursive: true })
+  const file = path.join(dir, E.FAKE_NATIVE_FILE ?? 'RuVectorBackend.js')
+  fs.writeFileSync(file, "export default async () => { const m = await import('ruvector'); return new m.VectorDb() }\\n")
+  try {
+    await (await import(pathToFileURL(file).href)).default()
+    return false
+  } catch {
+    return true
+  }
+}
+function persist() {
+  if (!E.FAKE_SQLITE_PERSIST || !fellBack || fs.existsSync(target)) return
+  const lock = target + '.agentdb.lock'
+  fs.closeSync(fs.openSync(lock, 'wx'))
+  const tmp = path.join(path.dirname(target), '.' + path.basename(target) + '.' + process.pid + '.u.tmp')
+  fs.writeFileSync(tmp, Buffer.concat([Buffer.from('SQLite format 3\\0'), Buffer.alloc(16)]))
+  fs.renameSync(tmp, target)
+  fs.unlinkSync(lock)
+}
 if (E.FAKE_CREATE_AT_START && n > 1) open()
 if (E.FAKE_LINGER_MS) process.on('SIGTERM', () => {})
 const reply = (id, result) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id, result }) + '\\n')
+const fail = (id) => reply(id, { isError: true, content: [{ type: 'text', text: '{"success":false}' }] })
+async function handle(m) {
+  if (m.id === undefined) return
+  const name = m.params?.name
+  if (m.method === 'initialize') return reply(m.id, {})
+  if (name && name === E.FAKE_FAIL_TOOL) return fail(m.id)
+  if (name === 'memory_bridge_status') {
+    for (const s of ['memory.db', 'agentdb-memory.db']) {
+      const p = path.join(srv, '.swarm', s)
+      if (!fs.existsSync(p)) fs.writeFileSync(p, 'SQLite format 3\\0')
+    }
+    if (!E.FAKE_NO_AGENTDB) {
+      console.error(${JSON.stringify(USING)})
+      if (await nativeFails()) {
+        fellBack = true
+        console.error('[AgentDB] RuVector initialization failed, trying RVF backend')
+        console.error('[AgentDB] Falling back to sql.js RVF backend')
+      } else {
+        open()
+        console.error(${JSON.stringify(INIT)})
+      }
+    }
+    if (E.FAKE_LEFTOVER && n === 1) fs.writeFileSync(target + '.agentdb.lock', '1')
+  }
+  if (name === 'hooks_session-end') {
+    const session = path.join(srv, '.claude-flow', 'sessions', 'current.json')
+    if (E.FAKE_NEED_SESSION && !fs.existsSync(session)) return fail(m.id)
+    persist()
+  }
+  reply(m.id, { content: [{ type: 'text', text: '{"success":true}' }] })
+}
 let buf = ''
+let chain = Promise.resolve()
 process.stdin.on('data', (c) => {
   buf += c
   let i
   while ((i = buf.indexOf('\\n')) >= 0) {
     const m = JSON.parse(buf.slice(0, i))
     buf = buf.slice(i + 1)
-    if (m.id === undefined) continue
-    const name = m.params?.name
-    if (m.method === 'initialize') { reply(m.id, {}); continue }
-    if (name && name === E.FAKE_FAIL_TOOL) {
-      reply(m.id, { isError: true, content: [{ type: 'text', text: '{"success":false}' }] })
-      continue
-    }
-    if (name === 'memory_bridge_status') {
-      for (const s of ['memory.db', 'agentdb-memory.db']) {
-        const p = path.join(srv, '.swarm', s)
-        if (!fs.existsSync(p)) fs.writeFileSync(p, 'SQLite format 3\\0')
-      }
-      if (!E.FAKE_NO_AGENTDB) {
-        console.error(${JSON.stringify(USING)})
-        open()
-        console.error(${JSON.stringify(INIT)})
-      }
-      if (E.FAKE_LEFTOVER && n === 1) fs.writeFileSync(target + '.agentdb.lock', '1')
-    }
-    reply(m.id, { content: [{ type: 'text', text: '{"success":true}' }] })
+    chain = chain.then(() => handle(m))
   }
 })
 process.stdin.on('end', () => {
-  if (fd !== null) fs.closeSync(fd)
-  setTimeout(() => process.exit(0), Number(E.FAKE_LINGER_MS ?? 0))
+  chain.then(() => {
+    if (fd !== null) fs.closeSync(fd)
+    setTimeout(() => process.exit(0), Number(E.FAKE_LINGER_MS ?? 0))
+  })
 })
 `
 function contend(arm: string, knobs: Record<string, string> = {}, extra: string[] = []) {
@@ -152,7 +200,7 @@ const lib = async (t: string) =>
   await import(pathToFileURL(path.join(t, 'twin-contend-lib.mjs')).href)
 
 describe('contend --allowed: the measurement against a fake CLI', () => {
-  it('PASS on a clean sequential run: all six measurement rows, the server exits recorded', () => {
+  it('PASS on a clean sequential run: all seven measurement rows, the server exits recorded', () => {
     const { row, rec } = contend('sequential')
     expect([row.row, row.status], row.reason).toEqual(['V-13-allowed-sequential', 'PASS'])
     const names = rec.rows
@@ -165,8 +213,64 @@ describe('contend --allowed: the measurement against a fake CLI', () => {
       'V-13m-fdflags',
       'V-13m-inventory',
       'V-13m-stacks',
+      'V-13m-store-ops',
     ])
     expect([rec.exits.A.exited, rec.exits.B.exited]).toEqual([true, true])
+    // The store trace loaded in both servers and saw A's native open of the target.
+    const ops = rec.rows.find((x: { row: string }) => x.row === 'V-13m-store-ops').reason
+    expect(ops).toMatch(/^A: openSync\(a\+\):<target>; B: /)
+  }, 120_000)
+  it('the session file is written: a session-end that needs it succeeds (3.84.0 shape)', () => {
+    const { row, rec } = contend('sequential', { FAKE_NEED_SESSION: '1' })
+    expect([row.status, rec.plans.B], row.reason).toEqual(['PASS', []])
+  }, 120_000)
+  it('INVALID, not FAIL, when B falls back AND its session-end fails: the gate is not masked', () => {
+    const { row, rec } = contend('sequential', {
+      FAKE_FALLBACK_N: '3',
+      FAKE_FAIL_TOOL: 'hooks_session-end',
+    })
+    expect(row.status, row.reason).toBe('INVALID')
+    expect(rec.gate).toContain('plan step hooks-session-end failed (B)')
+    expect(row.reason).toContain('the allowlist judge would also FAIL (process B printed')
+  }, 120_000)
+  it('FAIL from the allowlist judge when B falls back and the measurement is proven', () => {
+    const { row, rec } = contend('sequential', { FAKE_FALLBACK_N: '3' })
+    expect([row.status, rec.gate], row.reason).toEqual(['FAIL', null])
+    expect(row.reason).toContain('RuVector initialization failed')
+  }, 120_000)
+})
+
+describe('contend --allowed --arm native-off: B alone, its native backend stubbed out', () => {
+  it('PASS when the fallback leaves the target absent; the stub provably caused the fallback', () => {
+    const { row, rec } = contend('native-off', { FAKE_NATIVE: '1' })
+    expect([row.row, row.status], row.reason).toEqual(['V-13-allowed-native-off', 'PASS'])
+    expect(rec.nativeOff).toEqual({ intercepts: 1, ctors: 1, fallback: true })
+    expect([rec.snaps.beforeStart, rec.snaps.bExit]).toEqual([{ exists: false }, { exists: false }])
+    expect(rec.exits.A).toBeUndefined()
+  }, 120_000)
+  it('FAIL when the fallback writes SQLite at the redb path; the persist is in V-13m-store-ops', () => {
+    const { row, rec } = contend('native-off', { FAKE_NATIVE: '1', FAKE_SQLITE_PERSIST: '1' })
+    expect([row.status, /left a SQLite file/.test(row.reason)], row.reason).toEqual(['FAIL', true])
+    const ops = rec.rows.find((x: { row: string }) => x.row === 'V-13m-store-ops').reason
+    for (const op of ['openSync(wx):<lock>', 'writeFileSync:<tmp>', 'renameSync:<tmp>><target>'])
+      expect(ops, op).toContain(op)
+  }, 120_000)
+  it('INVALID when the backend is imported from elsewhere: a fallback the stub did not cause', () => {
+    const { row, rec } = contend('native-off', {
+      FAKE_NATIVE: '1',
+      FAKE_NATIVE_FILE: 'OtherBackend.js',
+    })
+    expect([row.status, rec.nativeOff.fallback], row.reason).toEqual(['INVALID', true])
+    expect(row.reason).toContain('native-off stub never intercepted')
+    // The fallback is native-off's stimulus, so the allowlist judge is never cited for it.
+    expect(row.reason).not.toContain('allowlist judge')
+  }, 120_000)
+  it('INVALID when nothing falls back at all', () => {
+    const { row } = contend('native-off')
+    expect([row.status, row.reason.includes('B logged no RuVector fallback')], row.reason).toEqual([
+      'INVALID',
+      true,
+    ])
   }, 120_000)
   it('PASS on a clean simultaneous run, released from the start gate', () => {
     const { row, rec } = contend('simultaneous', {}, ['--control'])
@@ -371,8 +475,54 @@ describe('twin-contend-lib: instruments and the gate', () => {
       ['exits', { A: { exited: false, state: 'running' } }, 'A server did not exit'],
       ['plans', { B: ['hooks-session-end'] }, 'plan step hooks-session-end failed (B)'],
       ['seed', { ok: false, why: 'leftovers [x]' }, 'seed: leftovers'],
+      ['storeOps', { A: [], B: null }, 'store trace B missing'],
     ] as const)
       expect(allowedGate({ ...g, [k]: v }) ?? '(null: nothing named)', `${k} ${why}`).toContain(why)
+    // native-off: B alone; its stub, constructor and fallback are each required.
+    const off = {
+      ...g,
+      arm: 'native-off',
+      exits: { B: { exited: true } },
+      plans: { B: [] },
+      storeOps: { B: [] },
+      nativeOff: { intercepts: 1, ctors: 1, fallback: true },
+    }
+    expect(allowedGate(off)).toBeNull()
+    for (const [v, why] of [
+      [{ intercepts: 0, ctors: 1, fallback: true }, 'native-off stub never intercepted'],
+      [{ intercepts: 1, ctors: 0, fallback: true }, 'native-off stub VectorDb never constructed'],
+      [{ intercepts: 1, ctors: 1, fallback: false }, 'B logged no RuVector fallback'],
+    ] as const)
+      expect(allowedGate({ ...off, nativeOff: v }) ?? '(null)', why).toContain(why)
+    expect(allowedGate({ ...off, beforeRelease: { exists: true } }) ?? '(null)').toContain(
+      'before the native-off start'
+    )
+    expect(allowedGate({ ...off, exits: {} }) ?? '(null)').toContain('B server exit not recorded')
+  })
+  it('nativeOffVerdict: absent or redb PASS; SQLite or anything else at the redb path FAILs', async () => {
+    const c = twin()
+    const { nativeOffVerdict } = await lib(c.t)
+    const hex = (s: string) => Buffer.from(s, 'latin1').toString('hex')
+    expect(nativeOffVerdict({ exists: false }, null).status).toBe('PASS')
+    expect(nativeOffVerdict({ exists: true }, hex('redb\x1a\x0a')).status).toBe('PASS')
+    const sq = nativeOffVerdict({ exists: true }, hex('SQLite format 3\0'))
+    expect([sq.status, sq.reason.includes('SQLite')]).toEqual(['FAIL', true])
+    expect(nativeOffVerdict({ exists: true }, hex('JUNK')).reason).toContain('unrecognised')
+  })
+  it('storeOpsSummary: counted by role, failures with their errno, a missing trace unread', async () => {
+    const c = twin()
+    const { storeOpsSummary } = await lib(c.t)
+    const t = '/s/.swarm/agentdb-memory.db.ruvector'
+    const recs = [
+      { op: 'loaded' },
+      { op: 'readFileSync', path: t, ok: true },
+      { op: 'readFileSync', path: t, ok: true },
+      { op: 'openSync', flags: 'wx', path: `${t}.agentdb.lock`, ok: false, code: 'EEXIST' },
+      { op: 'renameSync', path: '/s/.swarm/.agentdb-memory.db.ruvector.7.u.tmp', to: t, ok: true },
+    ]
+    expect(storeOpsSummary({ A: [{ op: 'loaded' }], B: recs, C: null }, t)).toBe(
+      'A: none; B: readFileSync:<target>x2 openSync(wx)!EEXIST:<lock> renameSync:<tmp>><target>; C unread'
+    )
   })
   it('decide: a log FAIL wins over the gate; the gate wins over the file verdict', async () => {
     const c = twin()
@@ -393,6 +543,23 @@ describe('twin-contend-lib: instruments and the gate', () => {
       decide({ ...d, agentdbLogs: { A: clean, B: '[AgentDB] Falling back to HNSWLib' } }, 'x')
         .status
     ).toBe('FAIL')
+  })
+  it('decideAllowed: the gate wins over a log FAIL and names it; native-off reads the target', async () => {
+    const c = twin()
+    const { decideAllowed } = await import(pathToFileURL(path.join(c.t, 'twin-contend.mjs')).href)
+    const fb = {
+      agentdbLogs: { B: '[AgentDB] RuVector initialization failed, trying RVF backend' },
+    }
+    const v = decideAllowed(fb, 'plan step x failed (B)', 'sequential', null)
+    expect([v.status, v.reason.includes('allowlist judge would also FAIL')]).toEqual([
+      'INVALID',
+      true,
+    ])
+    expect(decideAllowed(fb, null, 'sequential', null).status).toBe('FAIL')
+    // native-off ignores the (intended) fallback line and judges what is at the target.
+    expect(
+      decideAllowed({ ...fb, magic: null }, null, 'native-off', { exists: false }).status
+    ).toBe('PASS')
   })
 })
 

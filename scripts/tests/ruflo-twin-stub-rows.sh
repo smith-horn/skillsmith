@@ -25,7 +25,7 @@ CTL="sha256:$(printf '%064d' 0 | tr 0 b)"
 NETSHOOT=nicolaka/netshoot@sha256:7f08c4aff13ff61a35d30e30c5c1ea8396eac6ab4ce19fd02d5a4b3b5d0d09a2
 LIVE_LINE='readonly DOCKER_BIN=/usr/local/bin/docker'
 # The D-10 measurement rows (COLLECTED), pinned here independently of the runner's own list.
-MROWS='V-13m-seed V-13m-snapshot-control V-13m-snapshots V-13m-fdflags V-13m-inventory V-13m-stacks'
+MROWS='V-13m-seed V-13m-snapshot-control V-13m-snapshots V-13m-fdflags V-13m-inventory V-13m-stacks V-13m-store-ops'
 export DOCKER_HOST=tcp://127.0.0.1:9 NODE_OPTIONS=--require=/nonexistent-preload.js DOCKER_API_VERSION=1.0 \
   DOCKER_DEFAULT_PLATFORM=linux/s390x
 
@@ -164,7 +164,7 @@ fresh() { # reset stub state and outputs; default fixtures: every row PASS
   printf 'VERDICT V-2b-negative PASS x\nVERDICT V-2b-a PASS x\nVERDICT V-2b-b PASS x\nVERDICT R-6 PASS x\n' >"$S/h.embed"
   local arm mrow
   { printf 'VERDICT V-13 PASS x\nVERDICT V-13-control PASS x\n'
-    for arm in sequential simultaneous; do printf 'VERDICT V-13-allowed-%s PASS x\nVERDICT V-13-allowed-%s-control PASS x\n' "$arm" "$arm"; done
+    for arm in sequential simultaneous native-off; do printf 'VERDICT V-13-allowed-%s PASS x\nVERDICT V-13-allowed-%s-control PASS x\n' "$arm" "$arm"; done
     for mrow in $MROWS; do printf 'COLLECTED %s n\n' "$mrow"; done; } >"$S/h.contend"
   printf 'VERDICT 5c PASS x\nVERDICT V-11-gen PASS x\nVERDICT V-11a PASS x\nVERDICT V-11b PASS x\nCOLLECTED V-11c n\n' >"$S/h.rehearse"
   printf '%s\n' 'drwxr-xr-x root/root 0 2026-11-17 03:29 ./' 'drwxr-xr-x root/root 0 2026-11-17 03:29 ./.swarm/' \
@@ -231,17 +231,18 @@ expected_calls() { # mode-words
       x_twin cand "$CAND" "$TC" && x_twin ctl "$CTL" "$TC" ;;
   esac
 }
+arm_of() { local p='' w; for w in "$@"; do [ "$p" = --arm ] && echo "$w"; p=$w; done; }
 contend_exec() { # mode-words -> the one harness exec a contend variant makes
-  local t=/srv/ruflo/.swarm/agentdb-memory.db.ruvector extra=''
+  local t=/srv/ruflo/.swarm/agentdb-memory.db.ruvector extra='' a
   case " $* " in *" --control "*) t=/srv/ruflo/ruvector.db ;; esac
-  case " $* " in *" --arm sequential "*) extra=' --allowed --arm sequential' ;; *" --arm simultaneous "*) extra=' --allowed --arm simultaneous' ;; esac
+  a=$(arm_of "$@") && [ -n "$a" ] && extra=" --allowed --arm $a"
   case " $* " in *" --control "*) extra="$extra --control" ;; esac
   echo "exec CID node /twin/twin-harness.mjs contend --target $t$extra"
 }
 contend_rows() { # mode-words -> the SUMMARY row names, in order
   local s='' a=''
   case " $* " in *" --control "*) s=-control ;; esac
-  case " $* " in *" --arm sequential "*) a=sequential ;; *" --arm simultaneous "*) a=simultaneous ;; esac
+  a=$(arm_of "$@")
   if [ -n "$a" ]; then echo "V-13-allowed-$a$s $MROWS "; else echo "V-13$s "; fi
 }
 actual_calls() {
@@ -266,7 +267,7 @@ env_positive() { # every stub call left an env file, and each shows the runner's
 # The exact /twin copy set (plan § Twin runner, amended for twin-judges.mjs and
 # twin-embed-judge.mjs): one line per twin listing the basenames docker cp'd to /twin/<name>.
 COPY_SET=$(printf '%s\n' twin-harness.mjs twin-judges.mjs twin-embed-judge.mjs twin-trace-hook.mjs mcp-probe.mjs \
-  fd-watch.mjs net-probe.mjs pin-bump-v1-plan.json twin-negative-plan.json twin-rehearse-plan.json \
+  fd-watch.mjs twin-store-trace.mjs twin-native-off.mjs net-probe.mjs pin-bump-v1-plan.json twin-negative-plan.json twin-rehearse-plan.json \
   twin-contend.mjs twin-contend-lib.mjs twin-allowed-a-plan.json twin-allowed-b-plan.json \
   expected-added-tools-3.84.0.txt ruflo-bridge-verdict.mjs is-main-module.mjs | LC_ALL=C sort | tr '\n' ' ')
 copy_sets() {
@@ -296,7 +297,7 @@ done
 # The two contend refusals, each for its own stated reason.
 for args in "contend $G --arm sequential" "contend $G --allowed"; do
   fresh && run $args
-  row "contend-pair-reason [$args]" "$(yes0 err_has 'contend: --allowed needs --arm sequential|simultaneous, and --arm needs --allowed')" "stderr: $(tr '\n' ' ' <"$CO/err.txt" | cut -c1-200)"
+  row "contend-pair-reason [$args]" "$(yes0 err_has 'contend: --allowed needs --arm sequential|simultaneous|native-off, and --arm needs --allowed')" "stderr: $(tr '\n' ' ' <"$CO/err.txt" | cut -c1-200)"
 done
 mkdir -p "$TMP/outside" && echo a >"$TMP/outside/x.tgz" && ln -s "$ARCH" "$CO/sh/backups/link.tgz"
 echo a >"$CO/sh/backups/a:b.tgz" && echo a >"$CO/sh/backups/a,b.tgz"
@@ -328,7 +329,8 @@ row version-contend-reason "$(yes0 err_has 'expected 3.56.1')" "reason"
 for m in "version" "probe --control-image $CTL" "natives" "offline" "embed --bridge on" "embed --bridge off" \
   "embed --bridge off --profile r6" "contend" "contend --control" "contend --allowed --arm sequential" \
   "contend --allowed --arm simultaneous" "contend --allowed --arm sequential --control" \
-  "contend --allowed --arm simultaneous --control" "rehearse --control-image $CTL --backup $ARCH"; do
+  "contend --allowed --arm simultaneous --control" "contend --allowed --arm native-off" \
+  "contend --allowed --arm native-off --control" "rehearse --control-image $CTL --backup $ARCH"; do
   fresh
   case "$m" in contend*--control) echo 3.56.1 >"$CO/state/version.${CAND#sha256:}" ;; esac
   run ${m%% *} $G ${m#"${m%% *}"}

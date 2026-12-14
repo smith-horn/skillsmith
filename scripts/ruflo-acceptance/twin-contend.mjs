@@ -3,16 +3,19 @@
 //   contend --target <path> [--control]
 //     A and B run twin-rehearse-plan.json under the trace hook on a fresh volume; fd-watch
 //     observes the target; V-13 (or V-13-control) is judged by contendVerdict.
-//   contend --target <path> --allowed --arm sequential|simultaneous [--control]
+//   contend --target <path> --allowed --arm sequential|simultaneous|native-off [--control]
 //     The D-10 measurement. Seeds the volume (a throwaway server calls memory_bridge_status
 //     once and EXITS, then only the target is deleted, so memory.db and agentdb-memory.db
-//     stay as the launcher's check 4(d) requires), then drives allowed tools only: A runs
-//     twin-allowed-a-plan.json and holds; B runs twin-allowed-b-plan.json (its
-//     hooks_session-end forces the close-time persist). sequential: B starts while A holds
-//     idle. simultaneous: both are released from one start file, so the target does not
-//     exist yet. Rows: V-13-allowed-<arm>[-control] (judged; INVALID whenever allowedGate
-//     finds the measurement unproven) and COLLECTED V-13m-seed, V-13m-snapshot-control,
-//     V-13m-snapshots, V-13m-fdflags, V-13m-inventory, V-13m-stacks.
+//     stay as the launcher's check 4(d) requires) and writes an active session file, then
+//     drives allowed tools only: A runs twin-allowed-a-plan.json and holds; B runs
+//     twin-allowed-b-plan.json, whose hooks_session-end reaches shutdownBridge (the
+//     close-time persist) only because of that session file. sequential: B starts while A
+//     holds idle. simultaneous: both are released from one start file, so the target does
+//     not exist yet. native-off: B alone, on the absent target, with twin-native-off.mjs
+//     failing its native backend. A and B also load twin-store-trace.mjs. Rows:
+//     V-13-allowed-<arm>[-control] (INVALID whenever allowedGate finds the measurement
+//     unproven, before any other judgement) and COLLECTED V-13m-seed, V-13m-snapshot-control,
+//     V-13m-snapshots, V-13m-fdflags, V-13m-inventory, V-13m-stacks, V-13m-store-ops.
 // Test-only options (scripts/tests/ruflo-twin-contend.test.ts; the runner never passes them):
 //   --twin-dir <dir> --cli <path> --stall-ms N --exit-ms N
 import { spawn } from 'node:child_process'
@@ -25,9 +28,12 @@ import {
   inventory,
   LEFTOVER_RE,
   magicOf,
+  nativeOffVerdict,
   planReport,
+  readJsonl,
   seedLeftovers,
   snapshot,
+  storeOpsSummary,
   waitServerExit,
 } from './twin-contend-lib.mjs'
 import {
@@ -46,7 +52,7 @@ import {
   walk,
 } from './twin-judges.mjs'
 
-export const ARMS = ['sequential', 'simultaneous']
+export const ARMS = ['sequential', 'simultaneous', 'native-off']
 let T = { twin: '/twin', cli: CLI, stallMs: 240000, exitMs: 60000 }
 const plan = (name) => path.join(T.twin, name)
 const f = (n) => path.join(OUT, `contend-${n}`)
@@ -60,7 +66,8 @@ const stackCount = (t) => readLog(t, 'stack').split('\n\n').filter(Boolean).leng
 
 // A probe session under the trace hook. hold: write <tag>.hold after the plan and wait for
 // <tag>.hold.go. startFile: wait after the handshake, before the plan, for the start file.
-function startProbe(tag, planName, { hold = true, startFile = null } = {}) {
+// preloads: further /twin preloads, imported after the trace hook in this order.
+function startProbe(tag, planName, { hold = true, startFile = null, preloads = [] } = {}) {
   const args = [
     path.join(T.twin, 'mcp-probe.mjs'),
     '--out',
@@ -72,9 +79,12 @@ function startProbe(tag, planName, { hold = true, startFile = null } = {}) {
   if (startFile) args.push('--start-file', startFile, '--start-timeout-ms', String(T.stallMs))
   args.push('--', 'sh', '-c', 'echo $$ > "$1"; exec node "$3" mcp start 2>"$2"')
   args.push('sh', f(`${tag}.pid`), f(`${tag}.stderr`), T.cli)
+  const imports = ['twin-trace-hook.mjs', ...preloads].map(
+    (p) => `--import=${path.join(T.twin, p)}`
+  )
   const c = spawn('node', args, {
     stdio: 'ignore',
-    env: { ...process.env, NODE_OPTIONS: `--import=${path.join(T.twin, 'twin-trace-hook.mjs')}` },
+    env: { ...process.env, NODE_OPTIONS: imports.join(' ') },
   })
   const s = {
     tag,
@@ -145,13 +155,27 @@ function observe(o, w, exclude) {
   }
 }
 
-// A non-approved [AgentDB] line in any process is positive evidence and FAILs first; an
-// unproven measurement (gate) is INVALID before anything that reads the target or watchers.
-export function decide(data, gate) {
-  const logFail = Object.entries(data.agentdbLogs ?? {})
+const logFailOf = (data) =>
+  Object.entries(data.agentdbLogs ?? {})
     .map(([k, l]) => judgeAgentdbLog(`process ${k}`, l))
-    .find((x) => x?.status === 'FAIL')
+    .find((x) => x?.status === 'FAIL') ?? null
+// Plain V-13: a non-approved [AgentDB] line in any process is positive evidence and FAILs
+// first; an unproven run (gate) is INVALID before anything that reads the target or watchers.
+export function decide(data, gate) {
+  const logFail = logFailOf(data)
   return logFail ?? (gate ? { status: 'INVALID', reason: `${gate}; rerun` } : contendVerdict(data))
+}
+// --allowed: the run exists to measure, so an unproven measurement is INVALID first, and the
+// allowlist judge's FAIL is named in its reason, never shown instead of it. native-off forces
+// the fallback, so it is judged by what the fallback left at the target, never by the log;
+// the other arms by decide().
+export function decideAllowed(data, gate, arm, finalSnap) {
+  if (gate) {
+    const lf = arm === 'native-off' ? null : logFailOf(data)
+    const also = lf ? `; the allowlist judge would also FAIL (${lf.reason})` : ''
+    return { status: 'INVALID', reason: `${gate}${also}; rerun` }
+  }
+  return arm === 'native-off' ? nativeOffVerdict(finalSnap, data.magic) : decide(data, null)
 }
 async function contendPlain(o) {
   const row = o.control ? 'V-13-control' : 'V-13'
@@ -194,7 +218,7 @@ async function contendPlain(o) {
     : data.magicError && `target unreadable: ${data.magicError}`
   const v = decide(data, gate || null)
   verdict(row, v.status, v.reason)
-  finish('contend', { ...data, observations: w })
+  finish('contend', { ...data, gate: gate || null, observations: w })
 }
 
 async function seed(o) {
@@ -249,19 +273,40 @@ async function snapshotControl(file) {
   return { s1, s2, s3, s4, stable, moved }
 }
 
+// hooks_session-end reaches shutdownBridge only with an active session file, and in 3.84.0
+// only the generated shell hook writes one (hooks-tools.ts loadActiveSessionState and the
+// session-end guard; MCP hooks_session-start writes none). The twin writes it, so B's
+// session-end runs the close-time persist this measurement exists for.
+function writeSessionFile() {
+  const file = path.join(SRV, '.claude-flow', 'sessions', 'current.json')
+  fs.mkdirSync(path.dirname(file), { recursive: true })
+  fs.writeFileSync(file, JSON.stringify({ id: 'twin-d10', startedAt: new Date().toISOString() }))
+}
+const STORE = 'twin-store-trace.mjs'
+const recsOf = (kind, t) =>
+  pidOf(t) ? readJsonl(path.join(OUT, `${kind}-${pidOf(t)}.jsonl`)) : null
+
 async function contendAllowed(o) {
   const row = `V-13-allowed-${o.arm}${o.control ? '-control' : ''}`
   const sd = await seed(o)
+  writeSessionFile()
   const control = await snapshotControl(sd.stores[0])
   const snaps = {}
   const w = {}
   const waits = {}
-  let A
+  let A = null
   let B
   let w2
   let beforeRelease
-  if (o.arm === 'sequential') {
-    A = startProbe('A', 'twin-allowed-a-plan.json')
+  if (o.arm === 'native-off') {
+    beforeRelease = snaps.beforeStart = snapshot(o.target)
+    w2 = watch(o.target, 2)
+    B = startProbe('B', 'twin-allowed-b-plan.json', {
+      preloads: [STORE, 'twin-native-off.mjs'],
+    })
+    waits['B backend line'] = await waitFor(() => B.line() || B.exited, T.stallMs)
+  } else if (o.arm === 'sequential') {
+    A = startProbe('A', 'twin-allowed-a-plan.json', { preloads: [STORE] })
     waits['A holding with a backend line'] =
       (await waitFor(() => (fs.existsSync(f('A.hold')) && A.line()) || A.exited, T.stallMs)) &&
       !A.exited
@@ -270,12 +315,12 @@ async function contendAllowed(o) {
     w.o1 = await w1()
     snaps.aIdle = snapshot(o.target)
     w2 = watch(o.target, 2)
-    B = startProbe('B', 'twin-allowed-b-plan.json')
+    B = startProbe('B', 'twin-allowed-b-plan.json', { preloads: [STORE] })
     waits['B backend line'] = await waitFor(() => B.line() || B.exited, T.stallMs)
   } else {
     const gate = f('start')
-    A = startProbe('A', 'twin-allowed-a-plan.json', { startFile: gate })
-    B = startProbe('B', 'twin-allowed-b-plan.json', { startFile: gate })
+    A = startProbe('A', 'twin-allowed-a-plan.json', { startFile: gate, preloads: [STORE] })
+    B = startProbe('B', 'twin-allowed-b-plan.json', { startFile: gate, preloads: [STORE] })
     const up = (t) => fs.existsSync(`${f(`${t}.json`)}.waiting`)
     waits['both sessions at the start gate'] =
       (await waitFor(() => (up('A') && up('B')) || A.exited || B.exited, T.stallMs)) &&
@@ -293,18 +338,27 @@ async function contendAllowed(o) {
   w.o3 = await w3()
   const exits = { B: await release(B) }
   snaps.bExit = snapshot(o.target)
-  exits.A = await release(A)
-  snaps.aExit = snapshot(o.target)
-  // w2 ran from before B (or the release) through both servers' exits.
+  if (A) {
+    exits.A = await release(A)
+    snaps.aExit = snapshot(o.target)
+  }
+  // w2 ran from before B (or the release) through every server's exit.
   w.o2 = await w2()
   // Released together, A has no "before B": the known-positive is A holding at all.
   if (o.arm === 'simultaneous')
     w.o1 = { observations: [...(w.o2?.observations ?? []), ...(w.o3?.observations ?? [])] }
   const inv = inventory(SRV, walk)
   const data = { ...observe(o, w, sd.pid ? [sd.pid] : []), arm: o.arm, exits }
-  const plans = {
-    A: planReport(readJson(f('A.json')), plan('twin-allowed-a-plan.json')),
-    B: planReport(readJson(f('B.json')), plan('twin-allowed-b-plan.json')),
+  const plans = { B: planReport(readJson(f('B.json')), plan('twin-allowed-b-plan.json')) }
+  if (A) plans.A = planReport(readJson(f('A.json')), plan('twin-allowed-a-plan.json'))
+  const storeOps = A
+    ? { A: recsOf('store', 'A'), B: recsOf('store', 'B') }
+    : { B: recsOf('store', 'B') }
+  const offRecs = o.arm === 'native-off' ? (recsOf('native-off', 'B') ?? []) : []
+  const nativeOff = {
+    intercepts: offRecs.filter((x) => x.kind === 'intercept').length,
+    ctors: offRecs.filter((x) => x.kind === 'ctor').length,
+    fallback: /RuVector initialization failed/.test(data.agentdbLogs?.B ?? ''),
   }
   // w1 runs only in the sequential arm; a watcher an arm doesn't use is left out, never faked.
   const watchers =
@@ -321,6 +375,8 @@ async function contendAllowed(o) {
     arm: o.arm,
     beforeRelease,
     inventoryErrors: inv.errors,
+    storeOps,
+    nativeOff,
   })
   const tagOf = (p) => (p === data.pids.A ? 'A' : p === data.pids.B ? 'B' : p)
   const flags = (x) =>
@@ -356,10 +412,14 @@ async function contendAllowed(o) {
     `${inv.files.length} files, ${inv.errors.length} errors; leftovers [${leftovers.join(' ')}]`
   )
   emit('COLLECTED', 'V-13m-stacks', null, `A ${stackCount('A')} stack(s), B ${stackCount('B')}`)
-  const v = decide(data, gate)
+  emit('COLLECTED', 'V-13m-store-ops', null, storeOpsSummary(storeOps, o.target))
+  const v = decideAllowed(data, gate, o.arm, snaps.bExit)
   verdict(row, v.status, v.reason)
   finish('contend', {
     ...data,
+    gate,
+    storeOps,
+    nativeOff,
     seeded: sd.inv,
     control,
     snaps,
@@ -373,7 +433,8 @@ async function contendAllowed(o) {
 export async function cmdContend(o) {
   if (!o.target) usage('contend needs --target')
   if (o.arm !== undefined && !o.allowed) usage('--arm needs --allowed')
-  if (o.allowed && !ARMS.includes(o.arm)) usage('--allowed needs --arm sequential|simultaneous')
+  if (o.allowed && !ARMS.includes(o.arm))
+    usage('--allowed needs --arm sequential|simultaneous|native-off')
   T = {
     twin: o['twin-dir'] ?? T.twin,
     cli: o.cli ?? T.cli,
