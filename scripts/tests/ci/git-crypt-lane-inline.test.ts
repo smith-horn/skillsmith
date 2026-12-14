@@ -334,38 +334,49 @@ describe('inline classify step', () => {
 // no .sql and no supabase/ path; widening it means declaring a git-crypt lane first,
 // or a missing key would grep ciphertext and report "no write sites" without failing.
 describe('concurrency-audit-pr.yml scans no path that needs the git-crypt key', () => {
-  const codePathspecs = (stepRun: string): string[] => {
+  // The whole `CODE_FILES=$(git diff ... || true)` command, whatever its quoting: a
+  // pathspec added unquoted, double-quoted or single-quoted is all in this text.
+  const codeCommand = (stepRun: string): string => {
     const start = stepRun.indexOf('CODE_FILES=$(git diff')
-    if (start < 0) return []
-    const end = stepRun.indexOf('2>/dev/null', start)
-    return [...stepRun.slice(start, end).matchAll(/'([^']+)'/g)].map((m) => m[1])
+    if (start < 0) throw new Error('CODE_FILES=$(git diff not found in the diff step')
+    const end = stepRun.indexOf('|| true)', start)
+    if (end < 0) throw new Error('end of the CODE_FILES command (`|| true)`) not found')
+    return stepRun.slice(start, end)
   }
-  const needsKey = (p: string) => /\.sql\b|supabase\//.test(p)
+  const needsKey = (text: string) => /\.sql\b|supabase\//.test(text)
   const diffRun = () => {
     const step = workflow('concurrency-audit-pr.yml').jobs.audit.steps.find(
       (s) => (s as { id?: string }).id === 'diff'
     )
-    return step?.run ?? ''
+    if (step?.run === undefined) throw new Error('no step with id diff in the audit job')
+    return step.run
   }
 
-  it('CONTROL: the extractor finds a planted .sql or supabase/ pathspec', () => {
-    const planted = diffRun().replace(
-      "'packages/website/src/**/*.tsx' \\",
-      "'packages/website/src/**/*.tsx' \\\n            'supabase/migrations/**/*.sql' \\"
-    )
-    expect(planted, 'the plant changed the step text').not.toBe(diffRun())
-    // Contains, not equals: this control proves the extractor sees a planted path,
-    // whatever the live pathspec holds; the next test judges the live pathspec.
-    expect(codePathspecs(planted).filter(needsKey)).toContain('supabase/migrations/**/*.sql')
+  it('CONTROL: a planted .sql or supabase/ pathspec is seen in any quoting', () => {
+    const live = diffRun()
+    const anchor = "'packages/website/src/**/*.tsx' \\"
+    expect(live, 'plant anchor present').toContain(anchor)
+    for (const planted of [
+      "'supabase/migrations/**/*.sql'",
+      '"supabase/migrations/**/*.sql"',
+      'supabase/functions/**/*.ts',
+      "'db/**/*.sql'",
+    ]) {
+      const text = live.replace(anchor, `${anchor}\n            ${planted} \\`)
+      expect(text, `${planted}: the plant changed the step text`).not.toBe(live)
+      expect(needsKey(codeCommand(text)), planted).toBe(true)
+    }
   })
 
-  it('the CODE_FILES pathspec is non-empty and holds no .sql or supabase/ path', () => {
-    const specs = codePathspecs(diffRun())
-    expect(specs.length, 'CODE_FILES pathspec found').toBeGreaterThan(0)
+  it('the CODE_FILES command holds no .sql or supabase/ path', () => {
+    const cmd = codeCommand(diffRun())
+    expect(cmd, 'presence: the command names the website pathspecs').toContain(
+      'packages/website/src'
+    )
     expect(
-      specs.filter(needsKey),
-      'a .sql or supabase/ path here reaches encrypted content without a key: declare a git-crypt lane first (SMI-7346)'
-    ).toEqual([])
+      needsKey(cmd),
+      'a .sql or supabase/ path in this command reaches encrypted content without a key: declare a git-crypt lane first (SMI-7346)'
+    ).toBe(false)
   })
 
   it('no step calls the unlock action and no step keeps the old unlock id', () => {
