@@ -100,8 +100,6 @@ const EXEMPT: Record<string, string[]> = {
       'uses: ./.github/actions/unlock-git-crypt',
     ]),
   ].flat(),
-  // continue-on-error unlock of paths that are never encrypted: SMI-7346.
-  '.github/workflows/concurrency-audit-pr.yml': ['uses: ./.github/actions/unlock-git-crypt'],
 }
 
 const scanTargets = () => [
@@ -327,5 +325,52 @@ describe('inline classify step', () => {
     const r = exec(body)
     expect(r.status).not.toBe(0)
     expect(r.out).toBe('')
+  })
+})
+
+// SMI-7346: concurrency-audit-pr.yml holds no git-crypt key. The one path from it to
+// encrypted content is scan-diff.sh's Pattern 4, which greps supabase/functions for
+// tables named in *.sql input. That is safe only while its CODE_FILES pathspec admits
+// no .sql and no supabase/ path; widening it means declaring a git-crypt lane first,
+// or a missing key would grep ciphertext and report "no write sites" without failing.
+describe('concurrency-audit-pr.yml scans no path that needs the git-crypt key', () => {
+  const codePathspecs = (stepRun: string): string[] => {
+    const start = stepRun.indexOf('CODE_FILES=$(git diff')
+    if (start < 0) return []
+    const end = stepRun.indexOf('2>/dev/null', start)
+    return [...stepRun.slice(start, end).matchAll(/'([^']+)'/g)].map((m) => m[1])
+  }
+  const needsKey = (p: string) => /\.sql\b|supabase\//.test(p)
+  const diffRun = () => {
+    const step = workflow('concurrency-audit-pr.yml').jobs.audit.steps.find(
+      (s) => (s as { id?: string }).id === 'diff'
+    )
+    return step?.run ?? ''
+  }
+
+  it('CONTROL: the extractor finds a planted .sql or supabase/ pathspec', () => {
+    const planted = diffRun().replace(
+      "'packages/website/src/**/*.tsx' \\",
+      "'packages/website/src/**/*.tsx' \\\n            'supabase/migrations/**/*.sql' \\"
+    )
+    expect(planted, 'the plant changed the step text').not.toBe(diffRun())
+    // Contains, not equals: this control proves the extractor sees a planted path,
+    // whatever the live pathspec holds; the next test judges the live pathspec.
+    expect(codePathspecs(planted).filter(needsKey)).toContain('supabase/migrations/**/*.sql')
+  })
+
+  it('the CODE_FILES pathspec is non-empty and holds no .sql or supabase/ path', () => {
+    const specs = codePathspecs(diffRun())
+    expect(specs.length, 'CODE_FILES pathspec found').toBeGreaterThan(0)
+    expect(
+      specs.filter(needsKey),
+      'a .sql or supabase/ path here reaches encrypted content without a key: declare a git-crypt lane first (SMI-7346)'
+    ).toEqual([])
+  })
+
+  it('no step calls the unlock action and no step keeps the old unlock id', () => {
+    const text = read('.github/workflows/concurrency-audit-pr.yml')
+    expect(text).not.toMatch(UNLOCK_CALL)
+    expect(text).not.toMatch(/unlock_git_crypt/)
   })
 })

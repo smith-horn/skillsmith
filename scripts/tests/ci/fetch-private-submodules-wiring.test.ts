@@ -149,11 +149,12 @@ describe('the five consumers use the action', () => {
       expect(text, file).not.toMatch(/continue-on-error/)
       expect(text, file).toContain(ACTION) // presence: the file is the migrated one
     }
-    // concurrency-audit keeps two unrelated, still-marked uses; neither is the fetch step.
+    // concurrency-audit keeps one unrelated, still-marked use; it is not the fetch step.
+    // (Its continue-on-error git-crypt unlock was removed in SMI-7346.)
     const text = read('.github/workflows/concurrency-audit-pr.yml')
     const jobSteps = loadJobs('concurrency-audit-pr.yml').audit.steps
     const withCoe = jobSteps.filter((s) => s['continue-on-error'])
-    expect(withCoe.map((s) => s.name)).toEqual(['Unlock git-crypt', 'Final status'])
+    expect(withCoe.map((s) => s.name)).toEqual(['Final status'])
     expect(text.match(/audit:allow-continue-on-error/g)?.length).toBe(withCoe.length)
   })
 })

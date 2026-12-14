@@ -81,20 +81,6 @@ jobs:
           verify: checkout
           touched-mode: always
 
-      - name: Unlock git-crypt
-        # Required so that any encrypted plan content (none today, but future-
-        # proofing) and the strategy submodule's full content are readable.
-        # External contributors may lack the key. The subsequent "Verify
-        # scanner scripts present" step gates on actual script availability;
-        # if unlock failed AND the submodule is absent, the audit no-ops
-        # gracefully via that step's `present=false` path.
-        id: unlock_git_crypt
-        uses: ./.github/actions/unlock-git-crypt
-        with:
-          git-crypt-key: ${{ secrets.GIT_CRYPT_KEY }}
-        # audit:allow-continue-on-error — external contributors may lack the key
-        continue-on-error: true
-
       - name: Detect [concurrency-audit-ack] opt-out
         id: ack
         env:
