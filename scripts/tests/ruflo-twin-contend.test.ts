@@ -157,7 +157,9 @@ function onFallback() {
   }
 }
 if (E.FAKE_CREATE_AT_START && n > 1) open()
-if (E.FAKE_LINGER_MS) process.on('SIGTERM', () => {})
+// FAKE_LINGER_N narrows FAKE_LINGER_MS to server number N.
+const linger = Boolean(E.FAKE_LINGER_MS) && (!E.FAKE_LINGER_N || Number(E.FAKE_LINGER_N) === n)
+if (linger) process.on('SIGTERM', () => {})
 const reply = (id, result) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id, result }) + '\\n')
 const fail = (id) => reply(id, { isError: true, content: [{ type: 'text', text: '{"success":false}' }] })
 async function handle(m) {
@@ -171,7 +173,8 @@ async function handle(m) {
       if (!fs.existsSync(p)) fs.writeFileSync(p, 'SQLite format 3\\0')
     }
     if (!E.FAKE_NO_AGENTDB) {
-      console.error(${JSON.stringify(USING)})
+      // FAKE_NO_USING_N: server N skips its "Using" line, leaving an incomplete log.
+      if (Number(E.FAKE_NO_USING_N) !== n) console.error(${JSON.stringify(USING)})
       if (await nativeFails()) {
         fellBack = true
         console.error('[AgentDB] RuVector initialization failed, trying RVF backend')
@@ -205,12 +208,26 @@ process.stdin.on('data', (c) => {
 process.stdin.on('end', () => {
   chain.then(() => {
     if (fd !== null) fs.closeSync(fd)
-    setTimeout(() => process.exit(0), Number(E.FAKE_LINGER_MS ?? 0))
+    setTimeout(() => process.exit(0), linger ? Number(E.FAKE_LINGER_MS) : 0)
   })
 })
 `
-function contend(arm: string, knobs: Record<string, string> = {}, extra: string[] = []) {
+// guardEdit: rewrites the guard copied into the twin (V-16's committed guard mutants); it must
+// change the text, so a mutant that no longer matches the shipped guard can't pass silently.
+function contend(
+  arm: string,
+  knobs: Record<string, string> = {},
+  extra: string[] = [],
+  guardEdit?: (src: string) => string
+) {
   const c = twin()
+  if (guardEdit) {
+    const g = path.join(c.t, 'ruflo-launch-guard.mjs')
+    const src = fs.readFileSync(g, 'utf8')
+    const edited = guardEdit(src)
+    expect(edited, 'the guard mutant must change the shipped guard').not.toBe(src)
+    fs.writeFileSync(g, edited)
+  }
   const r = spawnSync(
     process.execPath,
     [
@@ -440,11 +457,70 @@ describe('contend --allowed --arm guard-recovery (V-16): the shipped guard, end 
     const { row, rec } = contend('guard-recovery', { FAKE_NATIVE: '1', FAKE_RUVECTOR_PKG: '1' })
     expect([row.status, steps(rec)], row.reason).toEqual(['INVALID', ['2 native-off start:false']])
   }, 120_000)
-  it('FAIL at step 6 when the supervised start falls back again instead of creating redb', () => {
-    const { row, rec } = contend('guard-recovery', { FAKE_NATIVE: '1', FAKE_RVF_WRITE: '1' })
+  const UPTO5 = [
+    '2 native-off start:true',
+    '3 guard on RVF:true',
+    '4 guard on absent, no marker:true',
+    '5 guard on absent, marker:true',
+  ]
+  const markerAt = (c: { srv: string }) => path.join(c.srv, '.swarm', '.allow-store-create')
+  it('FAIL at step 6 when the supervised start falls back again; the marker is still removed', () => {
+    const { row, rec, c } = contend('guard-recovery', { FAKE_NATIVE: '1', FAKE_RVF_WRITE: '1' })
     expect([row.status, row.reason.startsWith('step 6')], row.reason).toEqual(['FAIL', true])
-    expect(steps(rec).at(-1)).toBe('6 native start:false')
+    expect(steps(rec)).toEqual([...UPTO5, '6 native start:false'])
+    expect([rec.markerGone, fs.existsSync(markerAt(c))]).toEqual([true, false])
   }, 120_000)
+  it('FAIL at step 6 when the native log is incomplete (no "Using" line): INVALID logs never count', () => {
+    const { row, rec } = contend('guard-recovery', { ...RECOVER, FAKE_NO_USING_N: '3' })
+    expect([row.status, row.reason.startsWith('step 6')], row.reason).toEqual(['FAIL', true])
+    expect(steps(rec)).toEqual([...UPTO5, '6 native start:false'])
+  }, 120_000)
+  it('INVALID when the supervised start never exits; the marker is still removed', () => {
+    const { row, rec, c } = contend('guard-recovery', {
+      ...RECOVER,
+      FAKE_LINGER_MS: '6000',
+      FAKE_LINGER_N: '3',
+    })
+    expect([row.status, row.reason.includes('native server did not exit')], row.reason).toEqual([
+      'INVALID',
+      true,
+    ])
+    expect([rec.markerGone, fs.existsSync(markerAt(c))]).toEqual([true, false])
+  }, 120_000)
+  // Committed guard mutants, one per refusal or acceptance step, made from the shipped text.
+  for (const [n, what, edit] of [
+    [
+      3,
+      'accepts any present store',
+      (s: string) => s.replace("toString('latin1') !== 'redb') {", "toString('latin1') === 'x') {"),
+    ],
+    [
+      4,
+      'lets an absent store through without a marker',
+      (s: string) => s.replace('      st = lstatSync(marker)\n', '      return\n'),
+    ],
+    [
+      5,
+      'never sees the marker',
+      (s: string) =>
+        s.replace('      st = lstatSync(marker)\n', "      st = lstatSync(marker + '.x')\n"),
+    ],
+    [
+      7,
+      'talks about a marker on a healthy redb store',
+      (s: string) =>
+        s.replace(
+          'function checkStore(swarmDir) {\n',
+          "function checkStore(swarmDir) {\n  note('creation marker (mutant)')\n"
+        ),
+    ],
+  ] as const) {
+    it(`FAIL at step ${n} with a guard that ${what}`, () => {
+      const { row, rec } = contend('guard-recovery', RECOVER, [], edit)
+      expect([row.status, row.reason.startsWith(`step ${n}`)], row.reason).toEqual(['FAIL', true])
+      expect(steps(rec).at(-1)).toMatch(new RegExp(`^${n} .*:false$`))
+    }, 120_000)
+  }
   it('refuses --control: the store check is 3.84.0 work (exit 2)', () => {
     const c = twin()
     const r = spawnSync(
@@ -468,6 +544,8 @@ describe('contend --allowed --arm guard-recovery (V-16): the shipped guard, end 
       { encoding: 'utf8' }
     )
     expect([r.status, r.stderr.includes('candidate only')], r.stderr).toEqual([2, true])
+    // Refused before any work: no measurement record was written.
+    expect(fs.existsSync(path.join(c.t, 'out', 'contend.json'))).toBe(false)
   })
 })
 

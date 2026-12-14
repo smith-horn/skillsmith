@@ -10,8 +10,12 @@
 //   4. quarantine it and its idmap into .swarm/backups/; the guard refuses the absent target
 //      without a marker (exit 8, "no creation marker");
 //   5. write the marker; the guard proceeds (exit 0, "creation marker present");
-//   6. one native start creates the target: redb magic, native init lines, no fallback line;
-//   7. remove the marker; the guard proceeds on the redb target, without mentioning a marker.
+//   6. one native start, after which the marker is removed whatever happened (try/finally);
+//      the target must be redb with a clean native log (judgeAgentdbLog null, init line seen);
+//   7. the guard proceeds on the redb target, without a marker and without mentioning one.
+// Coverage limit: production pipes the guard into `node -` from a filtered `docker exec`
+// environment; here the copied file runs with the twin's environment. The store check reads
+// only cwd and the filesystem, so its predicates are the same; the stdin wiring is not tested.
 // Row V-16: PASS when every step holds; FAIL naming the first step that didn't; INVALID when a
 // known-positive is missing (step 2's RVF file, a server that never exited). COLLECTED V-16-steps
 // (each step's observed result) and V-16-counts (agentdb-memory.db row counts before and after,
@@ -140,13 +144,23 @@ export async function contendGuardRecovery(o, h) {
       `step 5: the guard did not allow the marked start (exit ${g.status}): ${g.out}`
     )
 
-  // 6. One native start creates a redb store.
-  const nat = await oneStart('native', [h.STORE])
-  if (!nat.exited) return done('INVALID', 'the native server did not exit; rerun')
+  // 6. One native start creates a redb store. The marker is removed right after that one
+  // attempt, before anything is judged, so no failure path leaves it behind (§ Store
+  // re-creation step 6).
+  let nat
+  try {
+    nat = await oneStart('native', [h.STORE])
+  } finally {
+    fs.rmSync(marker, { force: true })
+  }
+  const markerGone = !fs.existsSync(marker)
+  if (!nat.exited) return done('INVALID', 'the native server did not exit; rerun', { markerGone })
   const log = h.readLog('native', 'log')
+  // A clean native log only: judgeAgentdbLog is null for that, FAIL for a fallback line, and
+  // INVALID for an incomplete or unpaired one; neither counts as a native start.
   const judged = judgeAgentdbLog('native start', log)
   const natHead = head(target)
-  const nativeOk = natHead.startsWith('redb') && log.includes(V13_INIT) && judged?.status !== 'FAIL'
+  const nativeOk = natHead.startsWith('redb') && log.includes(V13_INIT) && judged === null
   step(
     '6 native start',
     nativeOk,
@@ -155,11 +169,11 @@ export async function contendGuardRecovery(o, h) {
   if (!nativeOk)
     return done(
       'FAIL',
-      `step 6: the supervised start did not leave a redb store with native init lines`
+      `step 6: the supervised start did not leave a redb store with a clean native log`,
+      { markerGone }
     )
 
-  // 7. Remove the marker; the guard accepts the redb store.
-  fs.rmSync(marker)
+  // 7. With the marker gone, the guard accepts the redb store.
   g = guard()
   const after = countRows(path.join(SRV, '.swarm', 'agentdb-memory.db'))
   const counts = { before, after }
@@ -173,13 +187,14 @@ export async function contendGuardRecovery(o, h) {
     return done(
       'FAIL',
       `step 7: the guard did not accept the recreated store (exit ${g.status}): ${g.out}`,
-      { counts }
+      { counts, markerGone }
     )
   return done(
     'PASS',
     'the guard refused the RVF store and the recovery path restored a redb store',
     {
       counts,
+      markerGone,
       quarantined: fs.readdirSync(backups),
     }
   )

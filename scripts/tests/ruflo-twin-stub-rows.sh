@@ -287,7 +287,7 @@ for args in "" "bogus $G" "probe" "version --image sha256:ABC" "version --image 
   "embed $G --bridge on --profile r6" "embed $G --bridge off --profile r7" "contend $G extra" "rehearse $G --control-image $CTL" \
   "contend $G --arm sequential" "contend $G --allowed" "contend $G --allowed --arm both" "contend $G --allowed --arm" \
   "contend $G --allowed --allowed --arm sequential" "contend $G --allowed --arm sequential --arm simultaneous" \
-  "natives $G --allowed" "probe $G --control-image $CTL --arm sequential" \
+  "natives $G --allowed" "probe $G --control-image $CTL --arm sequential" "contend $G --allowed --arm guard-recovery --control" \
   "rehearse $G --control-image $CTL --backup $CO/sh/backups/missing.tgz" "rehearse $G --control-image $CTL --backup /etc/hosts" \
   "version $G --bridge on" "version $G skillsmith-ruflo-1" "rehearse $G --control-image $CTL --backup skillsmith-ruflo-data.tgz"; do
   fresh && run $args

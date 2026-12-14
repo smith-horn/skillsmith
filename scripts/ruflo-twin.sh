@@ -94,7 +94,7 @@ case "$MODE" in
     case "$PROFILE" in '') ;; r6) [ "$BRIDGE" = off ] || die 2 "--profile r6 needs --bridge off" ;; *) die 2 "unknown profile" ;; esac
     ;;
   contend) allow control allowed
-    case "$ALLOWED:$ARM" in : | 1:sequential | 1:simultaneous | 1:native-off | 1:native-off-present | 1:guard-recovery) ;; *) die 2 "contend: --allowed needs --arm sequential|simultaneous|native-off|native-off-present|guard-recovery, and --arm needs --allowed" ;; esac ;;
+    case "$ALLOWED:$ARM" in : | 1:sequential | 1:simultaneous | 1:native-off | 1:native-off-present | 1:guard-recovery) ;; *) die 2 "contend: --allowed needs --arm sequential|simultaneous|native-off|native-off-present|guard-recovery, and --arm needs --allowed" ;; esac; [ "$ARM$CONTROL_FLAG" != guard-recovery1 ] || die 2 "contend: --arm guard-recovery is candidate only (no --control)" ;;
   rehearse) allow ctl backup && { [ -n "$BACKUP" ] || die 2 "rehearse needs --backup"; } ;;
   *) die 2 "unknown mode: $MODE" ;;
 esac
