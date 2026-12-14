@@ -1,14 +1,19 @@
 // twin-store-trace.mjs -- SMI-7320 D-10 preload for contend's --allowed A and B processes
 // (plan § Twin runner, V-13m). Loaded after twin-trace-hook.mjs.
 //
-// It records every synchronous fs call that touches a vector-store file: a basename naming
-// ruvector, agentdb or .rvf, outside node_modules and outside this preload's own out dir.
-// That covers sql.js's close-time persist (db-fallback.js persistSqlJsDatabase: the
-// `<target>.agentdb.lock` open with 'wx', the `.<target>.<pid>.<uuid>.tmp` write, the rename
-// onto the target) and its load (readFileSync of the target), with each call's result or
-// errno. Native (redb) I/O does not pass through fs; fd-watch covers it. Records are appended
-// to <its own dir>/out/store-<pid>.jsonl as they happen; the first line is written at load,
-// so a missing file means the preload never ran. Nothing on stdout; no environment input.
+// It records path-based calls to seven fs functions (openSync, readFileSync, writeFileSync,
+// unlinkSync, rmSync, renameSync, copyFileSync) whose path's basename names ruvector,
+// agentdb or .rvf, outside node_modules and outside this preload's own out dir. So it also
+// sees memory.db's neighbour agentdb-memory.db, not only the redb store. For sql.js's
+// close-time persist (db-fallback.js persistSqlJsDatabase) that is the `<target>.agentdb.lock`
+// open with 'wx', the `.<target>.<pid>.<uuid>.tmp` open with 'wx', the rename onto the target
+// and the lock's unlink, each with its result or errno. NOT seen: calls by fd (the temp's
+// data write, fsync), stat/readdir, async and promise variants, and native (redb) I/O, which
+// fd-watch covers. A path-form writeFileSync/readFileSync also records the openSync Node
+// makes inside it. Records are appended to <its own dir>/out/store-<pid>.jsonl as they
+// happen; the first line is written at load, so a missing file means the preload never ran.
+// A failed append writes store-<pid>.err, and past MAX a 'dropped' line is written; the gate
+// reads either as a truncated trace. Nothing on stdout; no environment input.
 import fs from 'node:fs'
 import module from 'node:module'
 import path from 'node:path'
@@ -38,7 +43,11 @@ function record(op, p, to, extra) {
     if (n <= MAX) append({ op, path: a ?? p, ...(b ? { to: b } : {}), ...extra, at: Date.now() })
     else if (n === MAX + 1) append({ op: 'dropped', note: `records past ${MAX} not kept` })
   } catch {
-    /* the out dir is gone; the gate reads the missing records */
+    try {
+      fs.writeFileSync(OUT.replace(/\.jsonl$/, '.err'), 'append failed\n')
+    } catch {
+      /* the out dir itself is gone: the gate then finds no trace at all */
+    }
   } finally {
     busy = false
   }

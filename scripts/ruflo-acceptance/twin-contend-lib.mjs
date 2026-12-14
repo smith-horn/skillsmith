@@ -123,10 +123,12 @@ export function collectLogs(out, pids, exclude) {
   return { logs, processes }
 }
 
-// A preload's jsonl records, or null when the file is missing (the preload never ran).
+// A preload's jsonl records, or null when the file is missing (the preload never ran). A
+// sibling <name>.err (the preload could not append) adds an 'append-failed' record, so a
+// truncated trace is never read as "fewer calls".
 export function readJsonl(file) {
   if (!fs.existsSync(file)) return null
-  return fs
+  const recs = fs
     .readFileSync(file, 'utf8')
     .split('\n')
     .filter(Boolean)
@@ -137,6 +139,23 @@ export function readJsonl(file) {
         return { op: 'unparsed', line: l.slice(0, 80) }
       }
     })
+  if (fs.existsSync(file.replace(/\.jsonl$/, '.err'))) recs.push({ op: 'append-failed' })
+  return recs
+}
+export const TRUNCATED_OPS = new Set(['dropped', 'unparsed', 'append-failed'])
+// native-off's known-positive that the fallback store write was attempted: 3.84.0's sql.js
+// persist takes `<target>.agentdb.lock` with 'wx' first (db-fallback.js persistSqlJsDatabase),
+// so a successful take of exactly that lock is the earliest proof the persist was entered.
+// 3.56.1's fallback is the native RVF backend, which writes agentdb.rvf without any fs call
+// the trace sees; for the control, an .rvf file that was not there after the seed is the
+// (weaker) proof.
+export function persistEntered(recs, target, control, files, seedFiles = []) {
+  const lock = `${target}.agentdb.lock`
+  const took = (recs ?? []).some(
+    (r) => r.op === 'openSync' && r.flags === 'wx' && r.ok === true && r.path === lock
+  )
+  const seeded = new Set(seedFiles.map((x) => x.path))
+  return took || (control && files.some((x) => /\.rvf$/.test(x.path) && !seeded.has(x.path)))
 }
 // V-13m-store-ops: each process's store-file calls, counted, with the target, its persist
 // lock and its persist temp named by role. null records (no preload) read "unread".
@@ -168,7 +187,11 @@ export function nativeOffVerdict(s, hex) {
     return { status: 'PASS', reason: 'the target is still absent after the fallback session' }
   const head = hex ? Buffer.from(hex, 'hex').toString('latin1') : ''
   if (head.startsWith('redb')) return { status: 'PASS', reason: 'the target is redb' }
-  const kind = head.startsWith('SQLite format 3') ? 'SQLite' : `unrecognised (magic ${hex})`
+  const kind = head.startsWith('SQLite format 3')
+    ? 'SQLite'
+    : hex
+      ? `unrecognised (magic ${hex})`
+      : 'empty or unread'
   return {
     status: 'FAIL',
     reason: `the fallback session left a ${kind} file at the path the native backend opens as redb`,
@@ -182,7 +205,10 @@ export function allowedGate(g) {
   const procs = g.arm === 'native-off' ? ['B'] : ['A', 'B']
   // What the gate judges must be present: an empty set never reads as healthy.
   for (const k of procs) if (!g.exits?.[k]) reasons.push(`${k} server exit not recorded`)
-  for (const k of procs) if (g.storeOps?.[k] === null) reasons.push(`store trace ${k} missing`)
+  for (const k of procs)
+    if (g.storeOps?.[k] === null) reasons.push(`store trace ${k} missing`)
+    else if (g.storeOps?.[k]?.some((r) => TRUNCATED_OPS.has(r.op)))
+      reasons.push(`store trace ${k} truncated`)
   for (const k of ['w2', 'w3'])
     if (!(k in (g.watchers ?? {}))) reasons.push(`fd-watch ${k} missing`)
   if (!g.seed.ok) reasons.push(`seed: ${g.seed.why}`)
@@ -205,10 +231,12 @@ export function allowedGate(g) {
   if (g.arm === 'native-off') {
     if (g.beforeRelease?.exists !== false)
       reasons.push('the target existed (or was unreadable) before the native-off start')
-    // Known-positives: the fallback happened, and the stub caused it.
+    // Known-positives: the fallback happened, the stub caused it, and its store write was
+    // attempted. Without the last, "the target is still absent" proves nothing.
     if (!(g.nativeOff?.intercepts > 0)) reasons.push('native-off stub never intercepted')
     if (!(g.nativeOff?.ctors > 0)) reasons.push('native-off stub VectorDb never constructed')
     if (!g.nativeOff?.fallback) reasons.push('B logged no RuVector fallback')
+    if (!g.nativeOff?.persistEntered) reasons.push('the fallback store write was never entered')
   }
   if (g.inventoryErrors?.length) reasons.push(`inventory errors ${g.inventoryErrors.length}`)
   return reasons.length ? reasons.join('; ') : null

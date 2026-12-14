@@ -12,7 +12,7 @@
 //     close-time persist) only because of that session file. sequential: B starts while A
 //     holds idle. simultaneous: both are released from one start file, so the target does
 //     not exist yet. native-off: B alone, on the absent target, with twin-native-off.mjs
-//     failing its native backend. A and B also load twin-store-trace.mjs. Rows:
+//     failing its native backend. Every A and B process also loads twin-store-trace.mjs. Rows:
 //     V-13-allowed-<arm>[-control] (INVALID whenever allowedGate finds the measurement
 //     unproven, before any other judgement) and COLLECTED V-13m-seed, V-13m-snapshot-control,
 //     V-13m-snapshots, V-13m-fdflags, V-13m-inventory, V-13m-stacks, V-13m-store-ops.
@@ -29,6 +29,7 @@ import {
   LEFTOVER_RE,
   magicOf,
   nativeOffVerdict,
+  persistEntered,
   planReport,
   readJsonl,
   seedLeftovers,
@@ -359,6 +360,13 @@ async function contendAllowed(o) {
     intercepts: offRecs.filter((x) => x.kind === 'intercept').length,
     ctors: offRecs.filter((x) => x.kind === 'ctor').length,
     fallback: /RuVector initialization failed/.test(data.agentdbLogs?.B ?? ''),
+    persistEntered: persistEntered(
+      storeOps.B,
+      o.target,
+      Boolean(o.control),
+      inv.files,
+      sd.inv.files
+    ),
   }
   // w1 runs only in the sequential arm; a watcher an arm doesn't use is left out, never faked.
   const watchers =

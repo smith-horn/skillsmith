@@ -35,7 +35,7 @@ const STUB = [
   '  constructor() {',
   '    try {',
   "      fs.appendFileSync(OUT, JSON.stringify({ kind: 'ctor', pid: process.pid, at: Date.now() }) + '\\n')",
-  '    } catch {}',
+  '    } catch {} // best effort: a lost record leaves ctors at 0, which the gate makes INVALID',
   "    throw new Error('twin native-off: VectorDb disabled')",
   '  }',
   '}',
