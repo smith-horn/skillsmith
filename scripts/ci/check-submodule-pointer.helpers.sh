@@ -135,12 +135,13 @@ print_result() {
 }
 
 # evaluate_mount repo_root mount ref diff_base changed_files mode
-#                pat_available is_blocking
+#                pat_available is_blocking [require_initialized]
 # Returns 0 (PASS/SKIP) or 1 (FAIL) — the caller decides whether a FAIL on
 # this mount affects the process exit code (BLOCKING_MOUNTS x --mode=block).
 evaluate_mount() {
     _CSP_ROOT="$1" _CSP_MOUNT="$2" _CSP_REF="$3" _CSP_BASE="$4"
     _CSP_CHANGED="$5" _CSP_MODE="$6" _CSP_PAT="$7" _CSP_BLOCK="$8"
+    _CSP_REQUIRE_INIT="${9:-0}"
 
     _CSP_TOUCHED=0
     if printf '%s\n' "$_CSP_CHANGED" | grep -qxF "$_CSP_MOUNT"; then
@@ -183,6 +184,12 @@ evaluate_mount() {
     # test is the right tool here and no wrapper changes that.
     _CSP_DIR="$_CSP_ROOT/$_CSP_MOUNT"
     if [ ! -e "$_CSP_DIR/.git" ]; then
+        # SMI-7345: CI says it fetched this mount. A missing checkout then means
+        # the fetch did not happen, which is a fault, never a pass.
+        if [ "$_CSP_REQUIRE_INIT" = "1" ]; then
+            print_result "FAIL" "$_CSP_MOUNT" "R-UNINIT: $_CSP_MOUNT is not checked out, but this run was expected to fetch it. Check the fetch step above." "$_CSP_BLOCK"
+            return 1
+        fi
         print_result "SKIP" "$_CSP_MOUNT" "local submodule checkout not initialized — cannot verify ancestry locally (CI initializes this before running; a developer pushing without the submodule checked out is never blocked)" "$_CSP_BLOCK"
         return 0
     fi

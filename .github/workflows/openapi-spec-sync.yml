@@ -54,36 +54,23 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha }}
 
-      - name: Fetch docs/internal submodule (best-effort)
-        # docs/internal is a private repo requiring STRATEGY_SUBMODULE_PAT.
-        # actions/checkout treats submodule-fetch failure as fatal, so we fetch
-        # in a separate continue-on-error step — external-contributor PRs
-        # lacking the PAT degrade to the "skip" branch instead of hard-failing.
-        # audit:allow-continue-on-error — see step comment.
-        continue-on-error: true
-        env:
-          STRATEGY_SUBMODULE_PAT: ${{ secrets.STRATEGY_SUBMODULE_PAT }}
-        run: |
-          set -euo pipefail
-          if [ -n "${STRATEGY_SUBMODULE_PAT:-}" ]; then
-            git config --global url."https://x-access-token:${STRATEGY_SUBMODULE_PAT}@github.com/".insteadOf "https://github.com/"
-          fi
-          git submodule update --init docs/internal || \
-            echo "::warning::docs/internal submodule fetch failed; the spec-sync check will short-circuit"
+      - name: Fetch docs/internal submodule
+        # SMI-7345: a trusted run that cannot fetch fails here, naming the
+        # fault. Only a fork PR (decision=ack) runs without the submodule.
+        id: fetch
+        uses: ./.github/actions/fetch-private-submodules
+        with:
+          paths: docs/internal
+          token: ${{ secrets.STRATEGY_SUBMODULE_PAT }}
+          verify: checkout
+          touched-mode: always
 
-      - name: Verify docs/internal present
-        id: verify
-        run: |
-          set -euo pipefail
-          if [ -f docs/internal/api/openapi.yaml ]; then
-            echo "present=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "::warning::docs/internal not checked out (external contributors lack PAT access). Skipping spec-sync check."
-            echo "present=false" >> "$GITHUB_OUTPUT"
-          fi
+      - name: Report skipped spec-sync check
+        if: steps.fetch.outputs.decision != 'run'
+        run: echo "::warning::docs/internal was not fetched (decision=${{ steps.fetch.outputs.decision }}; fork PRs receive no secrets). Skipping spec-sync check."
 
       - name: Check committed spec matches source
-        if: steps.verify.outputs.present == 'true'
+        if: steps.fetch.outputs.decision == 'run'
         run: |
           set -euo pipefail
           SRC=docs/internal/api/openapi.yaml

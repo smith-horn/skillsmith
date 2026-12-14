@@ -1,0 +1,20 @@
+name: Remove persisted submodule credential
+description: >-
+  SMI-7345. Removes the credential rewrite that fetch-private-submodules wrote
+  to global git config under persist-credential: true. Call it in an
+  `if: always()` final step of the job; it is a no-op when nothing was persisted.
+
+inputs:
+  token:
+    description: The same token passed to fetch-private-submodules.
+    required: false
+    default: ''
+
+runs:
+  using: composite
+  steps:
+    - name: Remove credential rewrite
+      shell: bash
+      env:
+        TOKEN: ${{ inputs.token }}
+      run: bash scripts/ci/fetch-private-submodules.sh cleanup
