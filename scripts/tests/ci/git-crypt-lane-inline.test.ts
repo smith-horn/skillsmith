@@ -334,16 +334,14 @@ describe('inline classify step', () => {
 // no .sql and no supabase/ path; widening it means declaring a git-crypt lane first,
 // or a missing key would grep ciphertext and report "no write sites" without failing.
 describe('concurrency-audit-pr.yml scans no path that needs the git-crypt key', () => {
-  // The whole `CODE_FILES=$(git diff ... || true)` command, whatever its quoting: a
-  // pathspec added unquoted, double-quoted or single-quoted is all in this text.
+  // The whole `CODE_FILES=$(git diff ... || true)` command, whitespace-normalised.
   const codeCommand = (stepRun: string): string => {
     const start = stepRun.indexOf('CODE_FILES=$(git diff')
     if (start < 0) throw new Error('CODE_FILES=$(git diff not found in the diff step')
     const end = stepRun.indexOf('|| true)', start)
     if (end < 0) throw new Error('end of the CODE_FILES command (`|| true)`) not found')
-    return stepRun.slice(start, end)
+    return stepRun.slice(start, end).replace(/\s+/g, ' ').trim()
   }
-  const needsKey = (text: string) => /\.sql\b|supabase\//.test(text)
   const diffRun = () => {
     const step = workflow('concurrency-audit-pr.yml').jobs.audit.steps.find(
       (s) => (s as { id?: string }).id === 'diff'
@@ -351,32 +349,40 @@ describe('concurrency-audit-pr.yml scans no path that needs the git-crypt key', 
     if (step?.run === undefined) throw new Error('no step with id diff in the audit job')
     return step.run
   }
+  // An allowlist, not a pattern: every pathspec is website source, none is .sql or
+  // under supabase/. Any edit to this command fails here, so whoever widens it
+  // decides first whether the scan now needs the git-crypt key.
+  const EXPECTED =
+    'CODE_FILES=$(git diff "$BASE_SHA"..."$HEAD_SHA" --name-only --diff-filter=ACMR -- \\ ' +
+    "'packages/website/src/pages/**/*.astro' \\ " +
+    "'packages/website/src/components/**/*.astro' \\ " +
+    "'packages/website/src/layouts/**/*.astro' \\ " +
+    "'packages/website/src/**/*.ts' \\ " +
+    "'packages/website/src/**/*.tsx' \\ " +
+    '2>/dev/null'
 
-  it('CONTROL: a planted .sql or supabase/ pathspec is seen in any quoting', () => {
+  it('CONTROL: any change to the command, in any form, is a mismatch', () => {
     const live = diffRun()
     const anchor = "'packages/website/src/**/*.tsx' \\"
     expect(live, 'plant anchor present').toContain(anchor)
     for (const planted of [
       "'supabase/migrations/**/*.sql'",
-      '"supabase/migrations/**/*.sql"',
-      'supabase/functions/**/*.ts',
-      "'db/**/*.sql'",
+      '"db/**/*.sql"',
+      "'supabase/**/*.{sql,ts}'",
+      '"$EXTRA_PATHS"',
+      "'packages/website/src/**/*.mjs'",
     ]) {
       const text = live.replace(anchor, `${anchor}\n            ${planted} \\`)
       expect(text, `${planted}: the plant changed the step text`).not.toBe(live)
-      expect(needsKey(codeCommand(text)), planted).toBe(true)
+      expect(codeCommand(text), planted).not.toBe(EXPECTED)
     }
   })
 
-  it('the CODE_FILES command holds no .sql or supabase/ path', () => {
-    const cmd = codeCommand(diffRun())
-    expect(cmd, 'presence: the command names the website pathspecs').toContain(
-      'packages/website/src'
-    )
+  it('the CODE_FILES command is exactly the reviewed website-only pathspec', () => {
     expect(
-      needsKey(cmd),
-      'a .sql or supabase/ path in this command reaches encrypted content without a key: declare a git-crypt lane first (SMI-7346)'
-    ).toBe(false)
+      codeCommand(diffRun()),
+      'this command changed: if it can now name a .sql or supabase/ path, the scan reaches encrypted content without a key, so declare a git-crypt lane first (SMI-7346); then update EXPECTED'
+    ).toBe(EXPECTED)
   })
 
   it('no step calls the unlock action and no step keeps the old unlock id', () => {
