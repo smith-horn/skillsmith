@@ -1,7 +1,7 @@
 // twin-contend-lib.mjs -- SMI-7320 D-10 measurement helpers for twin-contend.mjs: the
 // instruments (snapshot, inventory, magic), the server-exit wait, process-log collection and
 // the gate that turns an unproven measurement into INVALID. Pure or /proc/fs-only, so
-// scripts/tests/ruflo-twin-judges.test.ts exercises each without a ruflo image.
+// scripts/tests/ruflo-twin-contend.test.ts exercises each without a ruflo image.
 import fs from 'node:fs'
 import path from 'node:path'
 
@@ -71,8 +71,10 @@ export function pidState(pid) {
   let stat
   try {
     stat = fs.readFileSync(`/proc/${pid}/stat`, 'utf8')
-  } catch {
-    return { state: 'gone', waitStatus: null }
+  } catch (e) {
+    // Only a missing /proc entry means exited; any other read error is unknown, never "gone".
+    if (e.code === 'ENOENT' || e.code === 'ESRCH') return { state: 'gone', waitStatus: null }
+    return { state: 'error', waitStatus: null, error: e.code ?? String(e) }
   }
   const f = stat.slice(stat.lastIndexOf(')') + 2).split(' ')
   const zombie = f[0] === 'Z' || f[0] === 'X'
@@ -88,7 +90,8 @@ export async function waitServerExit(pidFile, ms) {
     await sleep(50)
     s = pidState(pid)
   }
-  return { pid, exited: s.state !== 'running', ...s, waitedMs: Date.now() - t0 }
+  const exited = s.state === 'gone' || s.state === 'zombie'
+  return { pid, exited, ...s, waitedMs: Date.now() - t0 }
 }
 
 // Every planned reply present and successful, and no tool reporting `success: false`.
@@ -134,6 +137,8 @@ export function allowedGate(g) {
   if (g.magicError) reasons.push(`target unreadable: ${g.magicError}`)
   for (const [k, w] of Object.entries(g.watchers ?? {}))
     if (!w) reasons.push(`fd-watch ${k} unread`)
+    else if (!(Number.isInteger(w.sweeps) && w.sweeps > 0))
+      reasons.push(`fd-watch ${k} never swept`)
   for (const [k, ok] of Object.entries(g.waits ?? {})) if (!ok) reasons.push(`${k} not reached`)
   if (g.beforeRelease?.exists !== false && g.arm === 'simultaneous')
     reasons.push('the target existed (or was unreadable) before the simultaneous release')

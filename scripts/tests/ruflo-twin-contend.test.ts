@@ -297,6 +297,22 @@ describe('twin-contend-lib: instruments and the gate', () => {
       'no pid recorded'
     )
   })
+  it('pidState: only a missing /proc entry is "gone"; another read error is unknown, never exited', async () => {
+    const c = twin()
+    const { pidState } = await lib(c.t)
+    const orig = fs.readFileSync
+    const fake = (code: string) => () => {
+      throw Object.assign(new Error(code), { code })
+    }
+    try {
+      ;(fs as { readFileSync: unknown }).readFileSync = fake('ENOENT')
+      expect(pidState('123').state).toBe('gone')
+      ;(fs as { readFileSync: unknown }).readFileSync = fake('EACCES')
+      expect([pidState('123').state, pidState('123').error]).toEqual(['error', 'EACCES'])
+    } finally {
+      ;(fs as { readFileSync: unknown }).readFileSync = orig
+    }
+  })
   it('planReport: a missing, errored or success:false reply, or a bad outcome, is named', async () => {
     const c = twin()
     const { planReport } = await lib(c.t)
@@ -327,7 +343,7 @@ describe('twin-contend-lib: instruments and the gate', () => {
       plans: { A: [], B: [] },
       control: { stable: true, moved: true, s1: s },
       snaps: { bExit: s, aExit: { exists: false } },
-      watchers: { w1: {}, w2: {}, w3: {} },
+      watchers: { w1: { sweeps: 4 }, w2: { sweeps: 9 }, w3: { sweeps: 2 } },
       waits: { x: true },
       arm: 'simultaneous',
       beforeRelease: { exists: false },
@@ -340,7 +356,14 @@ describe('twin-contend-lib: instruments and the gate', () => {
       ['control', { stable: true, moved: true, s1: { exists: true } }, 'snapshot control'],
       ['snaps', { bExit: { exists: true, sha256: null } }, 'snapshot bExit unreadable'],
       ['snaps', { bExit: { exists: null, error: 'EACCES' } }, 'snapshot bExit unreadable'],
-      ['watchers', { w1: {}, w2: null, w3: {} }, 'fd-watch w2 unread'],
+      ['watchers', { w1: { sweeps: 4 }, w2: null, w3: { sweeps: 2 } }, 'fd-watch w2 unread'],
+      [
+        'watchers',
+        { w1: { sweeps: 4 }, w2: { sweeps: 0 }, w3: { sweeps: 2 } },
+        'fd-watch w2 never swept',
+      ],
+      ['watchers', { w1: {}, w2: { sweeps: 9 }, w3: { sweeps: 2 } }, 'fd-watch w1 never swept'],
+      ['exits', { A: { exited: false, state: 'error', error: 'EACCES' } }, 'A server did not exit'],
       ['beforeRelease', { exists: true }, 'before the simultaneous release'],
       ['waits', { 'both backend lines': false }, 'both backend lines not reached'],
       ['exits', { A: { exited: false, state: 'running' } }, 'A server did not exit'],

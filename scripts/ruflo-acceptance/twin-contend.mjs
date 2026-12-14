@@ -13,7 +13,7 @@
 //     exist yet. Rows: V-13-allowed-<arm>[-control] (judged; INVALID whenever allowedGate
 //     finds the measurement unproven) and COLLECTED V-13m-seed, V-13m-snapshot-control,
 //     V-13m-snapshots, V-13m-fdflags, V-13m-inventory, V-13m-stacks.
-// Test-only options (scripts/tests/ruflo-twin-judges.test.ts; the runner never passes them):
+// Test-only options (scripts/tests/ruflo-twin-contend.test.ts; the runner never passes them):
 //   --twin-dir <dir> --cli <path> --stall-ms N --exit-ms N
 import { spawn } from 'node:child_process'
 import fs from 'node:fs'
@@ -306,7 +306,9 @@ async function contendAllowed(o) {
     A: planReport(readJson(f('A.json')), plan('twin-allowed-a-plan.json')),
     B: planReport(readJson(f('B.json')), plan('twin-allowed-b-plan.json')),
   }
-  const watchers = { w1: o.arm === 'sequential' ? w.o1 : true, w2: w.o2, w3: w.o3 }
+  // w1 runs only in the sequential arm; a watcher an arm doesn't use is left out, never faked.
+  const watchers =
+    o.arm === 'sequential' ? { w1: w.o1, w2: w.o2, w3: w.o3 } : { w2: w.o2, w3: w.o3 }
   const gate = allowedGate({
     seed: sd,
     exits,
