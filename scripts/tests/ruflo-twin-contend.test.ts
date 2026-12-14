@@ -1,0 +1,421 @@
+/**
+ * scripts/tests/ruflo-twin-contend.test.ts -- SMI-7320 D-10 measurement (twin-contend.mjs,
+ * twin-contend-lib.mjs, fd-watch.mjs) without a ruflo image.
+ *
+ * The pure helpers are called directly. The orchestration runs for real: twin-harness.mjs
+ * `contend --allowed` in a throwaway twin layout, with the test-only --twin-dir/--cli/
+ * --stall-ms/--exit-ms options pointing it at a fake CLI that speaks line-delimited
+ * JSON-RPC, prints the two clean [AgentDB] lines (recorded by the real trace hook) and holds
+ * the target open, with env knobs for each failure the gate must catch. TWIN_JUDGES_DIR
+ * points the copy at mutated sources (red-tests).
+ */
+import { spawn, spawnSync } from 'node:child_process'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { pathToFileURL } from 'node:url'
+import { afterAll, describe, expect, it } from 'vitest'
+
+const REPO = path.resolve(__dirname, '..', '..')
+const SRC = process.env.TWIN_JUDGES_DIR ?? path.join(REPO, 'scripts/ruflo-acceptance')
+const ACC = path.join(REPO, 'scripts/ruflo-acceptance')
+const FILES = [
+  'twin-harness.mjs',
+  'twin-judges.mjs',
+  'twin-embed-judge.mjs',
+  'twin-trace-hook.mjs',
+  'twin-contend.mjs',
+  'twin-contend-lib.mjs',
+  'mcp-probe.mjs',
+  'fd-watch.mjs',
+]
+const PLANS = ['twin-allowed-a-plan.json', 'twin-allowed-b-plan.json', 'twin-rehearse-plan.json']
+const ROOTS: string[] = []
+afterAll(() => {
+  for (const r of ROOTS) fs.rmSync(r, { recursive: true, force: true })
+})
+// A fresh /twin layout and store per case: the trace hook writes beside itself.
+function twin() {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'twin-contend-'))
+  ROOTS.push(root)
+  const t = path.join(root, 'twin')
+  fs.mkdirSync(path.join(t, 'out'), { recursive: true })
+  fs.mkdirSync(path.join(root, 'srv', '.swarm'), { recursive: true })
+  for (const f of FILES) {
+    const from = fs.existsSync(path.join(SRC, f)) ? path.join(SRC, f) : path.join(ACC, f)
+    fs.copyFileSync(from, path.join(t, f))
+  }
+  for (const f of PLANS) fs.copyFileSync(path.join(ACC, f), path.join(t, f))
+  for (const f of ['ruflo-bridge-verdict.mjs', 'is-main-module.mjs'])
+    fs.copyFileSync(path.join(REPO, 'scripts/lib', f), path.join(t, f))
+  fs.writeFileSync(path.join(t, 'fake-cli.mjs'), FAKE)
+  return {
+    root,
+    t,
+    srv: path.join(root, 'srv'),
+    target: path.join(root, 'srv', '.swarm', 'agentdb-memory.db.ruvector'),
+  }
+}
+const USING = '[AgentDB] Using RuVector backend (native)'
+const INIT = '[AgentDB] Initialized with better-sqlite3 + ruvector vector backend'
+// The fake CLI. Knobs: FAKE_LINGER_MS (ignore SIGTERM, exit that long after stdin closes),
+// FAKE_FAIL_TOOL (reply isError for that tool), FAKE_NO_AGENTDB (print nothing, open nothing),
+// FAKE_CREATE_AT_START (every server after the seed opens the target at startup),
+// FAKE_LEFTOVER (the seed leaves <target>.agentdb.lock).
+const FAKE = `
+import fs from 'node:fs'
+import path from 'node:path'
+const E = process.env, target = E.FAKE_TARGET, srv = E.FAKE_SRV
+const nf = path.join(srv, '.fake-n')
+const n = (fs.existsSync(nf) ? Number(fs.readFileSync(nf, 'utf8')) : 0) + 1
+fs.writeFileSync(nf, String(n))
+let fd = null
+const open = () => {
+  if (fd !== null) return
+  fd = fs.openSync(target, 'a+')
+  if (fs.fstatSync(fd).size === 0) fs.writeSync(fd, Buffer.from('726564621a0aa90d0a02000000100000', 'hex'))
+}
+if (E.FAKE_CREATE_AT_START && n > 1) open()
+if (E.FAKE_LINGER_MS) process.on('SIGTERM', () => {})
+const reply = (id, result) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id, result }) + '\\n')
+let buf = ''
+process.stdin.on('data', (c) => {
+  buf += c
+  let i
+  while ((i = buf.indexOf('\\n')) >= 0) {
+    const m = JSON.parse(buf.slice(0, i))
+    buf = buf.slice(i + 1)
+    if (m.id === undefined) continue
+    const name = m.params?.name
+    if (m.method === 'initialize') { reply(m.id, {}); continue }
+    if (name && name === E.FAKE_FAIL_TOOL) {
+      reply(m.id, { isError: true, content: [{ type: 'text', text: '{"success":false}' }] })
+      continue
+    }
+    if (name === 'memory_bridge_status') {
+      for (const s of ['memory.db', 'agentdb-memory.db']) {
+        const p = path.join(srv, '.swarm', s)
+        if (!fs.existsSync(p)) fs.writeFileSync(p, 'SQLite format 3\\0')
+      }
+      if (!E.FAKE_NO_AGENTDB) {
+        console.error(${JSON.stringify(USING)})
+        open()
+        console.error(${JSON.stringify(INIT)})
+      }
+      if (E.FAKE_LEFTOVER && n === 1) fs.writeFileSync(target + '.agentdb.lock', '1')
+    }
+    reply(m.id, { content: [{ type: 'text', text: '{"success":true}' }] })
+  }
+})
+process.stdin.on('end', () => {
+  if (fd !== null) fs.closeSync(fd)
+  setTimeout(() => process.exit(0), Number(E.FAKE_LINGER_MS ?? 0))
+})
+`
+function contend(arm: string, knobs: Record<string, string> = {}, extra: string[] = []) {
+  const c = twin()
+  const r = spawnSync(
+    process.execPath,
+    [
+      path.join(c.t, 'twin-harness.mjs'),
+      'contend',
+      '--target',
+      c.target,
+      '--allowed',
+      '--arm',
+      arm,
+      ...extra,
+      '--out-dir',
+      path.join(c.t, 'out'),
+      '--srv-dir',
+      c.srv,
+      '--twin-dir',
+      c.t,
+      '--cli',
+      path.join(c.t, 'fake-cli.mjs'),
+      '--stall-ms',
+      '8000',
+      '--exit-ms',
+      '2500',
+    ],
+    {
+      encoding: 'utf8',
+      timeout: 120_000,
+      env: { ...process.env, FAKE_TARGET: c.target, FAKE_SRV: c.srv, ...knobs },
+    }
+  )
+  const rec = JSON.parse(fs.readFileSync(path.join(c.t, 'out', 'contend.json'), 'utf8'))
+  const row = rec.rows.find((x: { row: string }) => x.row.startsWith('V-13-allowed-'))
+  return { r, rec, row, c }
+}
+const lib = async (t: string) =>
+  await import(pathToFileURL(path.join(t, 'twin-contend-lib.mjs')).href)
+
+describe('contend --allowed: the measurement against a fake CLI', () => {
+  it('PASS on a clean sequential run: all six measurement rows, the server exits recorded', () => {
+    const { row, rec } = contend('sequential')
+    expect([row.row, row.status], row.reason).toEqual(['V-13-allowed-sequential', 'PASS'])
+    const names = rec.rows
+      .filter((x: { kind: string }) => x.kind === 'COLLECTED')
+      .map((x: { row: string }) => x.row)
+    expect(names).toEqual([
+      'V-13m-seed',
+      'V-13m-snapshot-control',
+      'V-13m-snapshots',
+      'V-13m-fdflags',
+      'V-13m-inventory',
+      'V-13m-stacks',
+    ])
+    expect([rec.exits.A.exited, rec.exits.B.exited]).toEqual([true, true])
+  }, 120_000)
+  it('PASS on a clean simultaneous run, released from the start gate', () => {
+    const { row, rec } = contend('simultaneous', {}, ['--control'])
+    expect([row.row, row.status], row.reason).toEqual(['V-13-allowed-simultaneous-control', 'PASS'])
+    expect(rec.snaps.beforeRelease).toEqual({ exists: false })
+  }, 120_000)
+  it('INVALID when a server outlives its probe past --exit-ms (the probe exit is not the server exit)', () => {
+    const { row } = contend('sequential', { FAKE_LINGER_MS: '6000' })
+    expect([row.status, /did not exit/.test(row.reason)], row.reason).toEqual(['INVALID', true])
+  }, 120_000)
+  it('INVALID when a planned reply fails: a failed hooks_session-end is not "B did not write"', () => {
+    const { row } = contend('sequential', { FAKE_FAIL_TOOL: 'hooks_session-end' })
+    expect(
+      [row.status, row.reason.includes('plan step hooks-session-end failed (B)')],
+      row.reason
+    ).toEqual(['INVALID', true])
+  }, 120_000)
+  it('INVALID when the target already exists at the simultaneous release', () => {
+    const { row } = contend('simultaneous', { FAKE_CREATE_AT_START: '1' })
+    expect(
+      [row.status, row.reason.includes('before the simultaneous release')],
+      row.reason
+    ).toEqual(['INVALID', true])
+  }, 120_000)
+  it('INVALID when A never holds with a backend line (sequential arm enforced)', () => {
+    const { row } = contend('sequential', { FAKE_NO_AGENTDB: '1' })
+    expect(
+      [row.status, row.reason.includes('A holding with a backend line not reached')],
+      row.reason
+    ).toEqual(['INVALID', true])
+  }, 120_000)
+  it('INVALID when the seed leaves a persist lock beside the target', () => {
+    const { row, rec } = contend('sequential', { FAKE_LEFTOVER: '1' })
+    expect([row.status, row.reason.includes('seed: leftovers')], row.reason).toEqual([
+      'INVALID',
+      true,
+    ])
+    expect(rec.rows.find((x: { row: string }) => x.row === 'V-13m-seed').reason).toMatch(
+      /leftovers/
+    )
+  }, 120_000)
+})
+
+describe('contend --allowed: grammar', () => {
+  it('refuses --arm without --allowed, --allowed without --arm, and an unknown arm (exit 2)', () => {
+    const c = twin()
+    for (const [args, why] of [
+      [['--target', '/x', '--arm', 'sequential'], '--arm needs --allowed'],
+      [['--target', '/x', '--allowed'], '--allowed needs --arm'],
+      [['--target', '/x', '--allowed', '--arm', 'both'], '--allowed needs --arm'],
+    ] as const) {
+      const r = spawnSync(
+        process.execPath,
+        [path.join(c.t, 'twin-harness.mjs'), 'contend', ...args],
+        {
+          encoding: 'utf8',
+        }
+      )
+      expect([r.status, r.stderr.includes(why)], r.stderr).toEqual([2, true])
+    }
+  })
+})
+
+describe('twin-contend-lib: instruments and the gate', () => {
+  it('snapshot: equal with no writer; a write changes hash, size, mtime and ctime but not ino', async () => {
+    const c = twin()
+    const { snapshot } = await lib(c.t)
+    const p = path.join(c.srv, 'target')
+    fs.writeFileSync(p, 'redb')
+    fs.utimesSync(p, new Date(1_000_000), new Date(1_000_000))
+    const [a, b] = [snapshot(p), snapshot(p)]
+    expect(a).toEqual(b)
+    expect([typeof a.ino, typeof a.mtimeMs, typeof a.ctimeMs]).toEqual([
+      'string',
+      'number',
+      'number',
+    ])
+    fs.appendFileSync(p, 'x')
+    const d = snapshot(p)
+    expect([d.sha256 !== a.sha256, d.size, d.ino, d.mtimeMs > a.mtimeMs]).toEqual([
+      true,
+      5,
+      a.ino,
+      true,
+    ])
+    expect(snapshot(path.join(c.srv, 'nope'))).toEqual({ exists: false })
+    // Only ENOENT is absent: a path through a regular file is ENOTDIR, recorded as an error.
+    expect(snapshot(path.join(p, 'under-a-file'))).toEqual({ exists: null, error: 'ENOTDIR' })
+  })
+  it('inventory and seedLeftovers: every file with its head; the seed leftovers named', async () => {
+    const c = twin()
+    const { inventory, seedLeftovers, LEFTOVER_RE } = await lib(c.t)
+    const { walk } = await import(pathToFileURL(path.join(c.t, 'twin-judges.mjs')).href)
+    fs.writeFileSync(path.join(c.srv, 'agentdb.rvf'), 'SFVR0123456789abcdefXYZ')
+    const tmp = `.${path.basename(c.target)}.123.abcd.tmp`
+    for (const f of [
+      `${path.basename(c.target)}-wal`,
+      `${path.basename(c.target)}.agentdb.lock`,
+      tmp,
+    ])
+      fs.writeFileSync(path.join(c.srv, '.swarm', f), '')
+    const inv = inventory(c.srv, walk)
+    const rvf = inv.files.find((x: { path: string }) => x.path.endsWith('agentdb.rvf'))
+    expect([rvf.head, rvf.size, inv.errors]).toEqual([
+      Buffer.from('SFVR0123456789ab').toString('hex'),
+      23,
+      [],
+    ])
+    expect(
+      seedLeftovers(c.target, inv.files)
+        .map((p: string) => path.basename(p))
+        .sort()
+    ).toEqual(
+      [tmp, `${path.basename(c.target)}-wal`, `${path.basename(c.target)}.agentdb.lock`].sort()
+    )
+    expect(inv.files.filter((x: { path: string }) => LEFTOVER_RE.test(x.path))).toHaveLength(3)
+  })
+  it('waitServerExit: a running pid times out; an exited one is recorded as exited', async () => {
+    const c = twin()
+    const { waitServerExit } = await lib(c.t)
+    const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 1500)'])
+    const pidFile = path.join(c.t, 'out', 'x.pid')
+    fs.writeFileSync(pidFile, String(child.pid))
+    expect((await waitServerExit(pidFile, 200)).exited).toBe(false)
+    const done = await waitServerExit(pidFile, 5000)
+    expect([done.exited, ['gone', 'zombie'].includes(done.state)]).toEqual([true, true])
+    expect((await waitServerExit(path.join(c.t, 'out', 'none.pid'), 100)).why).toBe(
+      'no pid recorded'
+    )
+  })
+  it('planReport: a missing, errored or success:false reply, or a bad outcome, is named', async () => {
+    const c = twin()
+    const { planReport } = await lib(c.t)
+    const plan = path.join(c.t, 'twin-allowed-b-plan.json')
+    const ok = (label: string) => ({
+      label,
+      message: { result: { content: [] } },
+      parsed: { success: true },
+    })
+    const all = ['memory-bridge-status', 'hooks-session-start', 'hooks-session-end'].map(ok)
+    expect(planReport({ outcome: 'ok', responses: all }, plan)).toEqual([])
+    expect(planReport({ outcome: 'ok', responses: all.slice(0, 2) }, plan)).toEqual([
+      'hooks-session-end',
+    ])
+    const sf = [...all.slice(0, 2), { ...ok('hooks-session-end'), parsed: { success: false } }]
+    expect(planReport({ outcome: 'ok', responses: sf }, plan)).toEqual(['hooks-session-end'])
+    expect(planReport({ outcome: 'start-gate-timeout', responses: all }, plan)).toEqual([
+      '(probe outcome start-gate-timeout)',
+    ])
+  })
+  it('allowedGate: each unproven condition is named; a clean measurement is null', async () => {
+    const c = twin()
+    const { allowedGate } = await lib(c.t)
+    const s = { exists: true, size: 1, ino: '1', sha256: 'aa' }
+    const g = {
+      seed: { ok: true },
+      exits: { A: { exited: true }, B: { exited: true } },
+      plans: { A: [], B: [] },
+      control: { stable: true, moved: true, s1: s },
+      snaps: { bExit: s, aExit: { exists: false } },
+      watchers: { w1: {}, w2: {}, w3: {} },
+      waits: { x: true },
+      arm: 'simultaneous',
+      beforeRelease: { exists: false },
+      inventoryErrors: [],
+    }
+    expect(allowedGate(g)).toBeNull()
+    for (const [k, v, why] of [
+      ['control', { stable: false, moved: true, s1: s }, 'snapshot control'],
+      ['control', { stable: true, moved: false, s1: s }, 'snapshot control'],
+      ['control', { stable: true, moved: true, s1: { exists: true } }, 'snapshot control'],
+      ['snaps', { bExit: { exists: true, sha256: null } }, 'snapshot bExit unreadable'],
+      ['snaps', { bExit: { exists: null, error: 'EACCES' } }, 'snapshot bExit unreadable'],
+      ['watchers', { w1: {}, w2: null, w3: {} }, 'fd-watch w2 unread'],
+      ['beforeRelease', { exists: true }, 'before the simultaneous release'],
+      ['waits', { 'both backend lines': false }, 'both backend lines not reached'],
+      ['exits', { A: { exited: false, state: 'running' } }, 'A server did not exit'],
+      ['plans', { B: ['hooks-session-end'] }, 'plan step hooks-session-end failed (B)'],
+      ['seed', { ok: false, why: 'leftovers [x]' }, 'seed: leftovers'],
+    ] as const)
+      expect(allowedGate({ ...g, [k]: v }) ?? '(null: nothing named)', `${k} ${why}`).toContain(why)
+  })
+  it('decide: a log FAIL wins over the gate; the gate wins over the file verdict', async () => {
+    const c = twin()
+    const { decide } = await import(pathToFileURL(path.join(c.t, 'twin-contend.mjs')).href)
+    const clean = `${USING}\n${INIT}`
+    const d = {
+      agentdbLogs: { A: clean, B: clean },
+      aBeforeB: true,
+      aAfterBLine: true,
+      bOpened: true,
+      negativeHeld: [],
+      magic: null,
+      redb: false,
+    }
+    expect(decide(d, 'x').status).toBe('INVALID')
+    expect(decide(d, null).status).toBe('FAIL')
+    expect(
+      decide({ ...d, agentdbLogs: { A: clean, B: '[AgentDB] Falling back to HNSWLib' } }, 'x')
+        .status
+    ).toBe('FAIL')
+  })
+})
+
+describe('fd-watch: reopens, unlinked targets and persist temps are each observed', () => {
+  it('records every reopen (same flags or other flags), the (deleted) target and the .tmp temp', async () => {
+    const c = twin()
+    const target = c.target
+    const tmp = path.join(path.dirname(target), `.${path.basename(target)}.9.uuid.tmp`)
+    fs.writeFileSync(target, 'redb')
+    const go = path.join(c.root, 'go')
+    const script = `
+      const fs = require('fs'), s = (ms) => new Promise((r) => setTimeout(r, ms))
+      ;(async () => {
+        const a = fs.openSync(${JSON.stringify(target)}, 'r'); await s(300)
+        const b = fs.openSync(${JSON.stringify(target)}, 'r+'); await s(300)
+        const a2 = fs.openSync(${JSON.stringify(target)}, 'r'); await s(300)
+        const t = fs.openSync(${JSON.stringify(tmp)}, 'w'); await s(300)
+        fs.unlinkSync(${JSON.stringify(target)}); await s(300)
+        fs.writeFileSync(${JSON.stringify(go)}, ''); await s(300)
+        ;[a, b, a2, t].forEach((x) => fs.closeSync(x))
+      })()`
+    const holder = spawn(process.execPath, ['-e', script])
+    const pidFile = path.join(c.root, 'holder.pid')
+    fs.writeFileSync(pidFile, String(holder.pid))
+    const out = path.join(c.root, 'fdwatch.json')
+    const w = spawn(process.execPath, [
+      path.join(c.t, 'fd-watch.mjs'),
+      '--target',
+      target,
+      '--out',
+      out,
+      '--stop-file',
+      go,
+      '--pid-file',
+      pidFile,
+      '--interval-ms',
+      '2',
+    ])
+    await new Promise((r) => w.on('exit', r))
+    const obs = JSON.parse(fs.readFileSync(out, 'utf8')).observations as {
+      fd: string
+      path: string
+      flags: string
+    }[]
+    const onTarget = obs.filter((o) => o.path === target)
+    expect(new Set(onTarget.map((o) => o.fd)).size, JSON.stringify(obs)).toBe(3)
+    expect(new Set(onTarget.map((o) => o.flags)).size).toBe(2)
+    expect(obs.some((o) => o.path === `${target} (deleted)`)).toBe(true)
+    expect(obs.some((o) => o.path === tmp)).toBe(true)
+  }, 30_000)
+})

@@ -6,11 +6,12 @@
 // any arm must distinguish a JSON-RPC error reply from a crash." A0.8's probe
 // treated an `error` reply as `result === undefined`, died inside
 // JSON.stringify, and produced exit 1 with no recorded verdict -- two outcomes
-// collapsed into one. Here the three are separate exit codes:
+// collapsed into one. Here they are separate exit codes:
 //
 //   0  every request in the plan got a JSON-RPC `result`
 //   5  at least one request got a JSON-RPC `error` reply (recorded, not a crash)
 //   1  the server crashed, never replied, or the probe timed out
+//   6  --start-file never appeared within --start-timeout-ms (default 300000): no plan ran
 //
 // Blinding (ADR-170 § 2 arm 3): canaries are generated AFTER `initialize`
 // returns, from crypto.randomBytes, so the serving process cannot have known
@@ -20,7 +21,7 @@
 //
 // Usage:
 //   node mcp-probe.mjs --out <evidence.json> --plan <plan.json> \
-//        [--canaries N] [--timeout-ms N] [--hold-file F [--hold-ms N]] [--start-file F] \
+//        [--canaries N] [--timeout-ms N] [--hold-file F [--hold-ms N]] [--start-file F [--start-timeout-ms N]] \
 //        [--] <server-cmd> [server args...]
 //
 // The server command defaults to scripts/mcp-ruflo-launcher.sh in this
@@ -47,6 +48,7 @@ function parseArgs(argv) {
     holdFile: null,
     holdMs: 120000,
     startFile: null,
+    startTimeoutMs: 300000,
   }
   let i = 0
   for (; i < argv.length; i += 1) {
@@ -74,6 +76,7 @@ function parseArgs(argv) {
     // Gates the PLAN (not the handshake) on a file the driver creates, so two sessions can
     // be released together; <out>.waiting tells the driver this session is up.
     else if (a === '--start-file') o.startFile = argv[(i += 1)]
+    else if (a === '--start-timeout-ms') o.startTimeoutMs = Number(argv[(i += 1)])
     else throw new Error(`unknown argument: ${a}`)
   }
   if (o.server.length === 0) o.server = [DEFAULT_SERVER]
@@ -196,10 +199,14 @@ async function main() {
     if (opt.startFile) {
       writeFileSync(`${opt.out}.waiting`, '')
       const t0 = Date.now()
-      while (!existsSync(opt.startFile) && Date.now() - t0 < opt.holdMs)
+      while (!existsSync(opt.startFile) && Date.now() - t0 < opt.startTimeoutMs)
         // eslint-disable-next-line no-await-in-loop
         await new Promise((r) => setTimeout(r, 5))
       ev.startGateMs = Date.now() - t0
+      if (!existsSync(opt.startFile))
+        throw Object.assign(new Error(`start file absent after ${ev.startGateMs}ms`), {
+          startGate: true,
+        })
     }
 
     // Blinding boundary: nothing below this line existed before the server ran.
@@ -250,7 +257,7 @@ async function main() {
       ev.holdReleasedBy = existsSync(`${opt.holdFile}.go`) ? 'go-file' : 'hold-ms-timeout'
     }
   } catch (e) {
-    ev.outcome = 'crash-or-timeout'
+    ev.outcome = e.startGate ? 'start-gate-timeout' : 'crash-or-timeout'
     ev.failure = e.message
   }
 
@@ -272,6 +279,7 @@ async function main() {
   )
   if (ev.outcome === 'ok') process.exit(0)
   if (ev.outcome === 'jsonrpc-error') process.exit(5)
+  if (ev.outcome === 'start-gate-timeout') process.exit(6)
   process.exit(1)
 }
 

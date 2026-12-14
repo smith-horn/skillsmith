@@ -13,7 +13,10 @@ import os from 'node:os'
 import path from 'node:path'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 
-const PROBE = path.resolve(__dirname, '..', 'ruflo-acceptance', 'mcp-probe.mjs')
+// MCP_PROBE_UNDER_TEST points the cases at a mutated copy (red-tests).
+const PROBE =
+  process.env.MCP_PROBE_UNDER_TEST ??
+  path.resolve(__dirname, '..', 'ruflo-acceptance', 'mcp-probe.mjs')
 const SERVER = `
 const fs = require('fs')
 const log = process.argv[1]
@@ -84,6 +87,26 @@ describe('mcp-probe --start-file', () => {
     expect(await exited).toBe(0)
     const ev = JSON.parse(fs.readFileSync(path.join(DIR, 'gated.json'), 'utf8'))
     expect(methods('gated')).toEqual(['initialize', 'notifications/initialized', 'tools/call'])
-    expect([ev.outcome, ev.startGateMs >= 400]).toEqual(['ok', true])
+    expect(fs.existsSync(path.join(DIR, 'gated.json.waiting'))).toBe(true)
+    expect([ev.outcome, typeof ev.startGateMs, ev.startGateMs >= 400]).toEqual([
+      'ok',
+      'number',
+      true,
+    ])
+  }, 60_000)
+  it('a start file that never appears: outcome start-gate-timeout, exit 6, no plan step sent', () => {
+    const extra = ['--start-file', path.join(DIR, 'never'), '--start-timeout-ms', '300']
+    const r = spawnSync(process.execPath, argv('timeout', extra), {
+      encoding: 'utf8',
+      timeout: 60_000,
+    })
+    const ev = JSON.parse(fs.readFileSync(path.join(DIR, 'timeout.json'), 'utf8'))
+    expect([r.status, ev.outcome, ev.responses.length], r.stderr).toEqual([
+      6,
+      'start-gate-timeout',
+      1,
+    ])
+    expect(methods('timeout')).toEqual(['initialize', 'notifications/initialized'])
+    expect(ev.startGateMs).toBeGreaterThanOrEqual(300)
   }, 60_000)
 })

@@ -7,7 +7,7 @@
   {
     "label": "hooks-session-start",
     "method": "tools/call",
-    "params": { "name": "hooks_session-start", "arguments": {} }
+    "params": { "name": "hooks_session-start", "arguments": { "startDaemon": false } }
   },
   {
     "label": "hooks-session-end",

@@ -267,7 +267,7 @@ env_positive() { # every stub call left an env file, and each shows the runner's
 # twin-embed-judge.mjs): one line per twin listing the basenames docker cp'd to /twin/<name>.
 COPY_SET=$(printf '%s\n' twin-harness.mjs twin-judges.mjs twin-embed-judge.mjs twin-trace-hook.mjs mcp-probe.mjs \
   fd-watch.mjs net-probe.mjs pin-bump-v1-plan.json twin-negative-plan.json twin-rehearse-plan.json \
-  twin-contend.mjs twin-allowed-a-plan.json twin-allowed-b-plan.json \
+  twin-contend.mjs twin-contend-lib.mjs twin-allowed-a-plan.json twin-allowed-b-plan.json \
   expected-added-tools-3.84.0.txt ruflo-bridge-verdict.mjs is-main-module.mjs | LC_ALL=C sort | tr '\n' ' ')
 copy_sets() {
   calls_of '^cp$' | awk '$3 ~ /:\/twin\/[^\/]+$/ { split($3, p, ":/twin/"); print p[1], p[2] }' | LC_ALL=C sort |

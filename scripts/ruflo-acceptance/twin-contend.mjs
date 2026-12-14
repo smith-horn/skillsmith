@@ -5,26 +5,40 @@
 //     observes the target; V-13 (or V-13-control) is judged by contendVerdict.
 //   contend --target <path> --allowed --arm sequential|simultaneous [--control]
 //     The D-10 measurement. Seeds the volume (a throwaway server calls memory_bridge_status
-//     once, then only the target is deleted, so memory.db and agentdb-memory.db stay as the
-//     launcher's check 4(d) requires), then drives allowed tools only: A runs
+//     once and EXITS, then only the target is deleted, so memory.db and agentdb-memory.db
+//     stay as the launcher's check 4(d) requires), then drives allowed tools only: A runs
 //     twin-allowed-a-plan.json and holds; B runs twin-allowed-b-plan.json (its
 //     hooks_session-end forces the close-time persist). sequential: B starts while A holds
 //     idle. simultaneous: both are released from one start file, so the target does not
-//     exist yet. Rows: V-13-allowed-<arm>[-control] (judged) and COLLECTED V-13m-seed,
-//     V-13m-snapshot-control, V-13m-snapshots, V-13m-fdflags, V-13m-inventory, V-13m-stacks.
+//     exist yet. Rows: V-13-allowed-<arm>[-control] (judged; INVALID whenever allowedGate
+//     finds the measurement unproven) and COLLECTED V-13m-seed, V-13m-snapshot-control,
+//     V-13m-snapshots, V-13m-fdflags, V-13m-inventory, V-13m-stacks.
+// Test-only options (scripts/tests/ruflo-twin-judges.test.ts; the runner never passes them):
+//   --twin-dir <dir> --cli <path> --stall-ms N --exit-ms N
 import { spawn } from 'node:child_process'
 import fs from 'node:fs'
 import path from 'node:path'
 
 import {
+  allowedGate,
+  collectLogs,
+  inventory,
+  LEFTOVER_RE,
+  magicOf,
+  planReport,
+  seedLeftovers,
+  snapshot,
+  waitServerExit,
+} from './twin-contend-lib.mjs'
+import {
   CLI,
   OUT,
   SRV,
   contendVerdict,
+  judgeAgentdbLog,
   emit,
   finish,
   readJson,
-  sha256,
   sleep,
   usage,
   verdict,
@@ -33,45 +47,41 @@ import {
 } from './twin-judges.mjs'
 
 export const ARMS = ['sequential', 'simultaneous']
-const PLAN = {
-  plain: '/twin/twin-rehearse-plan.json',
-  A: '/twin/twin-allowed-a-plan.json',
-  B: '/twin/twin-allowed-b-plan.json',
-}
-const STALL_MS = 240000
+let T = { twin: '/twin', cli: CLI, stallMs: 240000, exitMs: 60000 }
+const plan = (name) => path.join(T.twin, name)
 const f = (n) => path.join(OUT, `contend-${n}`)
 const pidOf = (t) =>
   fs.existsSync(f(`${t}.pid`)) ? fs.readFileSync(f(`${t}.pid`), 'utf8').trim() : null
-// The backend line never reaches a stream (the registry filters it); the trace hook
-// records it at the call site into agentdb-<pid>.log (sh `exec` keeps the pid).
-const agentdbLog = (t) => {
-  const file = pidOf(t) && path.join(OUT, `agentdb-${pidOf(t)}.log`)
+const readLog = (t, ext) => {
+  const file = pidOf(t) && path.join(OUT, `agentdb-${pidOf(t)}.${ext}`)
   return file && fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : ''
 }
-const stackCount = (t) => {
-  const file = pidOf(t) && path.join(OUT, `agentdb-${pidOf(t)}.stack`)
-  return file && fs.existsSync(file)
-    ? fs.readFileSync(file, 'utf8').split('\n\n').filter(Boolean).length
-    : 0
-}
+const stackCount = (t) => readLog(t, 'stack').split('\n\n').filter(Boolean).length
 
 // A probe session under the trace hook. hold: write <tag>.hold after the plan and wait for
 // <tag>.hold.go. startFile: wait after the handshake, before the plan, for the start file.
-function startProbe(tag, plan, { hold = true, startFile = null } = {}) {
-  const args = ['/twin/mcp-probe.mjs', '--out', f(`${tag}.json`), '--plan', plan]
+function startProbe(tag, planName, { hold = true, startFile = null } = {}) {
+  const args = [
+    path.join(T.twin, 'mcp-probe.mjs'),
+    '--out',
+    f(`${tag}.json`),
+    '--plan',
+    plan(planName),
+  ]
   if (hold) args.push('--hold-file', f(`${tag}.hold`), '--hold-ms', '300000')
-  if (startFile) args.push('--start-file', startFile)
+  if (startFile) args.push('--start-file', startFile, '--start-timeout-ms', String(T.stallMs))
   args.push('--', 'sh', '-c', 'echo $$ > "$1"; exec node "$3" mcp start 2>"$2"')
-  args.push('sh', f(`${tag}.pid`), f(`${tag}.stderr`), CLI)
+  args.push('sh', f(`${tag}.pid`), f(`${tag}.stderr`), T.cli)
   const c = spawn('node', args, {
     stdio: 'ignore',
-    env: { ...process.env, NODE_OPTIONS: '--import=/twin/twin-trace-hook.mjs' },
+    env: { ...process.env, NODE_OPTIONS: `--import=${path.join(T.twin, 'twin-trace-hook.mjs')}` },
   })
   const s = {
     tag,
+    planName,
     exited: false,
     line: () =>
-      agentdbLog(tag)
+      readLog(tag, 'log')
         .split('\n')
         .find((l) => /^\[AgentDB\] Using .* backend/.test(l)) ?? null,
   }
@@ -80,23 +90,17 @@ function startProbe(tag, plan, { hold = true, startFile = null } = {}) {
 }
 function watch(target, n) {
   const stop = f(`fdwatch-${n}.stop`)
+  const args = ['--target', target, '--out', f(`fdwatch-${n}.json`), '--stop-file', stop]
   const c = spawn(
     'node',
-    ['/twin/fd-watch.mjs', '--target', target, '--out', f(`fdwatch-${n}.json`)].concat([
-      '--stop-file',
-      stop,
-      '--interval-ms',
-      '2',
-      '--max-ms',
-      '600000',
-    ]),
+    [path.join(T.twin, 'fd-watch.mjs'), ...args, '--interval-ms', '2', '--max-ms', '600000'],
     { stdio: 'ignore' }
   )
   const done = new Promise((r) => c.on('exit', r))
   return async () => {
     fs.writeFileSync(stop, '')
     await done
-    return readJson(f(`fdwatch-${n}.json`))?.observations ?? null
+    return readJson(f(`fdwatch-${n}.json`))
   }
 }
 function cliPidsBy(pred) {
@@ -108,72 +112,54 @@ function cliPidsBy(pred) {
     }
   })
 }
-const release = async (tag, s) => {
-  await waitFor(() => fs.existsSync(f(`${tag}.hold`)) || s.exited, STALL_MS)
-  fs.writeFileSync(f(`${tag}.hold.go`), '')
-  await waitFor(() => s.exited, 60000)
+// Release a held session, then wait for its SERVER (not the probe) to exit.
+const release = async (s) => {
+  await waitFor(() => fs.existsSync(f(`${s.tag}.hold`)) || s.exited, T.stallMs)
+  fs.writeFileSync(f(`${s.tag}.hold.go`), '')
+  await waitFor(() => s.exited, T.exitMs)
+  return waitServerExit(f(`${s.tag}.pid`), T.exitMs)
 }
-function magicOf(p) {
-  try {
-    const fd = fs.openSync(p, 'r')
-    const b = Buffer.alloc(16)
-    const n = fs.readSync(fd, b, 0, 16, 0)
-    fs.closeSync(fd)
-    return b.subarray(0, n).toString('hex')
-  } catch {
-    return null
-  }
-}
-// Instrument 1: the target's identity and content at one moment.
-export function snapshot(p) {
-  try {
-    const st = fs.statSync(p)
-    return { exists: true, size: st.size, ino: String(st.ino), sha256: sha256(p) }
-  } catch {
-    return { exists: false }
-  }
-}
-// Instrument 3: every file under the store, with its first 16 bytes.
-export function inventory(dir) {
-  const errors = []
-  const files = walk(dir, [], errors).map((p) => {
-    try {
-      const st = fs.lstatSync(p)
-      return { path: p, size: st.size, ino: String(st.ino), mtimeMs: st.mtimeMs, head: magicOf(p) }
-    } catch (e) {
-      return { path: p, error: e.code ?? e.message }
-    }
-  })
-  return { files, errors }
-}
-const LEFTOVER_RE = /(^|\/)agentdb\.rvf$|\.tmp$|\.agentdb\.lock$/
 
-// The judged observations, shared by both variants.
-function observe(o, A, B, w, extra) {
-  const [pa, pb] = [pidOf(A.tag), pidOf(B.tag)]
+// The judged observations, shared by both variants: every process's [AgentDB] log except
+// the seed's, the fd-watch evidence, and the target's magic.
+function observe(o, w, exclude) {
+  const pids = { A: pidOf('A'), B: pidOf('B') }
   const sleepPids = cliPidsBy((cmd) => cmd[0] === 'sleep' || cmd.includes('infinity'))
-  const holds = (obs, p) => (obs ?? []).some((x) => x.pid === p && x.path === o.target)
-  const all = [...(w.o1 ?? []), ...(w.o2 ?? []), ...(w.o3 ?? [])]
-  const magic = magicOf(o.target)
+  const obs = (x) => x?.observations ?? []
+  const holds = (x, p) => obs(x).some((y) => y.pid === p && y.path === o.target)
+  const all = [...obs(w.o1), ...obs(w.o2), ...obs(w.o3)]
+  const m = magicOf(o.target)
+  const { logs, processes } = collectLogs(OUT, pids, exclude)
   return {
     target: o.target,
-    pids: { A: pa, B: pb, negative: ['1', ...sleepPids] },
-    lines: { A: A.line(), B: B.line() },
-    agentdbLogs: { A: agentdbLog(A.tag), B: agentdbLog(B.tag) },
-    aBeforeB: holds(w.o1, pa),
-    aAfterBLine: holds(w.o3, pa),
-    bOpened: holds(w.o2, pb) || holds(w.o3, pb),
+    pids: { ...pids, negative: ['1', ...sleepPids] },
+    processes,
+    agentdbLogs: logs,
+    aBeforeB: holds(w.o1, pids.A),
+    aAfterBLine: holds(w.o3, pids.A),
+    bOpened: holds(w.o2, pids.B) || holds(w.o3, pids.B),
     negativeHeld: all.filter((x) => x.pid === '1' || sleepPids.includes(x.pid)),
-    magic,
-    redb: magic ? Buffer.from(magic, 'hex').subarray(0, 4).toString('latin1') === 'redb' : false,
-    ...extra,
+    magic: m.hex,
+    magicError: m.error ?? null,
+    redb: m.hex ? Buffer.from(m.hex, 'hex').subarray(0, 4).toString('latin1') === 'redb' : false,
   }
 }
 
+// A non-approved [AgentDB] line in any process is positive evidence and FAILs first; an
+// unproven measurement (gate) is INVALID before anything that reads the target or watchers.
+export function decide(data, gate) {
+  const logFail = Object.entries(data.agentdbLogs ?? {})
+    .map(([k, l]) => judgeAgentdbLog(`process ${k}`, l))
+    .find((x) => x?.status === 'FAIL')
+  return logFail ?? (gate ? { status: 'INVALID', reason: `${gate}; rerun` } : contendVerdict(data))
+}
 async function contendPlain(o) {
   const row = o.control ? 'V-13-control' : 'V-13'
-  const A = startProbe('A', PLAN.plain)
-  const aReady = await waitFor(() => (fs.existsSync(f('A.hold')) && A.line()) || A.exited, STALL_MS)
+  const A = startProbe('A', 'twin-rehearse-plan.json')
+  const aReady = await waitFor(
+    () => (fs.existsSync(f('A.hold')) && A.line()) || A.exited,
+    T.stallMs
+  )
   if (!aReady || A.exited) {
     fs.writeFileSync(f('A.hold.go'), '')
     verdict(
@@ -181,44 +167,66 @@ async function contendPlain(o) {
       'INVALID',
       `A never held the session with a backend line (exited ${A.exited}); rerun`
     )
-    finish('contend', { target: o.target, lineA: A.line(), agentdbLogA: agentdbLog('A') })
+    finish('contend', { target: o.target, lineA: A.line(), agentdbLogA: readLog('A', 'log') })
   }
   const w = {}
   const w1 = watch(o.target, 1)
   await sleep(500)
   w.o1 = await w1()
   const w2 = watch(o.target, 2)
-  const B = startProbe('B', PLAN.plain)
-  const bLineSeen = await waitFor(() => B.line() || B.exited, STALL_MS)
+  const B = startProbe('B', 'twin-rehearse-plan.json')
+  const bLineSeen = await waitFor(() => B.line() || B.exited, T.stallMs)
   const w3 = watch(o.target, 3)
   await sleep(500)
   w.o3 = await w3()
-  await release('B', B)
+  const exits = { B: await release(B) }
   w.o2 = await w2()
-  fs.writeFileSync(f('A.hold.go'), '')
-  await waitFor(() => A.exited, 60000)
-  const data = observe(o, A, B, w, { aReady: Boolean(aReady), bLineSeen: Boolean(bLineSeen) })
-  const v = contendVerdict(data)
+  exits.A = await release(A)
+  const data = {
+    ...observe(o, w, []),
+    aReady: Boolean(aReady),
+    bLineSeen: Boolean(bLineSeen),
+    exits,
+  }
+  const late = Object.entries(exits).filter(([, x]) => !x.exited)
+  const gate = late.length
+    ? `server ${late.map(([t]) => t).join(',')} did not exit`
+    : data.magicError && `target unreadable: ${data.magicError}`
+  const v = decide(data, gate || null)
   verdict(row, v.status, v.reason)
-  finish('contend', { ...data, observations: { w1: w.o1, w2: w.o2, w3: w.o3 } })
+  finish('contend', { ...data, observations: w })
 }
 
 async function seed(o) {
-  const s = startProbe('seed', PLAN.A, { hold: false })
-  await waitFor(() => s.exited, STALL_MS)
+  const s = startProbe('seed', 'twin-allowed-a-plan.json', { hold: false })
+  await waitFor(() => s.exited, T.stallMs)
+  const exit = await waitServerExit(f('seed.pid'), T.exitMs)
+  const plans = planReport(readJson(f('seed.json')), plan('twin-allowed-a-plan.json'))
   const stores = ['memory.db', 'agentdb-memory.db'].map((n) => path.join(SRV, '.swarm', n))
   const created = fs.existsSync(o.target)
   fs.rmSync(o.target, { force: true })
-  const inv = inventory(SRV)
-  const ok = s.exited && stores.every((p) => fs.existsSync(p)) && !fs.existsSync(o.target)
+  const inv = inventory(SRV, walk)
+  const left = seedLeftovers(o.target, inv.files)
+  const why = !exit.exited
+    ? `server did not exit (${exit.why ?? exit.state})`
+    : plans.length
+      ? `plan step ${plans.join(', ')} failed`
+      : !stores.every((p) => fs.existsSync(p))
+        ? 'a store is missing'
+        : snapshot(o.target).exists !== false
+          ? 'the target survived its deletion'
+          : left.length
+            ? `leftovers [${left.join(' ')}]`
+            : null
+  const note = stores.map((p) => `${path.basename(p)}=${fs.existsSync(p)}`).join(' ')
   emit(
     'COLLECTED',
     'V-13m-seed',
     null,
-    `seed exited ${s.exited}; stores ${stores.map((p) => `${path.basename(p)}=${fs.existsSync(p)}`).join(' ')}; ` +
-      `target created by the seed ${created}, absent now ${!fs.existsSync(o.target)}; ${inv.files.length} files`
+    `server exit ${exit.state ?? exit.why} status ${exit.waitStatus ?? '?'}; stores ${note}; ` +
+      `target created ${created}; ${inv.files.length} files, ${inv.errors.length} errors; ${why ?? 'ok'}`
   )
-  return { ok, inv, stores }
+  return { ok: !why, why, inv, stores, exit, pid: exit.pid }
 }
 // Instrument 1's control: a no-writer pair must match; a harness write to a scratch copy must not.
 async function snapshotControl(file) {
@@ -226,80 +234,105 @@ async function snapshotControl(file) {
   await sleep(200)
   const s2 = snapshot(file)
   const scratch = f('snapshot-scratch')
-  fs.copyFileSync(file, scratch)
+  try {
+    fs.copyFileSync(file, scratch)
+  } catch {
+    /* s3 then reads absent, and the control fails */
+  }
   const s3 = snapshot(scratch)
-  fs.appendFileSync(scratch, 'x')
+  if (s3.exists) fs.appendFileSync(scratch, 'x')
   const s4 = snapshot(scratch)
-  const stable = s1.exists && JSON.stringify(s1) === JSON.stringify(s2)
-  const moved = Boolean(s3.sha256) && s3.sha256 !== s4.sha256
-  emit(
-    'COLLECTED',
-    'V-13m-snapshot-control',
-    null,
-    `no-writer pair equal ${stable}; scratch write changed the hash ${moved}`
-  )
+  const stable = s1.exists === true && JSON.stringify(s1) === JSON.stringify(s2)
+  const moved = Boolean(s3.sha256) && Boolean(s4.sha256) && s3.sha256 !== s4.sha256
+  const note = `no-writer pair equal ${stable}; scratch write changed the hash ${moved}`
+  emit('COLLECTED', 'V-13m-snapshot-control', null, note)
   return { s1, s2, s3, s4, stable, moved }
 }
 
 async function contendAllowed(o) {
   const row = `V-13-allowed-${o.arm}${o.control ? '-control' : ''}`
   const sd = await seed(o)
-  if (!sd.ok) {
-    verdict(row, 'INVALID', 'seeding failed: a store is missing or the target survived; rerun')
-    finish('contend', { target: o.target, arm: o.arm, seeded: sd.inv })
-  }
   const control = await snapshotControl(sd.stores[0])
   const snaps = {}
   const w = {}
+  const waits = {}
   let A
   let B
+  let w2
+  let beforeRelease
   if (o.arm === 'sequential') {
-    A = startProbe('A', PLAN.A)
-    await waitFor(() => (fs.existsSync(f('A.hold')) && A.line()) || A.exited, STALL_MS)
+    A = startProbe('A', 'twin-allowed-a-plan.json')
+    waits['A holding with a backend line'] =
+      (await waitFor(() => (fs.existsSync(f('A.hold')) && A.line()) || A.exited, T.stallMs)) &&
+      !A.exited
     const w1 = watch(o.target, 1)
     await sleep(500)
     w.o1 = await w1()
     snaps.aIdle = snapshot(o.target)
-    const w2 = watch(o.target, 2)
-    B = startProbe('B', PLAN.B)
-    await waitFor(() => B.line() || B.exited, STALL_MS)
-    const w3 = watch(o.target, 3)
-    await sleep(500)
-    w.o3 = await w3()
-    await release('B', B)
-    w.o2 = await w2()
+    w2 = watch(o.target, 2)
+    B = startProbe('B', 'twin-allowed-b-plan.json')
+    waits['B backend line'] = await waitFor(() => B.line() || B.exited, T.stallMs)
   } else {
     const gate = f('start')
-    A = startProbe('A', PLAN.A, { startFile: gate })
-    B = startProbe('B', PLAN.B, { startFile: gate })
+    A = startProbe('A', 'twin-allowed-a-plan.json', { startFile: gate })
+    B = startProbe('B', 'twin-allowed-b-plan.json', { startFile: gate })
     const up = (t) => fs.existsSync(`${f(`${t}.json`)}.waiting`)
-    await waitFor(() => (up('A') && up('B')) || A.exited || B.exited, STALL_MS)
-    snaps.beforeRelease = snapshot(o.target)
-    const w2 = watch(o.target, 2)
+    waits['both sessions at the start gate'] =
+      (await waitFor(() => (up('A') && up('B')) || A.exited || B.exited, T.stallMs)) &&
+      !A.exited &&
+      !B.exited
+    beforeRelease = snaps.beforeRelease = snapshot(o.target)
+    w2 = watch(o.target, 2)
     fs.writeFileSync(gate, '')
-    await waitFor(() => (A.line() && B.line()) || A.exited || B.exited, STALL_MS)
-    const w3 = watch(o.target, 3)
-    await sleep(500)
-    w.o3 = await w3()
-    await release('B', B)
-    w.o2 = await w2()
-    // Released together, A has no "before B": the known-positive is A holding at all.
-    w.o1 = [...(w.o2 ?? []), ...(w.o3 ?? [])]
+    waits['both backend lines'] =
+      (await waitFor(() => (A.line() && B.line()) || A.exited || B.exited, T.stallMs)) &&
+      Boolean(A.line() && B.line())
   }
+  const w3 = watch(o.target, 3)
+  await sleep(500)
+  w.o3 = await w3()
+  const exits = { B: await release(B) }
   snaps.bExit = snapshot(o.target)
-  await release('A', A)
+  exits.A = await release(A)
   snaps.aExit = snapshot(o.target)
-  const inv = inventory(SRV)
-  const data = observe(o, A, B, w, { arm: o.arm })
-  const flags = [...(w.o2 ?? []), ...(w.o3 ?? [])]
-    .filter((x) => x.path === o.target)
-    .map(
-      (x) =>
-        `${x.pid === data.pids.A ? 'A' : x.pid === data.pids.B ? 'B' : x.pid}:fd${x.fd}:${x.flags ?? 'unread'}`
-    )
+  // w2 ran from before B (or the release) through both servers' exits.
+  w.o2 = await w2()
+  // Released together, A has no "before B": the known-positive is A holding at all.
+  if (o.arm === 'simultaneous')
+    w.o1 = { observations: [...(w.o2?.observations ?? []), ...(w.o3?.observations ?? [])] }
+  const inv = inventory(SRV, walk)
+  const data = { ...observe(o, w, sd.pid ? [sd.pid] : []), arm: o.arm, exits }
+  const plans = {
+    A: planReport(readJson(f('A.json')), plan('twin-allowed-a-plan.json')),
+    B: planReport(readJson(f('B.json')), plan('twin-allowed-b-plan.json')),
+  }
+  const watchers = { w1: o.arm === 'sequential' ? w.o1 : true, w2: w.o2, w3: w.o3 }
+  const gate = allowedGate({
+    seed: sd,
+    exits,
+    plans,
+    control,
+    snaps,
+    magicError: data.magicError,
+    watchers,
+    waits,
+    arm: o.arm,
+    beforeRelease,
+    inventoryErrors: inv.errors,
+  })
+  const tagOf = (p) => (p === data.pids.A ? 'A' : p === data.pids.B ? 'B' : p)
+  const flags = (x) =>
+    (x?.observations ?? []).map((y) => `${tagOf(y.pid)}:fd${y.fd}:${y.flags ?? '?'}:${y.path}`)
+  const sweeps = Object.entries({ w1: w.o1, w2: w.o2, w3: w.o3 }).map(
+    ([k, x]) => `${k} sweeps ${x === null || x === undefined ? 'unread' : (x.sweeps ?? 'n/a')}`
+  )
   const leftovers = inv.files.filter((x) => LEFTOVER_RE.test(x.path)).map((x) => x.path)
   const brief = (s) =>
-    s.exists ? `${s.size}B ino ${s.ino} ${String(s.sha256).slice(0, 12)}` : 'absent'
+    s.exists
+      ? `${s.size}B ino ${s.ino} ${String(s.sha256).slice(0, 12)}`
+      : s.exists === false
+        ? 'absent'
+        : `error ${s.error}`
   emit(
     'COLLECTED',
     'V-13m-snapshots',
@@ -312,23 +345,38 @@ async function contendAllowed(o) {
     'COLLECTED',
     'V-13m-fdflags',
     null,
-    flags.length ? flags.join(' ') : 'no fd on the target observed'
+    `${sweeps.join(', ')}; ${[...flags(w.o2), ...flags(w.o3)].join(' ') || 'none'}`
   )
   emit(
     'COLLECTED',
     'V-13m-inventory',
     null,
-    `${inv.files.length} files; leftovers [${leftovers.join(' ')}]`
+    `${inv.files.length} files, ${inv.errors.length} errors; leftovers [${leftovers.join(' ')}]`
   )
   emit('COLLECTED', 'V-13m-stacks', null, `A ${stackCount('A')} stack(s), B ${stackCount('B')}`)
-  const v = contendVerdict(data)
+  const v = decide(data, gate)
   verdict(row, v.status, v.reason)
-  finish('contend', { ...data, seeded: sd.inv, control, snaps, inventory: inv, observations: w })
+  finish('contend', {
+    ...data,
+    seeded: sd.inv,
+    control,
+    snaps,
+    inventory: inv,
+    plans,
+    waits,
+    observations: w,
+  })
 }
 
 export async function cmdContend(o) {
   if (!o.target) usage('contend needs --target')
   if (o.arm !== undefined && !o.allowed) usage('--arm needs --allowed')
   if (o.allowed && !ARMS.includes(o.arm)) usage('--allowed needs --arm sequential|simultaneous')
+  T = {
+    twin: o['twin-dir'] ?? T.twin,
+    cli: o.cli ?? T.cli,
+    stallMs: Number(o['stall-ms'] ?? T.stallMs),
+    exitMs: Number(o['exit-ms'] ?? T.exitMs),
+  }
   return o.allowed ? contendAllowed(o) : contendPlain(o)
 }

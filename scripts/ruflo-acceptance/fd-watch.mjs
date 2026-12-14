@@ -15,6 +15,7 @@
 // Usage: node fd-watch.mjs --target <path> --out <json> --stop-file <f> [--interval-ms N]
 
 import fs from 'node:fs'
+import path from 'node:path'
 
 const opt = { target: null, out: null, stopFile: null, intervalMs: 2, maxMs: 120000, pidFile: null }
 const argv = process.argv.slice(2)
@@ -35,6 +36,14 @@ for (let i = 0; i < argv.length; i += 1) {
   else throw new Error(`unknown argument: ${argv[i]}`)
 }
 
+// The target, its WAL/SHM, the target unlinked while open, its sql.js persist lock, and
+// agentdb's rename-into-place temp `.<basename>.<pid>.<uuid>.tmp` (db-fallback.js:175,193).
+const WATCHED = new Set(
+  ['', '-wal', '-shm', ' (deleted)', '.agentdb.lock'].map((sfx) => `${opt.target}${sfx}`)
+)
+const TMP_PREFIX = `${path.dirname(opt.target)}/.${path.basename(opt.target)}.`
+const watched = (link) =>
+  WATCHED.has(link) || (link.startsWith(TMP_PREFIX) && /\.tmp( \(deleted\))?$/.test(link))
 let targetInode = null
 try {
   const s = fs.statSync(opt.target)
@@ -84,8 +93,8 @@ function sweep() {
       } catch {
         continue
       }
-      if (link !== opt.target && link !== `${opt.target}-wal` && link !== `${opt.target}-shm`)
-        continue
+      // See WATCHED above.
+      if (!watched(link)) continue
       let dev = null
       let ino = null
       try {
@@ -95,15 +104,6 @@ function sweep() {
       } catch {
         /* the descriptor closed between readlink and stat */
       }
-      const k = `${pid}:${link}:${ino}`
-      if (seen.has(k)) continue
-      seen.add(k)
-      let cmdline = ''
-      try {
-        cmdline = fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8').replace(/\0/g, ' ').trim()
-      } catch {
-        /* exited */
-      }
       // The descriptor's open flags (octal, as /proc/<pid>/fdinfo/<fd> prints them).
       let flags = null
       try {
@@ -111,6 +111,17 @@ function sweep() {
           /^flags:\s*(\S+)/m.exec(fs.readFileSync(`/proc/${pid}/fdinfo/${fd}`, 'utf8'))?.[1] ?? null
       } catch {
         /* the descriptor closed */
+      }
+      // One observation per descriptor state: a reopen (new fd), a reopen with other flags,
+      // or the same descriptor after its path was unlinked (" (deleted)") is recorded again.
+      const k = `${pid}:${fd}:${ino}:${flags}:${link}`
+      if (seen.has(k)) continue
+      seen.add(k)
+      let cmdline = ''
+      try {
+        cmdline = fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8').replace(/\0/g, ' ').trim()
+      } catch {
+        /* exited */
       }
       observations.push({
         flags,

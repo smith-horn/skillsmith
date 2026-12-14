@@ -360,40 +360,62 @@ export function cmdRehearse() {
   finish('rehearse', { before, after, swarmBefore: sb?.swarm, swarmAfter: sa?.swarm })
 }
 
-// V-13 allowlist (plan § Verification "V-13 criteria"). agentdb 3.10.1 hands every backend
-// in its auto chain the same `${dbPath}.ruvector` path (core/AgentDB.js:49-53), and the log
-// never names a path, so only the clean RuVector pair is accepted. Both versions print these
-// two lines verbatim (3.10.1 core/AgentDB.js:62 and factory.js:193 via console.error;
-// 3.0.0-alpha.20 core/AgentDB.js:59 and factory.js:193 via console.log).
-export const V13_APPROVED = [
-  '[AgentDB] Using RuVector backend (native)',
-  '[AgentDB] Initialized with better-sqlite3 + ruvector vector backend',
+// V-13 (plan § Verification "V-13 criteria"). agentdb 3.10.1 hands every backend in its auto
+// chain the same `${dbPath}.ruvector` path (core/AgentDB.js:49-53) and the log never names a
+// path, so EVERY [AgentDB] line a process prints must be one of these, else FAIL. Both
+// versions print each verbatim (3.10.1 via console.error, 3.0.0-alpha.20 via console.log):
+export const V13_USING = '[AgentDB] Using RuVector backend (native)' // factory.js:193 (both)
+// core/AgentDB.js:62 (3.10.1), :59 (alpha.20)
+export const V13_INIT = '[AgentDB] Initialized with better-sqlite3 + ruvector vector backend'
+// Benign: agentdb's clean-path lines that say nothing about storage (observability/telemetry.js).
+export const V13_BENIGN = [
+  '[AgentDB] Telemetry disabled', // :62 (both)
+  '[AgentDB] Telemetry initialized successfully', // :96 (3.10.1), :90 (alpha.20)
+  '[AgentDB] Telemetry shut down', // :242 (3.10.1), :236 (alpha.20)
 ]
-// Fail closed: any [AgentDB] line touching a backend, fallback, failure, retry or init.
-export const V13_RELEVANT_RE =
-  /backend|fall(ing)? ?back|fail|trying|retry|initiali[sz]|reason|not available|wasm|sql\.js|rvf|hnsw/i
 const logLines = (log) =>
   String(log ?? '')
     .split('\n')
     .filter(Boolean)
 
-// V-13 from the recorded observations (twin-contend.mjs gathers them). Order: a non-approved
-// line in either process is FAIL first; then each process's last relevant line must be the
-// approved init line (else INVALID, log incomplete); then the contention preconditions are
-// INVALID when unmet; then the shared file must be redb, for the candidate and the control.
-export function contendVerdict(d) {
-  const logs = { A: logLines(d.agentdbLogs?.A), B: logLines(d.agentdbLogs?.B) }
-  const relevant = (p) => logs[p].filter((l) => V13_RELEVANT_RE.test(l))
-  for (const p of ['A', 'B']) {
-    const hit = relevant(p).find((l) => !V13_APPROVED.includes(l))
-    if (hit) return { status: 'FAIL', reason: `process ${p} printed a non-approved line: "${hit}"` }
+// One process's log. FAIL: a line outside the list, or a USING followed by another USING
+// (an init that never completed although the log goes on), or an INIT not following a
+// USING mid-log. INVALID (log incomplete): no backend line, a leading INIT, a trailing USING.
+export function judgeAgentdbLog(label, log) {
+  const seq = []
+  for (const l of logLines(log)) {
+    if (l === V13_USING || l === V13_INIT) seq.push(l)
+    else if (!V13_BENIGN.includes(l))
+      return { status: 'FAIL', reason: `${label} printed a non-approved line: "${l}"` }
   }
-  for (const p of ['A', 'B'])
-    if (relevant(p).at(-1) !== V13_APPROVED[1] || relevant(p)[0] !== V13_APPROVED[0])
-      return {
-        status: 'INVALID',
-        reason: `process ${p} log incomplete: not a Using…Initialized pair; rerun`,
-      }
+  // A leading INIT (no backend line before it) is INVALID: the log's start is not evidence.
+  if (seq[0] === V13_INIT)
+    return {
+      status: 'INVALID',
+      reason: `${label} log incomplete: it starts with an init line; rerun`,
+    }
+  const bad = seq.findIndex((l, i) => l !== (i % 2 === 0 ? V13_USING : V13_INIT))
+  if (bad >= 0)
+    return { status: 'FAIL', reason: `${label}: unpaired "${seq[bad]}" at backend line ${bad + 1}` }
+  if (seq.length === 0 || seq.length % 2)
+    return {
+      status: 'INVALID',
+      reason: `${label} log incomplete (${seq.length} backend lines); rerun`,
+    }
+  return null
+}
+
+// V-13 from the recorded observations (twin-contend.mjs gathers them). agentdbLogs maps a
+// label (A, B, or "pid N (cmdline)" for every other process that logged) to its log. Order:
+// any process's FAIL first; then any INVALID log (A and B must be present); then the
+// contention preconditions; then the shared file must be redb, candidate and control alike.
+export function contendVerdict(d) {
+  const logs = { A: '', B: '', ...(d.agentdbLogs ?? {}) }
+  const verdicts = Object.entries(logs).map(([k, v]) => judgeAgentdbLog(`process ${k}`, v))
+  const fail = verdicts.find((v) => v?.status === 'FAIL')
+  if (fail) return fail
+  const invalid = verdicts.find((v) => v?.status === 'INVALID')
+  if (invalid) return invalid
   const pre = !d.aBeforeB
     ? 'known-positive failed: A not seen holding the file before B'
     : d.negativeHeld?.length !== 0
@@ -408,6 +430,6 @@ export function contendVerdict(d) {
     return { status: 'FAIL', reason: `file present ${Boolean(d.magic)}; redb ${d.redb}` }
   return {
     status: 'PASS',
-    reason: `A [${logs.A.join(' / ')}] | B [${logs.B.join(' / ')}]; both held the file; redb`,
+    reason: `${Object.keys(logs).length} process logs clean; both held the file; redb`,
   }
 }

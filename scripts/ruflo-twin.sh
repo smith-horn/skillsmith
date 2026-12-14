@@ -36,7 +36,7 @@ readonly COLLECTABLE=" V-3-rvf V-12-modules V-11c $MROWS "
 # Copied into every twin at /twin/<basename>: the exact set.
 readonly TWIN_FILES='scripts/ruflo-acceptance/twin-harness.mjs scripts/ruflo-acceptance/twin-judges.mjs scripts/ruflo-acceptance/twin-embed-judge.mjs
 scripts/ruflo-acceptance/twin-trace-hook.mjs scripts/ruflo-acceptance/mcp-probe.mjs scripts/ruflo-acceptance/fd-watch.mjs
-scripts/ruflo-acceptance/net-probe.mjs scripts/ruflo-acceptance/pin-bump-v1-plan.json scripts/ruflo-acceptance/twin-contend.mjs
+scripts/ruflo-acceptance/net-probe.mjs scripts/ruflo-acceptance/pin-bump-v1-plan.json scripts/ruflo-acceptance/twin-contend.mjs scripts/ruflo-acceptance/twin-contend-lib.mjs
 scripts/ruflo-acceptance/twin-negative-plan.json scripts/ruflo-acceptance/twin-rehearse-plan.json
 scripts/ruflo-acceptance/twin-allowed-a-plan.json scripts/ruflo-acceptance/twin-allowed-b-plan.json
 scripts/ruflo-acceptance/expected-added-tools-3.84.0.txt scripts/lib/ruflo-bridge-verdict.mjs scripts/lib/is-main-module.mjs'
