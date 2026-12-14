@@ -361,7 +361,7 @@ describe('concurrency-audit-pr.yml scans no path that needs the git-crypt key', 
     "'packages/website/src/**/*.tsx' \\ " +
     '2>/dev/null'
 
-  it('CONTROL: any change to the command, in any form, is a mismatch', () => {
+  it('CONTROL: each of five planted pathspec forms makes the command a mismatch', () => {
     const live = diffRun()
     const anchor = "'packages/website/src/**/*.tsx' \\"
     expect(live, 'plant anchor present').toContain(anchor)
@@ -383,6 +383,22 @@ describe('concurrency-audit-pr.yml scans no path that needs the git-crypt key', 
       codeCommand(diffRun()),
       'this command changed: if it can now name a .sql or supabase/ path, the scan reaches encrypted content without a key, so declare a git-crypt lane first (SMI-7346); then update EXPECTED'
     ).toBe(EXPECTED)
+  })
+
+  it('CODE_FILES has one source: the pinned command, passed through the diff output', () => {
+    const text = read('.github/workflows/concurrency-audit-pr.yml')
+    // One shell assignment (the pinned command) and no append anywhere.
+    expect(text.match(/\bCODE_FILES\+?=/g), 'shell assignments of CODE_FILES').toEqual([
+      'CODE_FILES=',
+    ])
+    // The diff step writes the code_files output once; the scan step reads only that.
+    expect(text.match(/code_files<</g)?.length, 'code_files output writes').toBe(1)
+    const steps = workflow('concurrency-audit-pr.yml').jobs.audit.steps
+    const readers = steps.filter((s) => s.env?.CODE_FILES !== undefined)
+    expect(
+      readers.map((s) => s.env?.CODE_FILES),
+      'every env CODE_FILES comes from the diff step'
+    ).toEqual(['${{ steps.diff.outputs.code_files }}'])
   })
 
   it('no step calls the unlock action and no step keeps the old unlock id', () => {
