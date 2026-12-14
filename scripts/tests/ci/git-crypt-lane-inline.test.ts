@@ -100,8 +100,6 @@ const EXEMPT: Record<string, string[]> = {
       'uses: ./.github/actions/unlock-git-crypt',
     ]),
   ].flat(),
-  // continue-on-error unlock of paths that are never encrypted: SMI-7346.
-  '.github/workflows/concurrency-audit-pr.yml': ['uses: ./.github/actions/unlock-git-crypt'],
 }
 
 const scanTargets = () => [
@@ -327,5 +325,69 @@ describe('inline classify step', () => {
     const r = exec(body)
     expect(r.status).not.toBe(0)
     expect(r.out).toBe('')
+  })
+})
+
+// SMI-7346: concurrency-audit-pr.yml holds no git-crypt key. The one path from it to
+// encrypted content is scan-diff.sh's Pattern 4, which greps supabase/functions for
+// tables named in *.sql input. That is safe only while its CODE_FILES pathspec admits
+// no .sql and no supabase/ path; widening it means declaring a git-crypt lane first,
+// or a missing key would grep ciphertext and report "no write sites" without failing.
+describe('concurrency-audit-pr.yml scans no path that needs the git-crypt key', () => {
+  // The whole `CODE_FILES=$(git diff ... || true)` command, whitespace-normalised.
+  const codeCommand = (stepRun: string): string => {
+    const start = stepRun.indexOf('CODE_FILES=$(git diff')
+    if (start < 0) throw new Error('CODE_FILES=$(git diff not found in the diff step')
+    const end = stepRun.indexOf('|| true)', start)
+    if (end < 0) throw new Error('end of the CODE_FILES command (`|| true)`) not found')
+    return stepRun.slice(start, end).replace(/\s+/g, ' ').trim()
+  }
+  const diffRun = () => {
+    const step = workflow('concurrency-audit-pr.yml').jobs.audit.steps.find(
+      (s) => (s as { id?: string }).id === 'diff'
+    )
+    if (step?.run === undefined) throw new Error('no step with id diff in the audit job')
+    return step.run
+  }
+  // An allowlist, not a pattern: every pathspec is website source, none is .sql or
+  // under supabase/. Any edit to this command fails here, so whoever widens it
+  // decides first whether the scan now needs the git-crypt key.
+  const EXPECTED =
+    'CODE_FILES=$(git diff "$BASE_SHA"..."$HEAD_SHA" --name-only --diff-filter=ACMR -- \\ ' +
+    "'packages/website/src/pages/**/*.astro' \\ " +
+    "'packages/website/src/components/**/*.astro' \\ " +
+    "'packages/website/src/layouts/**/*.astro' \\ " +
+    "'packages/website/src/**/*.ts' \\ " +
+    "'packages/website/src/**/*.tsx' \\ " +
+    '2>/dev/null'
+
+  it('CONTROL: each of five planted pathspec forms makes the command a mismatch', () => {
+    const live = diffRun()
+    const anchor = "'packages/website/src/**/*.tsx' \\"
+    expect(live, 'plant anchor present').toContain(anchor)
+    for (const planted of [
+      "'supabase/migrations/**/*.sql'",
+      '"db/**/*.sql"',
+      "'supabase/**/*.{sql,ts}'",
+      '"$EXTRA_PATHS"',
+      "'packages/website/src/**/*.mjs'",
+    ]) {
+      const text = live.replace(anchor, `${anchor}\n            ${planted} \\`)
+      expect(text, `${planted}: the plant changed the step text`).not.toBe(live)
+      expect(codeCommand(text), planted).not.toBe(EXPECTED)
+    }
+  })
+
+  it('the CODE_FILES command is exactly the reviewed website-only pathspec', () => {
+    expect(
+      codeCommand(diffRun()),
+      'this command changed: if it can now name a .sql or supabase/ path, the scan reaches encrypted content without a key, so declare a git-crypt lane first (SMI-7346); then update EXPECTED'
+    ).toBe(EXPECTED)
+  })
+
+  it('no step calls the unlock action and no step keeps the old unlock id', () => {
+    const text = read('.github/workflows/concurrency-audit-pr.yml')
+    expect(text).not.toMatch(UNLOCK_CALL)
+    expect(text).not.toMatch(/unlock_git_crypt/)
   })
 })

@@ -10,10 +10,13 @@
  *   was dead code (EXECUTED with a stub `node`, for exit status 0 and 1).
  * - wasm-env-snapshot.yml: the step needs `docker build`, which no unit harness runs, so a text pin
  *   scoped to that step is the smallest check there is.
+ * - concurrency-audit-pr.yml `scan_diff` (SMI-7346): the step refuses any input that is not
+ *   website source before calling scan-diff.sh (EXECUTED, with a stub scan-diff.sh).
  */
 import { spawnSync } from 'node:child_process'
 import {
   chmodSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -139,5 +142,65 @@ describe('wasm-env-snapshot.yml', () => {
     )
     expect(steps).toHaveLength(1) // presence: the step under test was found
     expect(steps[0].run).not.toContain('$?')
+  })
+})
+
+// SMI-7346: concurrency-audit-pr.yml holds no git-crypt key, and scan-diff.sh's
+// Pattern 4 greps supabase/functions (encrypted) for tables named in .sql input. The
+// scan_diff step therefore refuses any input that is not website source.
+describe('concurrency-audit-pr.yml scan_diff refuses inputs outside website source', () => {
+  const setup = () => {
+    const cwd = tmp('smi7346-scan-diff-')
+    const marker = join(cwd, 'scan-diff-called')
+    executable(
+      join(cwd, '.claude/skills/concurrency-auditor/scripts/scan-diff.sh'),
+      `#!/bin/bash\ntouch '${marker}'\nprintf 'arg:%s\\n' "$@"\n`
+    )
+    return { cwd, marker, out: join(cwd, 'github-output') }
+  }
+
+  it('CONTROL: website files reach scan-diff', () => {
+    const { cwd, marker, out } = setup()
+    const r = runStep(stepRun('concurrency-audit-pr.yml', 'scan_diff'), cwd, {
+      // Every allowed extension, a nested path, and a legal name containing '..'.
+      CODE_FILES:
+        'packages/website/src/pages/a.astro\npackages/website/src/lib/b.ts\n' +
+        'packages/website/src/c.tsx\npackages/website/src/lib/foo..bar.ts\n',
+      GITHUB_OUTPUT: out,
+    })
+    expect(r.status, r.stdout + r.stderr).toBe(0)
+    expect(existsSync(marker), 'scan-diff ran').toBe(true)
+    expect(r.stdout).toContain('arg:packages/website/src/pages/a.astro')
+    expect(r.stdout).toContain('arg:packages/website/src/lib/b.ts')
+    expect(r.stdout).toContain('arg:packages/website/src/c.tsx')
+    expect(r.stdout).toContain('arg:packages/website/src/lib/foo..bar.ts')
+  })
+
+  it.each([
+    'supabase/migrations/20260101000000_x.sql',
+    'supabase/functions/health/index.ts',
+    'packages/website/src/a.sql',
+    'packages/website/src/../../supabase/functions/x.ts',
+    '../packages/website/src/x.ts',
+    'packages/website/src/x/..',
+    // A double extension ends in .sql, which scan-diff.sh treats as SQL.
+    'packages/website/src/a.ts.sql',
+    'packages/website/src/a.tsx.sql',
+    'packages/website/src/a.astro.sql',
+  ])('%s fails the step and never reaches scan-diff', (bad) => {
+    const { cwd, marker, out } = setup()
+    const r = runStep(stepRun('concurrency-audit-pr.yml', 'scan_diff'), cwd, {
+      CODE_FILES: `packages/website/src/ok.ts\n${bad}\n`,
+      GITHUB_OUTPUT: out,
+    })
+    expect(r.status, 'exit').toBe(1)
+    expect(r.stdout, 'names the input').toContain(`'${bad}'`)
+    expect(r.stdout, 'names the reason').toContain('SMI-7346')
+    // Only a mid-path '..' can also match a website allow glob, so this case must be
+    // refused by the traversal arm itself, not by the default refusal.
+    if (bad.includes('/../')) {
+      expect(r.stdout, 'traversal arm').toContain("has a '..' path component")
+    }
+    expect(existsSync(marker), 'scan-diff never ran').toBe(false)
   })
 })

@@ -81,20 +81,6 @@ jobs:
           verify: checkout
           touched-mode: always
 
-      - name: Unlock git-crypt
-        # Required so that any encrypted plan content (none today, but future-
-        # proofing) and the strategy submodule's full content are readable.
-        # External contributors may lack the key. The subsequent "Verify
-        # scanner scripts present" step gates on actual script availability;
-        # if unlock failed AND the submodule is absent, the audit no-ops
-        # gracefully via that step's `present=false` path.
-        id: unlock_git_crypt
-        uses: ./.github/actions/unlock-git-crypt
-        with:
-          git-crypt-key: ${{ secrets.GIT_CRYPT_KEY }}
-        # audit:allow-continue-on-error — external contributors may lack the key
-        continue-on-error: true
-
       - name: Detect [concurrency-audit-ack] opt-out
         id: ack
         env:
@@ -198,6 +184,24 @@ jobs:
           fi
           # Collect files into a bash array, then call scan-diff.
           mapfile -t FILES <<< "$CODE_FILES"
+          # SMI-7346: this job holds no git-crypt key. scan-diff.sh's Pattern 4
+          # greps supabase/functions (encrypted) for tables named in .sql input,
+          # so only website source may reach it. Anything else fails here rather
+          # than letting the scan read ciphertext and pass quietly.
+          for f in "${FILES[@]}"; do
+            case "$f" in
+              '') ;;
+              .. | ../* | */.. | */../*)
+                echo "::error::scan-diff input '$f' has a '..' path component; refusing it (SMI-7346)."
+                exit 1
+                ;;
+              packages/website/src/*.ts | packages/website/src/*.tsx | packages/website/src/*.astro) ;;
+              *)
+                echo "::error::scan-diff input '$f' is not website source. This job has no git-crypt key; declare a git-crypt lane before widening its inputs (SMI-7346)."
+                exit 1
+                ;;
+            esac
+          done
           OUTPUT=$(bash .claude/skills/concurrency-auditor/scripts/scan-diff.sh "${FILES[@]}" 2>&1) || EXIT=$?
           EXIT=${EXIT:-0}
           echo "$OUTPUT"
