@@ -177,6 +177,14 @@
  *     or state.lock.reclaim is in a state the 3.84.0 runtime will never
  *     clear by itself: unresolved, or failing its dead-owner predicate, or
  *     an orphaned .reclaim -- needs the operator recovery the line names
+ *   8 (SMI-7320 D-10) the vector store <cwd>/.swarm/agentdb-memory.db.ruvector
+ *     is present but not redb, unreadable, or absent with no one-shot
+ *     creation marker <cwd>/.swarm/.allow-store-create. Measured in a twin:
+ *     with the file absent and the native backend failing, 3.84.0's RVF
+ *     fallback creates this path as an RVF file, so absence is never served
+ *     silently. The marker is consumed (deleted) before this start proceeds;
+ *     only the cutover's step 7.6b and the owner-approved store re-creation
+ *     write it, never this guard. Never repaired in place.
  *   7 internal error (a bug here, or a broken image: also the catch-all
  *     for any uncaught exception from main(), and for a better-sqlite3
  *     that cannot be loaded at all -- which is an image defect, not a
@@ -405,6 +413,75 @@ function lockRecoveryHint(path) {
     `${RUFLO_CONTAINER} rm -f ${path} (never state.json or state.lock.launcher.db); ` +
     `4) retry`
   )
+}
+
+/** Recovery line for exit 8. It never repairs in place and never deletes:
+ * the steps are the owner-approved store re-creation (troubleshooting.md). */
+function storeRecoveryHint(target) {
+  return (
+    `recover (owner approval required; troubleshooting.md "[ruflo] guard: exit 8"): ` +
+    `never repair this file in place. 1) record its first bytes, size and mtime; ` +
+    `2) move it, and ${target}.idmap.json if present, into .swarm/backups/ with a dated ` +
+    `name (delete nothing); 3) record agentdb-memory.db's entry count; 4) write the ` +
+    `one-shot marker (docker exec ${RUFLO_CONTAINER} touch ${STORE_MARKER_HINT}) and run ` +
+    `one verified start: the file must come back redb with native init lines`
+  )
+}
+
+const STORE_FILE = 'agentdb-memory.db.ruvector'
+const STORE_MARKER = '.allow-store-create'
+const STORE_MARKER_HINT = `/srv/ruflo/.swarm/${STORE_MARKER}`
+
+/**
+ * SMI-7320 D-10 (exit 8). Reads, never writes, the vector store; the one
+ * write is consuming the creation marker. Present: proceed only on `redb`
+ * magic. Absent: proceed only by deleting the marker first, so one marker
+ * authorises exactly one start (two launchers racing for it: one unlink
+ * succeeds, the other gets ENOENT and refuses).
+ */
+function checkStore(swarmDir) {
+  const target = join(swarmDir, STORE_FILE)
+  let head
+  try {
+    const fd = openSync(target, 'r')
+    try {
+      const buf = Buffer.alloc(16)
+      const n = readSync(fd, buf, 0, 16, 0)
+      head = buf.subarray(0, n)
+    } finally {
+      closeSync(fd)
+    }
+  } catch (err) {
+    if (!err || err.code !== 'ENOENT') {
+      fail(
+        8,
+        `vector store ${target} is unreadable: ${errMsg(err)} -- ${storeRecoveryHint(target)}`
+      )
+    }
+    const marker = join(swarmDir, STORE_MARKER)
+    try {
+      unlinkSync(marker)
+    } catch (markerErr) {
+      fail(
+        8,
+        markerErr && markerErr.code === 'ENOENT'
+          ? `vector store ${target} is absent and no creation marker ${marker} exists -- ` +
+              storeRecoveryHint(target)
+          : `vector store ${target} is absent and the creation marker ${marker} could not be ` +
+              `consumed: ${errMsg(markerErr)} -- ${storeRecoveryHint(target)}`
+      )
+    }
+    note(`vector store ${target} absent; creation marker consumed, this start may create it`)
+    return
+  }
+  if (head.subarray(0, 4).toString('latin1') !== 'redb') {
+    const kind = head.subarray(0, 4).toString('latin1') === 'SFVR' ? ' (RVF)' : ''
+    fail(
+      8,
+      `vector store ${target} is not redb: first bytes ${head.toString('hex') || '(empty)'}${kind} -- ` +
+        storeRecoveryHint(target)
+    )
+  }
 }
 
 /** /proc/<pid>/stat field 22 (starttime), as a decimal string of clock ticks
@@ -1111,6 +1188,9 @@ function main() {
       fail(1, errMsg(err))
     }
   }
+  // SMI-7320 D-10: after the probes (so .swarm is known writable, which
+  // consuming the marker needs), before the mutex.
+  checkStore(swarmDir)
 
   cleanupLegacySibling(join(policyDir, 'state.lock.launcher'))
   const mutexPath = join(policyDir, 'state.lock.launcher.db')

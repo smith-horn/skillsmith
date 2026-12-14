@@ -131,10 +131,19 @@ const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
 /** Measured timings go to stdout so every arm's numbers are in the run log. */
 const note = (line: string) => process.stdout.write(`    [measured] ${line}\n`)
 
+/** The redb header the 3.84.0 native backend writes (measured, D-10 reruns). */
+const REDB_HEAD = Buffer.from('726564621a0aa90d0a02000000100000', 'hex')
+const storePathOf = (cwd: string) => join(cwd, '.swarm', 'agentdb-memory.db.ruvector')
+const markerPathOf = (cwd: string) => join(cwd, '.swarm', '.allow-store-create')
+
+/** A cwd shaped like a served volume after cutover: the redb vector store is
+ * present (SMI-7320 D-10), so every arm that isn't about the store gets past
+ * the store check. The store arms replace or remove it. */
 function makeCwd(): string {
   const dir = mkdtempSync(join(tmpdir(), 'ruflo-guard-test-'))
   mkdirSync(join(dir, '.claude-flow', 'policy'), { recursive: true })
   mkdirSync(join(dir, '.swarm'), { recursive: true })
+  writeFileSync(storePathOf(dir), REDB_HEAD)
   return dir
 }
 
@@ -1360,6 +1369,123 @@ describe('ruflo-launch-guard.mjs (ADR-170 §§ 4, 7)', () => {
 
   // Cleanup happens per-process-exit (mktemp dirs under the OS tmpdir), but
   // best-effort explicit cleanup keeps a long-lived CI runner tidy too.
+  // ---- SMI-7320 D-10 (exit 8): the vector store must be redb, or created once by marker
+
+  /** Exit-8 output names the store and points to the owner-approved re-creation. */
+  function expectStoreRecovery(output: string, cwd: string): void {
+    expect(output, `output: ${output}`).toContain(storePathOf(cwd))
+    expect(output, `output: ${output}`).toContain('owner approval required')
+    expect(output, `output: ${output}`).toContain('never repair this file in place')
+    expect(output, `output: ${output}`).toContain('.swarm/backups/')
+  }
+
+  it.skipIf(!canRun)(
+    `store: a redb store proceeds and is left byte-identical (${skipReason})`,
+    async () => {
+      const cwd = scratchCwd()
+      const before = readFileSync(storePathOf(cwd))
+      const r = await runGuard(cwd, makeCliPath(cwd))
+      expect(r.status, `output: ${r.output}`).toBe(0)
+      expect(readFileSync(storePathOf(cwd)).equals(before)).toBe(true)
+      expect(existsSync(markerPathOf(cwd))).toBe(false)
+    }
+  )
+
+  for (const [name, bytes, shown] of [
+    [
+      'an RVF file (the D-10 rerun)',
+      Buffer.concat([Buffer.from('SFVR'), Buffer.alloc(12)]),
+      '(RVF)',
+    ],
+    ['a SQLite file', Buffer.from('SQLite format 3\0'), '53514c69'],
+    ['an empty file', Buffer.alloc(0), '(empty)'],
+  ] as const) {
+    it.skipIf(!canRun)(
+      `store: ${name} refuses with exit 8 and is left untouched (${skipReason})`,
+      async () => {
+        const cwd = scratchCwd()
+        writeFileSync(storePathOf(cwd), bytes)
+        const r = await runGuard(cwd, makeCliPath(cwd))
+        expect(r.status, `output: ${r.output}`).toBe(8)
+        expect(r.output).toContain('is not redb')
+        expect(r.output).toContain(shown)
+        expectStoreRecovery(r.output, cwd)
+        expect(readFileSync(storePathOf(cwd)).equals(Buffer.from(bytes))).toBe(true)
+      }
+    )
+  }
+
+  it.skipIf(!canRun)(
+    `store: an RVF file refuses even with a marker present (${skipReason})`,
+    async () => {
+      const cwd = scratchCwd()
+      writeFileSync(storePathOf(cwd), Buffer.from('SFVR'))
+      writeFileSync(markerPathOf(cwd), '')
+      const r = await runGuard(cwd, makeCliPath(cwd))
+      expect(r.status, `output: ${r.output}`).toBe(8)
+      // The marker authorises creating an absent store, never accepting a wrong one.
+      expect(existsSync(markerPathOf(cwd))).toBe(true)
+    }
+  )
+
+  it.skipIf(!canRun)(
+    `store: an absent store without a marker refuses with exit 8 (${skipReason})`,
+    async () => {
+      const cwd = scratchCwd()
+      rmSync(storePathOf(cwd))
+      const r = await runGuard(cwd, makeCliPath(cwd))
+      expect(r.status, `output: ${r.output}`).toBe(8)
+      expect(r.output).toContain('is absent and no creation marker')
+      expectStoreRecovery(r.output, cwd)
+      expect(existsSync(storePathOf(cwd))).toBe(false)
+    }
+  )
+
+  it.skipIf(!canRun)(
+    `store: a marker authorises exactly one start; it is consumed, and the next start refuses (${skipReason})`,
+    async () => {
+      const cwd = scratchCwd()
+      const cliPath = makeCliPath(cwd)
+      rmSync(storePathOf(cwd))
+      writeFileSync(markerPathOf(cwd), '')
+      const first = await runGuard(cwd, cliPath)
+      expect(first.status, `output: ${first.output}`).toBe(0)
+      expect(first.output).toContain('creation marker consumed')
+      expect(existsSync(markerPathOf(cwd))).toBe(false)
+      // The guard never creates the store itself.
+      expect(existsSync(storePathOf(cwd))).toBe(false)
+      const second = await runGuard(cwd, cliPath)
+      expect(second.status, `output: ${second.output}`).toBe(8)
+      expect(second.output).toContain('no creation marker')
+    }
+  )
+
+  it.skipIf(!canRun)(
+    `store: two launchers racing for one marker: exactly one proceeds (${skipReason})`,
+    async () => {
+      const cwd = scratchCwd()
+      const cliPath = makeCliPath(cwd)
+      rmSync(storePathOf(cwd))
+      writeFileSync(markerPathOf(cwd), '')
+      const [a, b] = await Promise.all([runGuard(cwd, cliPath), runGuard(cwd, cliPath)])
+      note(`store race: exits ${a.status} and ${b.status}`)
+      expect([a.status, b.status].sort(), `A: ${a.output} | B: ${b.output}`).toEqual([0, 8])
+    }
+  )
+
+  it.skipIf(!canRun)(
+    `store: a marker that cannot be consumed refuses rather than proceeding (${skipReason})`,
+    async () => {
+      const cwd = scratchCwd()
+      rmSync(storePathOf(cwd))
+      // A directory at the marker path: unlink fails with EISDIR/EPERM, not ENOENT.
+      mkdirSync(markerPathOf(cwd))
+      const r = await runGuard(cwd, makeCliPath(cwd))
+      expect(r.status, `output: ${r.output}`).toBe(8)
+      expect(r.output).toContain('could not be consumed')
+    }
+  )
+
   it.skipIf(!canRun)('cleanup', () => {
     for (const dir of dirs) rmSync(dir, { recursive: true, force: true })
   })
