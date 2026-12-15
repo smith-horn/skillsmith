@@ -27,23 +27,26 @@ interface Row {
 interface PageRequest {
   gt: string | null
   limit: number | null
-  order: string | null
+  order: { column: string; ascending: boolean } | null
 }
 
 /**
  * Fake of the supabase chain `.from().select().not()[.gt()].order().limit()`.
- * Emulates PostgREST: filters `repo_url > gt`, sorts by repo_url, and never
+ * Emulates PostgREST: filters `repo_url > gt`, sorts by the requested column
+ * in the requested direction (PostgREST's default is ascending), and never
  * returns more than PREFETCH_PAGE_SIZE rows. `.range()` throws, so any
- * regression to OFFSET paging fails loudly.
+ * regression to OFFSET paging fails loudly. Honouring the direction matters:
+ * a descending sort with a `>` cursor would stop the real walk after one page.
  */
 function makeFakeSupabase(
   dataset: Row[],
   opts: { failOnPage?: number } = {}
 ): { client: SupabaseClient; requests: PageRequest[] } {
   const requests: PageRequest[] = []
-  const sorted = [...dataset].sort((a, b) =>
+  const ascending = [...dataset].sort((a, b) =>
     a.repo_url < b.repo_url ? -1 : a.repo_url > b.repo_url ? 1 : 0
   )
+  const descending = [...ascending].reverse()
   const client = {
     from: () => ({
       select: () => ({
@@ -55,8 +58,9 @@ function makeFakeSupabase(
               req.gt = value
               return builder
             },
-            order: (col: string) => {
-              req.order = col
+            order: (col: string, o?: { ascending?: boolean }) => {
+              expect(col).toBe('repo_url')
+              req.order = { column: col, ascending: o?.ascending ?? true }
               return builder
             },
             range: () => {
@@ -69,6 +73,7 @@ function makeFakeSupabase(
               if (opts.failOnPage === page) {
                 return Promise.resolve({ data: null, error: { message: 'statement timeout' } })
               }
+              const sorted = req.order?.ascending === false ? descending : ascending
               const after = req.gt === null ? sorted : sorted.filter((r) => r.repo_url > req.gt!)
               const width = Math.min(n, PREFETCH_PAGE_SIZE)
               return Promise.resolve({ data: after.slice(0, width), error: null })
@@ -98,7 +103,9 @@ describe('prefetchExistingSkills — keyset-paginated prefetch (SMI-4861, SMI-73
     const { existingRepoUpdatedAt, rowsScanned } = await prefetchExistingSkills(client, 'req-1')
     expect(rowsScanned).toBe(250)
     expect(existingRepoUpdatedAt.size).toBe(250)
-    expect(requests).toEqual([{ gt: null, limit: PREFETCH_PAGE_SIZE, order: 'repo_url' }])
+    expect(requests).toEqual([
+      { gt: null, limit: PREFETCH_PAGE_SIZE, order: { column: 'repo_url', ascending: true } },
+    ])
   })
 
   it('REGRESSION (SMI-7358): every page after the first resumes after the previous page’s last key', async () => {
@@ -112,6 +119,8 @@ describe('prefetchExistingSkills — keyset-paginated prefetch (SMI-4861, SMI-73
     // 5 full pages + 1 short page.
     expect(requests).toHaveLength(6)
     expect(requests[0].gt).toBeNull()
+    // A `>` cursor is only correct over an ascending sort.
+    for (const r of requests) expect(r.order).toEqual({ column: 'repo_url', ascending: true })
     const sortedUrls = rows.map((r) => r.repo_url).sort()
     for (let p = 1; p < requests.length; p++) {
       // The keyset cursor is the last repo_url of page p-1, in server order.

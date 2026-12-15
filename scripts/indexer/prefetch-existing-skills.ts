@@ -52,10 +52,16 @@ export interface PrefetchResult {
 }
 
 /**
- * Load every skill row with a non-null `repo_url`, paging past PostgREST's
- * `max-rows` cap. Ordered by `repo_url`, which is unique (`skills_repo_url_key`),
- * so `repo_url > lastKey` resumes exactly after the previous page with no row
- * skipped or repeated.
+ * Load skill rows with a non-null `repo_url`, in ascending `repo_url` order,
+ * up to MAX_PREFETCH_PAGES pages of PREFETCH_PAGE_SIZE rows. The result is
+ * partial by design once the table is larger than that bound.
+ *
+ * `repo_url` is unique (`skills_repo_url_key`), so on a table that doesn't
+ * change during the walk, `repo_url > lastKey` resumes exactly after the
+ * previous page with no row skipped or repeated. The pages are separate
+ * requests with no shared snapshot, so a row inserted (or re-keyed) behind
+ * the cursor mid-walk is missed, and one re-keyed ahead of it can be seen
+ * twice; either way the effect is a skip-gate or cache miss, not a wrong result.
  *
  * Prefetch failure is non-fatal: a partial result just means fewer skip-gate
  * and cache hits this run — correctness is preserved by the downstream fetch.
