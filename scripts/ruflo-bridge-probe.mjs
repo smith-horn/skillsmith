@@ -167,27 +167,36 @@ export function resolveHostKey() {
 // passed in so there is exactly one definition of each.
 
 // ---- main -------------------------------------------------------------
+//
+// SMI-7349 (PR 3377 gate): main()'s body is runProbe(d), with every side effect
+// passed in, so tests drive the real orchestration: the lock wait, the budget,
+// the fingerprint reply reaching embeddingVerdict, the written entry, and the
+// exit code. main() passes the real dependencies (realDeps(), below).
+//
+// Exit codes are this writer's, not the detector's: 0 for every RECORDED verdict
+// (healthy, degraded, degraded-embeddings, reference-stale, vector-invalid,
+// unverified, ...), 2 only when the verdict is `unreadable`. The hook ignores the
+// code by design (header, D1.1); a recorded verdict reaches the reader through the
+// state file and the banner.
 
-async function main() {
-  if (process.env[BRIDGE_PROBE_DISABLE_VAR] === '1') {
-    return 0
-  }
-
-  const budget = createBudget(processStartMs())
-  const key = resolveHostKey()
+export async function runProbe(d) {
+  const { budget, key } = d
   const logLines = []
-  const log = (line) => logLines.push(`${new Date().toISOString()} ${line}`)
+  const log = (line) => logLines.push(`${new Date(d.now()).toISOString()} ${line}`)
 
-  const handle = await acquireBridgeLock()
+  // The lock wait is inside the one deadline: a live holder past it means this
+  // process logs and exits before the hook's SIGTERM, instead of being killed
+  // mid-wait with nothing written (the holder writes the state).
+  const handle = await d.acquireBridgeLock(budget.remaining())
   if (!handle) {
     log('lock not acquired within budget — another probe is live; exiting without probing')
-    flushLog(logLines)
+    d.flushLog(logLines)
     return 0
   }
 
   try {
-    const prior = readState()[key] ?? null
-    if (!shouldProbe(prior, Date.now())) {
+    const prior = d.readState()[key] ?? null
+    if (!d.shouldProbe(prior, d.now())) {
       log(`debounced — prior entry at ${prior?.evaluatedAt} is within the 24h window`)
       return 0
     }
@@ -196,7 +205,7 @@ async function main() {
     const firstMs = budget.slice(NOMINAL.firstCall)
     const first =
       firstMs > 0
-        ? await callMemoryBridgeStatus(LAUNCHER, firstMs, () => budget.slice(NOMINAL.generate))
+        ? await d.callMemoryBridgeStatus(LAUNCHER, firstMs, () => budget.slice(NOMINAL.generate))
         : { ok: false, reason: 'probe deadline reached before the server was asked (lock wait)' }
     let entry
     let exitCode = 0
@@ -208,7 +217,7 @@ async function main() {
       // "could not ask" treatment the counters themselves get.
       const fold = foldLiveness(prior, null, null, null)
       entry = {
-        evaluatedAt: new Date().toISOString(),
+        evaluatedAt: new Date(d.now()).toISOString(),
         verdict: 'unreadable',
         reason: first.reason,
         observedBackend: null,
@@ -224,20 +233,15 @@ async function main() {
       }
       exitCode = UNREADABLE_EXIT
     } else {
-      try {
-        mkdirSync(dirname(resolveBridgePayloadPath()), { recursive: true })
-        writeFileSync(resolveBridgePayloadPath(), `${JSON.stringify(first.payload, null, 2)}\n`)
-      } catch {
-        // side-file write is diagnostic only — never block on it
-      }
+      d.writePayload(first.payload)
       // SMI-7349: the label verdict, then the vector against the committed reference.
       const generate = first.generate
       if (generate && !generate.ok) log(`fingerprint call failed: ${generate.reason}`)
       const verdict = embeddingVerdict({
         status: first.payload,
         reply: generate?.ok ? generate.reply : null,
-        fingerprint: loadFingerprint(FINGERPRINT_FILE),
-        pin: readManifestedPin(join(HERE, '..')),
+        fingerprint: d.loadFingerprint(),
+        pin: d.readPin(),
       })
       log(
         verdict.vector
@@ -255,17 +259,10 @@ async function main() {
         const secondMs = budget.slice(NOMINAL.secondCall)
         const second =
           secondMs > 0
-            ? await callMemoryBridgeStatus(LAUNCHER, secondMs)
+            ? await d.callMemoryBridgeStatus(LAUNCHER, secondMs)
             : { ok: false, reason: 'probe deadline reached' }
         const secondTotal = second.ok ? second.payload?.agentdb?.totalEntries : undefined
-        const d4 = checkIndependentIdentity(first.payload, secondTotal, log, {
-          execFileSync,
-          readFileSync,
-          CONTAINER_NAME,
-          AGENTDB_DB_PATH,
-          AUTHORITY_FILE,
-          budget: budget.child(NOMINAL.d4),
-        })
+        const d4 = d.checkIdentity(first.payload, secondTotal, log, budget.child(NOMINAL.d4))
         // Three outcomes, never two. 'contradicted' is an active problem and
         // reads as degraded; 'inconclusive' is the could-not-ask case and gets
         // its OWN verdict rather than passing as healthy — collapsing it into
@@ -294,7 +291,7 @@ async function main() {
         producerPresentThisProbe
       )
       entry = {
-        evaluatedAt: new Date().toISOString(),
+        evaluatedAt: new Date(d.now()).toISOString(),
         verdict: finalVerdict,
         reason: finalReason,
         observedBackend: verdict.observed?.['agentdb.embeddingBackend'] ?? null,
@@ -311,14 +308,58 @@ async function main() {
       log(`verdict: ${finalVerdict} -- ${finalReason}`)
     }
 
-    const wrote = writeEntryIfOwned(key, entry, handle)
+    const wrote = d.writeEntryIfOwned(key, entry, handle)
     if (!wrote) {
       log('write refused — this probe no longer owns the lock (a replacement took over)')
     }
     return exitCode
   } finally {
-    releaseBridgeLock(handle)
-    flushLog(logLines)
+    d.releaseBridgeLock(handle)
+    d.flushLog(logLines)
+  }
+}
+
+/** The real dependencies runProbe() is driven with outside tests. */
+function realDeps() {
+  return {
+    budget: createBudget(processStartMs()),
+    key: resolveHostKey(),
+    now: Date.now,
+    acquireBridgeLock: (timeoutMs) => acquireBridgeLock(timeoutMs),
+    releaseBridgeLock,
+    readState,
+    shouldProbe,
+    writeEntryIfOwned,
+    callMemoryBridgeStatus,
+    loadFingerprint: () => loadFingerprint(FINGERPRINT_FILE),
+    readPin: () => readManifestedPin(join(HERE, '..')),
+    writePayload,
+    flushLog,
+    checkIdentity: (payload, secondTotal, log, budget) =>
+      checkIndependentIdentity(payload, secondTotal, log, {
+        execFileSync,
+        readFileSync,
+        CONTAINER_NAME,
+        AGENTDB_DB_PATH,
+        AUTHORITY_FILE,
+        budget,
+      }),
+  }
+}
+
+async function main() {
+  if (process.env[BRIDGE_PROBE_DISABLE_VAR] === '1') {
+    return 0
+  }
+  return runProbe(realDeps())
+}
+
+function writePayload(payload) {
+  try {
+    mkdirSync(dirname(resolveBridgePayloadPath()), { recursive: true })
+    writeFileSync(resolveBridgePayloadPath(), `${JSON.stringify(payload, null, 2)}\n`)
+  } catch {
+    // side-file write is diagnostic only — never block on it
   }
 }
 

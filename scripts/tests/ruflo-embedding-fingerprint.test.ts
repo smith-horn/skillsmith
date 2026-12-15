@@ -12,11 +12,11 @@ import { fileURLToPath } from 'node:url'
 
 import { describe, expect, it } from 'vitest'
 
-import { bridgeVerdict, exitCodeFor } from '../lib/ruflo-bridge-verdict.mjs'
+import { isKnownVerdict } from '../../packages/doc-retrieval-mcp/src/retrieval-log/ruflo-bridge-state.entry.js'
+import { bridgeVerdict } from '../lib/ruflo-bridge-verdict.mjs'
 import {
   checkVector,
   compareVectors,
-  EMBEDDING_EXIT,
   EMBEDDING_VERDICTS,
   embeddingVerdict,
   FINGERPRINT_FILE,
@@ -290,13 +290,10 @@ describe('make-embedding-fingerprint refuses anything not attributable to the pi
   }
 })
 
-describe('exit codes and the label-only caller (owner decision: twin V-2 stays label-only)', () => {
-  it('every non-healthy embedding verdict maps to a process exit integer; healthy maps through EXIT', () => {
-    for (const v of EMBEDDING_VERDICTS.filter((x: string) => x !== 'healthy')) {
-      expect(exitCodeFor(v, EMBEDDING_EXIT), v).not.toBeNull()
-    }
-    expect(exitCodeFor('degraded-embeddings', EMBEDDING_EXIT)).toBe(1)
-    expect(exitCodeFor('healthy')).toBe(0)
+describe('consumers of the new verdicts (owner decision: twin V-2 stays label-only)', () => {
+  it('every verdict embeddingVerdict can return is a known verdict to the state module and banner', () => {
+    for (const v of EMBEDDING_VERDICTS) expect(isKnownVerdict(v), v).toBe(true)
+    expect(isKnownVerdict('not-a-verdict')).toBe(false) // control: the check can say no
   })
   it('bridgeVerdict never returns an embedding verdict, so twin-judges.mjs needs no new branch', () => {
     for (const f of [D12, HEALTHY, NAN]) {

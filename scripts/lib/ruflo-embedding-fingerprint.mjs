@@ -43,12 +43,9 @@ export const EMBEDDING_VERDICTS = Object.freeze([
   'reference-stale',
   'vector-invalid',
 ])
-/** Exit codes, same contract as ruflo-bridge-verdict.mjs: 0 healthy, 1 degraded, 2 not a verdict. */
-export const EMBEDDING_EXIT = Object.freeze({
-  'degraded-embeddings': 1,
-  'reference-stale': 2,
-  'vector-invalid': 2,
-})
+// No exit-code table here: this module has no CLI. Its one caller, the bridge
+// probe, records every verdict in its state file and exits 0 for all of them
+// (2 only for `unreadable`), as ruflo-bridge-probe.mjs's header states.
 
 /**
  * The one strict vector check, shared by the bridge verdict and acceptance S2
