@@ -82,7 +82,7 @@
 #      failure.
 #
 # Env moved here from .mcp.json (ADR-170 § 7): CLAUDE_FLOW_LOG_LEVEL,
-# CLAUDE_FLOW_MEMORY_BACKEND, plus XDG_CONFIG_HOME (SMI-6744 D-6), passed via `docker exec -e`. No
+# CLAUDE_FLOW_MEMORY_BACKEND, plus XDG_CONFIG_HOME (SMI-6744 D-6) and TRANSFORMERS_CACHE (SMI-7320 D-4), passed via `docker exec -e`. No
 # AGENTDB_MODEL_PATH (ADR-170 § 2 — the served chain does not consult it).
 #
 # References: SMI-6744, ADR-170 (docs/internal/adr/170-ruflo-mcp-server-tree-store-and-topology.md).
@@ -122,7 +122,7 @@ STORE_GENERATION_TABLE="store_generation"
 # RUFLO_CLI_PIN is the one pin literal (ADR-170 § 7). Grepped by
 # scripts/audit-cli-pin-drift-ruflo.mjs and scripts/cli-pin-drift-check.sh —
 # keep this a plain, unindented, single-line assignment.
-RUFLO_CLI_PIN=3.56.1
+RUFLO_CLI_PIN=3.84.0
 
 MAIN_CHECKOUT="$REPO_ROOT"
 _gcd="$(git -C "$REPO_ROOT" rev-parse --git-common-dir 2>/dev/null || echo '')"
@@ -493,6 +493,6 @@ echo "[ruflo] serving @claude-flow/cli@$served_version from $MAIN_CHECKOUT via $
 # already pins the working directory explicitly; the final exec must match
 # it rather than rely on the image's default Config.WorkingDir, which Check
 # 2 authenticates but which a future image/compose edit could still change
-# out from under this literal exec. XDG_CONFIG_HOME keeps the CLI's policy
-# trust root inside the volume (SMI-6744 D-6); compose sets the same value.
-exec docker exec -i -w "$SERVICE_CWD" -e CLAUDE_FLOW_LOG_LEVEL=info -e CLAUDE_FLOW_MEMORY_BACKEND=sqlite -e XDG_CONFIG_HOME=/srv/ruflo/.config "$cid" node "$CLI_PATH" mcp start
+# out from under this literal exec. XDG_CONFIG_HOME keeps the policy trust root in the volume (SMI-6744 D-6);
+# TRANSFORMERS_CACHE is the Dockerfile-warmed model cache 3.84.0 reads first (SMI-7320 D-4). Compose sets both.
+exec docker exec -i -w "$SERVICE_CWD" -e CLAUDE_FLOW_LOG_LEVEL=info -e CLAUDE_FLOW_MEMORY_BACKEND=sqlite -e XDG_CONFIG_HOME=/srv/ruflo/.config -e TRANSFORMERS_CACHE=/opt/ruflo-seed/node_modules/@huggingface/transformers/.cache "$cid" node "$CLI_PATH" mcp start

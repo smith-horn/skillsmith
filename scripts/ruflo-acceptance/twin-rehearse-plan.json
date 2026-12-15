@@ -1,0 +1,15 @@
+[
+  {
+    "label": "memory-bridge-status",
+    "method": "tools/call",
+    "params": { "name": "memory_bridge_status", "arguments": {} }
+  },
+  {
+    "label": "memory-search",
+    "method": "tools/call",
+    "params": {
+      "name": "memory_search",
+      "arguments": { "query": "skillsmith ruflo store rehearsal", "limit": 10, "threshold": 0 }
+    }
+  }
+]

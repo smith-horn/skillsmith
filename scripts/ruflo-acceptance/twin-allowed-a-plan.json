@@ -1,0 +1,7 @@
+[
+  {
+    "label": "memory-bridge-status",
+    "method": "tools/call",
+    "params": { "name": "memory_bridge_status", "arguments": {} }
+  }
+]

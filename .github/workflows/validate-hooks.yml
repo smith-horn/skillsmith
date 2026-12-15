@@ -197,7 +197,9 @@ jobs:
             scripts/cli-pin-drift-check.sh \
             scripts/tests/mcp-ruflo-launcher.test.sh \
             scripts/tests/ruflo-service-entrypoint.test.sh \
-            scripts/tests/ruflo-service-up.test.sh
+            scripts/tests/ruflo-service-up.test.sh \
+            scripts/ruflo-twin.sh \
+            scripts/tests/ruflo-twin-stub-rows.sh
 
       # scripts/ruflo-service-entrypoint.sh is `#!/bin/sh`, not bash -- kept out
       # of the bash-oriented invocation above (its own header already says it
@@ -310,6 +312,8 @@ jobs:
           bash -n scripts/tests/mcp-ruflo-launcher.test.sh
           bash -n scripts/tests/ruflo-service-entrypoint.test.sh
           bash -n scripts/tests/ruflo-service-up.test.sh
+          bash -n scripts/ruflo-twin.sh
+          bash -n scripts/tests/ruflo-twin-stub-rows.sh
 
       - name: Setup Node (for session-audit hook tsx invocations)
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0

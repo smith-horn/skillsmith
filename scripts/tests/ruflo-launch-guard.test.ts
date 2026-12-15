@@ -22,7 +22,16 @@
  *       released by the kernel with nothing left to clean up;
  *   (2) the guard NEVER removes the runtime's state.lock, in any branch,
  *       including when the lock is replaced underneath it between
- *       classification and action.
+ *       classification and action;
+ *   (3) (SMI-7320 D-9) it proceeds past an existing state.lock ONLY when the
+ *       record passes @claude-flow/cli 3.84.0's full dead-owner predicate
+ *       (host, platform, pidns, boot equal to this container's; this
+ *       container's pidns and boot readable; pid an integer in
+ *       1..0x7fffffff and dead; byte-identical on a re-read), refuses with
+ *       exit 5 on a live owner and exit 6 with recovery steps on everything
+ *       else, including an orphaned state.lock.reclaim, and never waits.
+ *       One fixture per predicate arm, each differing from a passing record
+ *       in exactly one respect, beside a passing control.
  *
  * All arms use a real temp cwd with `.claude-flow/policy` and `.swarm`
  * pre-created (what scripts/ruflo-service-entrypoint.sh does at container
@@ -51,12 +60,14 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
+  readlinkSync,
   rmSync,
+  symlinkSync,
   utimesSync,
   writeFileSync,
 } from 'node:fs'
 import { createRequire } from 'node:module'
-import { tmpdir } from 'node:os'
+import { hostname, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -112,19 +123,28 @@ const setprivSkipReason = hasSetpriv
       ? 'skipped: M-14 arms require running as root (to setpriv down to an unprivileged uid)'
       : 'skipped: setpriv binary not found on PATH'
 
-/** A pid that cannot exist (above every Linux pid_max), so /proc says ENOENT. */
+/** A pid that cannot exist (above every Linux pid_max), so /proc says ENOENT
+ * and kill(pid, 0) says ESRCH -- yet it is 0x7fffffff, the top of the
+ * runtime's own valid range, so a record naming it passes the pid arm. */
 const DEAD_PID = 2147483647
-/** The runtime's own LOCK_STALE_MS, measured live in policy-runtime.js. */
-const RUNTIME_LOCK_STALE_MS = 30000
 
 const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
 /** Measured timings go to stdout so every arm's numbers are in the run log. */
 const note = (line: string) => process.stdout.write(`    [measured] ${line}\n`)
 
+/** The redb header the 3.84.0 native backend writes (measured, D-10 reruns). */
+const REDB_HEAD = Buffer.from('726564621a0aa90d0a02000000100000', 'hex')
+const storePathOf = (cwd: string) => join(cwd, '.swarm', 'agentdb-memory.db.ruvector')
+const markerPathOf = (cwd: string) => join(cwd, '.swarm', '.allow-store-create')
+
+/** A cwd shaped like a served volume after cutover: the redb vector store is
+ * present (SMI-7320 D-10), so every arm that isn't about the store gets past
+ * the store check. The store arms replace or remove it. */
 function makeCwd(): string {
   const dir = mkdtempSync(join(tmpdir(), 'ruflo-guard-test-'))
   mkdirSync(join(dir, '.claude-flow', 'policy'), { recursive: true })
   mkdirSync(join(dir, '.swarm'), { recursive: true })
+  writeFileSync(storePathOf(dir), REDB_HEAD)
   return dir
 }
 
@@ -225,65 +245,65 @@ function runGuard(cwd: string, cliPath: string, extraEnv: GuardEnv = {}) {
   return launchGuard(cwd, cliPath, extraEnv).done
 }
 
-// ---- SMI-7025: the stale-window test seam --------------------------------
-
-/** Windows injected through RUFLO_GUARD_TEST_STALE_WINDOW_MS. Every assertion
- * pins to these constants, never to what was actually sent. */
-const SIXA_WINDOW_MS = 6000
-const NINE_WINDOW_MS = 3000
+// ---- SMI-7320 D-9: lock records the 3.84.0 runtime would or would not reclaim
 
 /**
- * Red-test knob (SMI-7025), read by THIS FILE ONLY, never by the guard: when
- * set, it replaces the value sent to the guard while every expectation stays
- * pinned to the constants above. It announces itself, so a red run whose
- * output lacks `[redtest] injecting` never reached this code and proves
- * nothing. Same family as RUFLO_GUARD_TEST_OVERRIDE_PATH.
+ * This container's own identity, read the way policy-runtime.ts (3.84.0)
+ * reads it. The guard child is spawned in this same container, so these are
+ * also the guard's values -- a record built from them is one the runtime
+ * here would accept as its own. Linux only (callers are all skipIf(!canRun)).
  */
-function injectedStaleWindow(intended: number): string {
-  const red = process.env.RUFLO_GUARD_REDTEST_STALE_MS
-  if (red === undefined) return String(intended)
-  process.stdout.write(`    [redtest] injecting ${red} in place of ${intended}\n`)
-  return red
+function ownIdentity(): { host: string; platform: string; pidns: string; boot: string } {
+  return {
+    host: hostname(),
+    platform: process.platform,
+    pidns: readlinkSync('/proc/self/ns/pid'),
+    boot: readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim(),
+  }
 }
 
-const SEAM_ACTIVE = /TEST SEAM ACTIVE: stale-lock window overridden to \d+ms/
-const STALE_SEAM_IGNORED = 'RUFLO_GUARD_TEST_STALE_WINDOW_MS is set outside vitest; ignored'
+type Fields = Record<string, unknown>
 
-/** The guard's wait line, parsed. Both figures are the ones the guard itself
- * computed and slept on (age rounded once; remaining = clamp(window - age)). */
-function parseWait(output: string): { age: number; owed: number; window: number } | null {
-  const m = output.match(
-    /only (-?\d+)ms old(?: \(mtime is in the FUTURE by \d+ms\))?; waiting (\d+)ms for the (?:runtime's own )?(\d+)ms (?:test-seam )?staleness window/
-  )
-  return m ? { age: Number(m[1]), owed: Number(m[2]), window: Number(m[3]) } : null
+/** A 3.84.0-shaped record (pid, acquiredAt, host, platform, pidns, boot,
+ * nonce) from THIS container whose pid is dead: it passes the runtime's
+ * whole dead-owner predicate. `overrides` replaces fields; a value of
+ * `undefined` removes that field from the record. */
+function passingRecord(overrides: Fields = {}): Fields {
+  const base: Fields = {
+    pid: DEAD_PID,
+    acquiredAt: Date.now() - 600000,
+    ...ownIdentity(),
+    nonce: '6f1b1a0e-0000-4000-8000-00000000d009',
+  }
+  for (const [key, value] of Object.entries(overrides)) {
+    if (value === undefined) delete base[key]
+    else base[key] = value
+  }
+  return base
 }
 
-/** Writes a stale (dead-pid) state.lock whose mtime is `ageMs` in the past
- * (negative = future) and returns its exact bytes. */
-function writeStaleLock(lockPath: string, ageMs: number): string {
-  const raw = JSON.stringify({ pid: DEAD_PID, acquiredAt: Date.now() - 600000 })
-  writeFileSync(lockPath, raw)
-  const when = new Date(Date.now() - ageMs)
-  utimesSync(lockPath, when, when)
+/** Writes `content` (a record, or raw bytes) at `path`, optionally backdating
+ * its mtime by `ageMs`, and returns the exact bytes written. */
+function writeLockFile(path: string, content: Fields | string, ageMs = 0): string {
+  const raw = typeof content === 'string' ? content : JSON.stringify(content)
+  writeFileSync(path, raw)
+  if (ageMs !== 0) {
+    const when = new Date(Date.now() - ageMs)
+    utimesSync(path, when, when)
+  }
   return raw
 }
 
-/** Polls a running guard for `marker` and returns the wall-clock time it was
- * first seen, or null if the guard exited first. */
-async function timeMarkerSeen(
-  guard: { seen: () => string; done: Promise<GuardRun> },
-  marker: string
-): Promise<number | null> {
-  let finished = false
-  void guard.done.then(() => {
-    finished = true
-  })
-  while (!finished) {
-    if (guard.seen().includes(marker)) return Date.now()
-    await delay(20)
-  }
-  return null
+/** Exit-6 output must carry the exact recovery steps for the named file. */
+function expectRecoverySteps(output: string, path: string): void {
+  expect(output, `output: ${output}`).toContain(`cat ${path}`)
+  expect(output, `output: ${output}`).toContain(`rm -f ${path}`)
+  expect(output, `output: ${output}`).toContain('/proc/[0-9]*')
+  expect(output, `output: ${output}`).toContain('never removes this file by itself')
 }
+
+/** The pre-3.84.0 promise, in any of the wordings this guard ever used. */
+const SELF_HEAL_PROMISE = /clears its own lock|staleness (?:rule|window)|after \d+ms/
 
 /**
  * Directly asks the kernel whether the launcher mutex is held right now, by
@@ -468,12 +488,9 @@ describe('ruflo-launch-guard.mjs (ADR-170 §§ 4, 7)', () => {
       const cwd = scratchCwd()
       const cliPath = makeCliPath(cwd)
       const lockPath = realLockPathOf(cwd)
-      // Pre-seed a lock the guard will classify STALE: dead pid, and an
-      // mtime already past the runtime's own staleness window so the guard
-      // proceeds without waiting.
-      writeFileSync(lockPath, JSON.stringify({ pid: DEAD_PID, acquiredAt: Date.now() - 600000 }))
-      const past = new Date(Date.now() - 60000)
-      utimesSync(lockPath, past, past)
+      // Pre-seed a record the guard will classify DEAD: it passes the
+      // runtime's whole dead-owner predicate, so the guard proceeds.
+      writeLockFile(lockPath, passingRecord())
       const sleeper = spawnSleeper()
       try {
         // The replacement must land strictly BETWEEN the guard's
@@ -488,15 +505,17 @@ describe('ruflo-launch-guard.mjs (ADR-170 §§ 4, 7)', () => {
         const g = launchGuard(cwd, cliPath, {
           RUFLO_GUARD_TEST_PAUSE_AFTER_REALLOCK_CLASSIFY_MS: '6000',
         })
-        const sawAt = await waitForOutput(g, `classified stale (pid ${DEAD_PID} is not running)`)
-        const liveRecord = JSON.stringify({ pid: sleeper.pid, acquiredAt: Date.now() })
+        const sawAt = await waitForOutput(g, `classified dead (pid ${DEAD_PID} is not running`)
+        const liveRecord = JSON.stringify(
+          passingRecord({ pid: sleeper.pid, acquiredAt: Date.now() })
+        )
         writeFileSync(lockPath, liveRecord)
         const r = await g.done
         note(
           `arm 5: classification seen at +${sawAt}ms, replacement written immediately after; guard exit=${r.status} elapsed=${r.elapsed}ms`
         )
         expect(r.status, `guard output: ${r.output}`).toBe(0)
-        // It classified the pre-seeded STALE record, not the replacement.
+        // It classified the pre-seeded DEAD record, not the replacement.
         expect(r.output, `guard output: ${r.output}`).toContain(`pid ${DEAD_PID} is not running`)
         // And it was still inside the seam pause when the replacement
         // landed -- otherwise this arm proves nothing about that window.
@@ -511,204 +530,369 @@ describe('ruflo-launch-guard.mjs (ADR-170 §§ 4, 7)', () => {
     30000
   )
 
-  it.skipIf(!canRun)(
-    `arm 6: a stale state.lock is WAITED OUT, never deleted (${skipReason})`,
-    async () => {
-      // (a) young stale lock: the guard must wait out the remainder of the
-      //     staleness window so the server it is about to exec clears the
-      //     lock itself on its first contended acquire. SMI-7025: the window
-      //     is shortened to SIXA_WINDOW_MS through the vitest-gated seam, so
-      //     this proves the arithmetic, the real sleep and the ordering
-      //     without sleeping ~28.5 s. Arm 6c pins the REAL 30 s window.
-      const youngCwd = scratchCwd()
-      const youngCli = makeCliPath(youngCwd)
-      const youngLock = realLockPathOf(youngCwd)
-      const youngRaw = writeStaleLock(youngLock, 1500)
-      const youngGuard = launchGuard(youngCwd, youngCli, {
-        RUFLO_GUARD_TEST_STALE_WINDOW_MS: injectedStaleWindow(SIXA_WINDOW_MS),
-      })
-      const waitLineSeenAt = await timeMarkerSeen(youngGuard, '; waiting ')
-      const young = await youngGuard.done
-      note(
-        `arm 6a (mtime 1.5s old, window ${SIXA_WINDOW_MS}ms): exit=${young.status} elapsed=${young.elapsed}ms`
-      )
-      // 1. The override reached the guard. Presence only: the VALUE is
-      //    pinned by the identity in 3, so a wrong injected value fails
-      //    there, not here.
-      expect(young.output, `output: ${young.output}`).toMatch(SEAM_ACTIVE)
-      // 2. It took the wait branch.
-      const wait = parseWait(young.output)
-      expect(wait, `output: ${young.output}`).not.toBeNull()
-      const { age, owed } = wait as NonNullable<typeof wait>
-      note(`arm 6a: guard computed age=${age}ms owed=${owed}ms`)
-      // 3. The effective window, read from arithmetic the guard performed:
-      //    age is rounded once and both figures use it, so for
-      //    0 <= age <= W the printed sum is exactly W whatever the jitter.
-      expect(age + owed, `output: ${young.output}`).toBe(SIXA_WINDOW_MS)
-      // The wait line names the shortened window as the test seam's, never
-      // as "the runtime's own" (the runtime's rule is still 30 s).
-      expect(young.output, `output: ${young.output}`).toContain(
-        `for the ${SIXA_WINDOW_MS}ms test-seam staleness window`
-      )
-      // 4. Something was actually owed.
-      expect(owed, `output: ${young.output}`).toBeGreaterThan(0)
-      // 5. It actually SLEPT the owed time. A stall only pushes this up.
-      expect(young.elapsed, `output: ${young.output}`).toBeGreaterThanOrEqual(owed)
-      // 6. Ordering: it was still sleeping AFTER announcing the wait. A
-      //    guard that slept first and printed last passes 1-5 unchanged,
-      //    with a gap near 0. The floor is a fixed 1 s: a stall in THIS
-      //    vitest worker (the poller) delays when the line is noticed and so
-      //    SHORTENS the measured gap, and a slow guard start ages the lock
-      //    and shrinks owed. With ~4.4 s owed, the floor tolerates about
-      //    3.4 s of the two combined; the sleep-last mutant still fails.
-      expect(
-        waitLineSeenAt,
-        `wait line only appeared at exit; output: ${young.output}`
-      ).not.toBeNull()
-      expect(
-        young.endedAt - (waitLineSeenAt as number),
-        `output: ${young.output}`
-      ).toBeGreaterThanOrEqual(1000)
-      expect(young.status, `output: ${young.output}`).toBe(0)
-      expect(young.output).toContain('never deletes state.lock')
-      expect(readFileSync(youngLock, 'utf8'), `output: ${young.output}`).toBe(youngRaw)
+  // ---- D-9 (SMI-7320): the 3.84.0 runtime's dead-owner predicate ---------
+  //
+  // Each refusing fixture differs from passingRecord() in exactly ONE
+  // respect, so the passing controls below prove that respect alone is what
+  // flips the outcome. Refusing fixtures backdate the lock's mtime by 60 s
+  // (past 3.56.1's old 30 s window), so a guard still modelling that window
+  // PROCEEDS on them at once instead of refusing; the passing controls keep
+  // a fresh mtime, so a guard that still WAITS a window fails their
+  // no-wait ceiling. Every row also pins the lock's bytes afterwards: no
+  // branch may write or remove it.
 
-      // (b) old stale lock: already past the window, so no wait at all --
-      //     and still no deletion.
-      const oldCwd = scratchCwd()
-      const oldCli = makeCliPath(oldCwd)
-      const oldLock = realLockPathOf(oldCwd)
-      const oldRaw = JSON.stringify({ pid: DEAD_PID, acquiredAt: Date.now() - 600000 })
-      writeFileSync(oldLock, oldRaw)
-      const sixtySecondsAgo = new Date(Date.now() - 60000)
-      utimesSync(oldLock, sixtySecondsAgo, sixtySecondsAgo)
-      const old = await runGuard(oldCwd, oldCli)
-      note(`arm 6b (mtime 60s old): exit=${old.status} elapsed=${old.elapsed}ms`)
-      expect(old.status, `output: ${old.output}`).toBe(0)
-      // The discriminator is "did not sleep the window", not "was fast":
-      // the failure this excludes is a ~20-30s wait, so a 10s ceiling
-      // separates cleanly while tolerating a multi-second container stall.
-      expect(old.elapsed, `output: ${old.output}`).toBeLessThan(10000)
-      expect(old.output).toContain('past the runtime')
-      // The WAIT LINE must be absent -- matched by its shape, not by the
-      // bare word: the no-wait line itself reads "proceeding without
-      // waiting", so a `not.toContain('waiting')` assertion fails on a
-      // correct guard. (It did, on the first run of this arm.)
-      expect(old.output, `output: ${old.output}`).not.toMatch(/waiting \d+ms/)
-      expect(readFileSync(oldLock, 'utf8')).toBe(oldRaw)
+  interface PredicateRow {
+    arm: string
+    record: () => Fields | string
+    exit: 0 | 5 | 6
+    /** Substring of the classification reason that names the deciding arm. */
+    reason: string
+    env?: GuardEnv
+  }
+  const predicateRows: PredicateRow[] = [
+    // Passing controls.
+    {
+      arm: 'a 3.84.0 record (with nonce) from this container, pid dead',
+      record: () => passingRecord(),
+      exit: 0,
+      reason: `pid ${DEAD_PID} is not running, and host, platform, pidns and boot match`,
+    },
+    {
+      arm: 'a 3.56.1-shaped record (no nonce) from this container, pid dead',
+      record: () => passingRecord({ nonce: undefined }),
+      exit: 0,
+      reason: `pid ${DEAD_PID} is not running, and host, platform, pidns and boot match`,
+    },
+    // Identity arms: strict equality with this container's own values.
+    {
+      arm: 'host mismatch',
+      record: () => passingRecord({ host: 'd9-other-host' }),
+      exit: 6,
+      reason: 'host "d9-other-host" is not this container\'s',
+    },
+    {
+      arm: 'platform mismatch',
+      record: () => passingRecord({ platform: 'darwin' }),
+      exit: 6,
+      reason: 'platform "darwin" is not this container\'s "linux"',
+    },
+    {
+      arm: 'pidns mismatch',
+      record: () => passingRecord({ pidns: 'pid:[1]' }),
+      exit: 6,
+      reason: 'pidns "pid:[1]" is not this container\'s',
+    },
+    {
+      arm: 'boot mismatch',
+      record: () => passingRecord({ boot: '00000000-0000-4000-8000-000000000000' }),
+      exit: 6,
+      reason: 'boot "00000000-0000-4000-8000-000000000000" is not this container\'s',
+    },
+    {
+      arm: 'a 3.42.4 record ({pid, acquiredAt} only: no host, platform, pidns, boot)',
+      record: () => ({ pid: DEAD_PID, acquiredAt: Date.now() - 600000 }),
+      exit: 6,
+      reason: "pidns absent is not this container's",
+    },
+    // Linux arm: the runtime refuses when its own pidns / boot id is
+    // undefined. The record omits that same field, so the equality arm
+    // PASSES (undefined === undefined) and only the Linux arm can refuse.
+    {
+      arm: "this container's own pid namespace unreadable",
+      record: () => passingRecord({ pidns: undefined }),
+      env: { RUFLO_GUARD_TEST_UNREADABLE_IDENTITY: 'pidns' },
+      exit: 6,
+      reason: "this container's own pid namespace is unreadable",
+    },
+    {
+      arm: "this container's own boot id unreadable",
+      record: () => passingRecord({ boot: undefined }),
+      env: { RUFLO_GUARD_TEST_UNREADABLE_IDENTITY: 'boot' },
+      exit: 6,
+      reason: "this container's own boot id is unreadable",
+    },
+    // Pid arm: an integer in 1..0x7fffffff.
+    {
+      arm: 'non-integer pid (1.5)',
+      record: () => passingRecord({ pid: 1.5 }),
+      exit: 6,
+      reason: 'pid 1.5 is not an integer in 1..2147483647',
+    },
+    {
+      arm: 'non-number pid ("123")',
+      record: () => passingRecord({ pid: '123' }),
+      exit: 6,
+      reason: 'pid "123" is not an integer in 1..2147483647',
+    },
+    {
+      arm: 'out-of-range pid (0x80000000)',
+      record: () => passingRecord({ pid: 2147483648 }),
+      exit: 6,
+      reason: 'pid 2147483648 is not an integer in 1..2147483647',
+    },
+    {
+      arm: 'out-of-range pid (0)',
+      record: () => passingRecord({ pid: 0 }),
+      exit: 6,
+      reason: 'pid 0 is not an integer in 1..2147483647',
+    },
+    // Unresolved: not a record the runtime can read at all.
+    {
+      arm: 'unresolved: not JSON',
+      record: () => 'not json at all',
+      exit: 6,
+      reason: 'not valid JSON',
+    },
+    {
+      arm: 'unresolved: empty file (an owner that died before recording itself)',
+      record: () => '',
+      exit: 6,
+      reason: 'not valid JSON',
+    },
+    {
+      arm: 'unresolved: JSON null',
+      record: () => 'null',
+      exit: 6,
+      reason: 'the record is null',
+    },
+  ]
+
+  it.skipIf(!canRun).each(predicateRows)(
+    `D-9 predicate: $arm -> exit $exit (${skipReason})`,
+    async ({ record, exit, reason, env }) => {
+      const cwd = scratchCwd()
+      const cliPath = makeCliPath(cwd)
+      const lockPath = realLockPathOf(cwd)
+      const raw = writeLockFile(lockPath, record(), exit === 0 ? 0 : 60000)
+      const r = await runGuard(cwd, cliPath, env ?? {})
+      note(`D-9 predicate: exit=${r.status} elapsed=${r.elapsed}ms`)
+      expect(r.status, `output: ${r.output}`).toBe(exit)
+      expect(r.output, `output: ${r.output}`).toContain(reason)
+      if (exit === 0) {
+        expect(r.output, `output: ${r.output}`).toContain(
+          "passes the runtime's dead-owner predicate; proceeding"
+        )
+        // Never waits a window: 3.56.1's guard slept up to 30 s here.
+        expect(r.elapsed, `output: ${r.output}`).toBeLessThan(10000)
+      } else {
+        expect(r.output, `output: ${r.output}`).toContain('the runtime will never reclaim it')
+        expectRecoverySteps(r.output, lockPath)
+      }
+      expect(r.output, `output: ${r.output}`).not.toMatch(SELF_HEAL_PROMISE)
+      expect(readFileSync(lockPath, 'utf8'), `output: ${r.output}`).toBe(raw)
+    },
+    45000
+  )
+
+  it.skipIf(!canRun)(
+    `D-9 predicate: a directory at the lock path is unresolved -> exit 6, left in place (${skipReason})`,
+    async () => {
+      const cwd = scratchCwd()
+      const lockPath = realLockPathOf(cwd)
+      mkdirSync(lockPath)
+      const r = await runGuard(cwd, makeCliPath(cwd))
+      expect(r.status, `output: ${r.output}`).toBe(6)
+      expect(r.output, `output: ${r.output}`).toContain('not a regular file of at most 1024 bytes')
+      expect(existsSync(lockPath), `output: ${r.output}`).toBe(true)
     },
     30000
   )
 
-  // ---- 6c, G, V: the SMI-7025 seam cannot reach production -------------
+  it.skipIf(!canRun)(
+    `D-9 predicate: a live pid from this container refuses with exit 5, no self-heal promised; a recycled one exits 6 (${skipReason})`,
+    async () => {
+      const sleeper = spawnSleeper()
+      try {
+        // Live: identity matches, pid alive, started before acquiredAt.
+        const liveCwd = scratchCwd()
+        const liveLock = realLockPathOf(liveCwd)
+        const liveRaw = writeLockFile(
+          liveLock,
+          passingRecord({ pid: sleeper.pid, acquiredAt: Date.now() }),
+          60000
+        )
+        const live = await runGuard(liveCwd, makeCliPath(liveCwd))
+        note(`D-9 live pid: exit=${live.status} elapsed=${live.elapsed}ms`)
+        expect(live.status, `output: ${live.output}`).toBe(5)
+        expect(live.output, `output: ${live.output}`).toContain('held by a live server')
+        expect(live.output, `output: ${live.output}`).toContain('is the live owner')
+        expect(live.output, `output: ${live.output}`).toContain('nothing to delete')
+        expect(live.output, `output: ${live.output}`).not.toMatch(SELF_HEAL_PROMISE)
+        expect(readFileSync(liveLock, 'utf8')).toBe(liveRaw)
+
+        // Recycled: the same live pid, but the record's acquiredAt predates
+        // the pid's own start. The runtime sees a live pid and never
+        // reclaims, so this must not proceed and must not say "retry".
+        const recCwd = scratchCwd()
+        const recLock = realLockPathOf(recCwd)
+        const recRaw = writeLockFile(
+          recLock,
+          passingRecord({ pid: sleeper.pid, acquiredAt: Date.now() - 600000 }),
+          60000
+        )
+        const rec = await runGuard(recCwd, makeCliPath(recCwd))
+        note(`D-9 recycled pid: exit=${rec.status} elapsed=${rec.elapsed}ms`)
+        expect(rec.status, `output: ${rec.output}`).toBe(6)
+        expect(rec.output, `output: ${rec.output}`).toContain('a recycled pid')
+        expectRecoverySteps(rec.output, recLock)
+        expect(readFileSync(recLock, 'utf8')).toBe(recRaw)
+      } finally {
+        sleeper.kill()
+      }
+    },
+    30000
+  )
 
   it.skipIf(!canRun)(
-    `arm 6c: with no override, production waits on the REAL ${RUNTIME_LOCK_STALE_MS}ms window (${skipReason})`,
+    `D-9 predicate: a record changed between the two reads refuses with exit 5 and survives (${skipReason})`,
     async () => {
       const cwd = scratchCwd()
-      const cliPath = makeCliPath(cwd)
       const lockPath = realLockPathOf(cwd)
-      // 25 s old: inside the real window, so about 5 s is owed. Only a
-      // container stall over ~5 s flips the guard into the no-wait branch,
-      // and that fails the first assertion loudly -- a flake, never a
-      // false pass.
-      const raw = writeStaleLock(lockPath, 25000)
-      const r = await runGuard(cwd, cliPath)
-      note(`arm 6c (mtime 25s old, no override): exit=${r.status} elapsed=${r.elapsed}ms`)
-      const wait = parseWait(r.output)
-      expect(wait, `output: ${r.output}`).not.toBeNull()
-      // Absence, paired with the presence above from the same run.
-      expect(r.output, `output: ${r.output}`).not.toMatch(SEAM_ACTIVE)
-      const { age, owed } = wait as NonNullable<typeof wait>
-      note(`arm 6c: guard computed age=${age}ms owed=${owed}ms`)
-      // The effective window, from the guard's own arithmetic -- not a
-      // constant this file copies. A changed production default fails here.
-      expect(age + owed, `output: ${r.output}`).toBe(RUNTIME_LOCK_STALE_MS)
-      // The operator-facing production wording is unchanged by SMI-7025.
-      expect(r.output, `output: ${r.output}`).toContain(
-        `for the runtime's own ${RUNTIME_LOCK_STALE_MS}ms staleness window (this guard never deletes state.lock)`
+      // A fresh mtime, so a guard still waiting out a 30 s window would be
+      // asleep (never reaching the re-read) when the rewrite lands.
+      writeLockFile(lockPath, passingRecord())
+      const g = launchGuard(cwd, makeCliPath(cwd), {
+        RUFLO_GUARD_TEST_PAUSE_BETWEEN_READS_MS: '4000',
+      })
+      // Synchronised on the guard's own announcement: it has done the first
+      // read and the liveness probe, and has not yet re-read.
+      const sawAt = await waitForOutput(g, `pausing 4000ms before re-reading ${lockPath}`)
+      // The next owner's record always differs (here: nonce and acquiredAt).
+      const successor = JSON.stringify(
+        passingRecord({ acquiredAt: Date.now(), nonce: '6f1b1a0e-0000-4000-8000-0000000000aa' })
       )
-      expect(owed, `output: ${r.output}`).toBeGreaterThan(0)
-      expect(r.elapsed, `output: ${r.output}`).toBeGreaterThanOrEqual(owed)
-      expect(r.status, `output: ${r.output}`).toBe(0)
+      writeFileSync(lockPath, successor)
+      const r = await g.done
+      note(`D-9 changed record: pause seen at +${sawAt}ms; exit=${r.status} elapsed=${r.elapsed}ms`)
+      expect(r.status, `output: ${r.output}`).toBe(5)
+      expect(r.output, `output: ${r.output}`).toContain('changed between two reads')
+      expect(r.output, `output: ${r.output}`).toContain('changed hands while this guard read it')
+      expect(readFileSync(lockPath, 'utf8')).toBe(successor)
+    },
+    30000
+  )
+
+  it.skipIf(!canRun)(
+    `D-9 predicate: an owner that exits between the liveness probe and its start-time read is 'changed' (exit 5, retry), not exit 6 (${skipReason})`,
+    async () => {
+      const cwd = scratchCwd()
+      const lockPath = realLockPathOf(cwd)
+      // A DIRECT child, not spawnSleeper()'s orphan: node reaps it on exit,
+      // so /proc/<pid> really disappears (an unreaped zombie keeps it).
+      const owner = spawn('sleep', ['120'], { stdio: 'ignore' })
+      const ownerPid = owner.pid as number
+      const exited = new Promise((resolve) => owner.on('exit', resolve))
+      const raw = writeLockFile(lockPath, passingRecord({ pid: ownerPid, acquiredAt: Date.now() }))
+      const g = launchGuard(cwd, makeCliPath(cwd), {
+        RUFLO_GUARD_TEST_PAUSE_BEFORE_START_TIME_MS: '4000',
+      })
+      // The guard has probed the pid alive and not yet read its start time.
+      const sawAt = await waitForOutput(
+        g,
+        `pausing 4000ms before reading pid ${ownerPid}'s start time`
+      )
+      owner.kill('SIGKILL')
+      await exited
+      // Known positive for the gap: the owner is really gone before the
+      // guard resumes, so the read it is about to make hits ENOENT.
+      expect(existsSync(`/proc/${ownerPid}`), 'owner still visible in /proc').toBe(false)
+      const r = await g.done
+      note(`D-9 owner exits mid-probe: pause seen at +${sawAt}ms; exit=${r.status}`)
+      expect(r.status, `output: ${r.output}`).toBe(5)
+      expect(r.output, `output: ${r.output}`).toContain(
+        `pid ${ownerPid} was alive at the liveness probe but exited before its start time was read`
+      )
+      expect(r.output, `output: ${r.output}`).not.toContain('rm -f')
       expect(readFileSync(lockPath, 'utf8')).toBe(raw)
     },
-    20000
-  )
-
-  it.skipIf(!canRun).each([
-    { label: 'VITEST deleted', vitest: undefined },
-    // The only row that catches a truthiness gate (`if (process.env.VITEST)`).
-    { label: "VITEST='false'", vitest: 'false' },
-  ])(
-    `arm G: outside vitest ($label) the stale-window seam is ignored and the real window holds (${skipReason})`,
-    async ({ label, vitest }) => {
-      const cwd = scratchCwd()
-      const cliPath = makeCliPath(cwd)
-      const lockPath = realLockPathOf(cwd)
-      // 25 s old: ~5 s of stall margin before the real window lapses.
-      writeStaleLock(lockPath, 25000)
-      const r = await runGuard(cwd, cliPath, {
-        RUFLO_GUARD_TEST_STALE_WINDOW_MS: String(SIXA_WINDOW_MS),
-        VITEST: vitest,
-      })
-      note(`arm G (${label}): exit=${r.status} elapsed=${r.elapsed}ms`)
-      expect(r.output, `output: ${r.output}`).toContain(STALE_SEAM_IGNORED)
-      // Absence, paired with the two presences around it.
-      expect(r.output, `output: ${r.output}`).not.toMatch(SEAM_ACTIVE)
-      const wait = parseWait(r.output)
-      expect(wait, `output: ${r.output}`).not.toBeNull()
-      const { age, owed } = wait as NonNullable<typeof wait>
-      expect(age + owed, `output: ${r.output}`).toBe(RUNTIME_LOCK_STALE_MS)
-      expect(r.elapsed, `output: ${r.output}`).toBeGreaterThanOrEqual(owed)
-      // Ignored, not refused: the server still starts.
-      expect(r.status, `output: ${r.output}`).toBe(0)
-    },
-    20000
+    30000
   )
 
   it.skipIf(!canRun)(
-    `arm V: under vitest a malformed stale-window value exits 7 before the mutex; 0 is accepted (${skipReason})`,
+    `D-9 reclaim guard: an orphaned state.lock.reclaim refuses with exit 6 (dead, unidentified or unreadable owner); a live reclaimer exits 5; none is removed (${skipReason})`,
     async () => {
-      for (const bad of ['30001', 'abc', '-1', '1.5', '', ' 1', '1 ', '1\n']) {
+      const run = async (reclaim: Fields | string, ageMs: number, withLock: boolean) => {
         const cwd = scratchCwd()
-        const cliPath = makeCliPath(cwd)
-        const r = await runGuard(cwd, cliPath, { RUFLO_GUARD_TEST_STALE_WINDOW_MS: bad })
-        note(`arm V (${JSON.stringify(bad)}): exit=${r.status}`)
+        const lockPath = realLockPathOf(cwd)
+        const reclaimPath = `${lockPath}.reclaim`
+        // The runtime's guard record: {pid, nonce, host, platform, pidns, boot}.
+        const raw = writeLockFile(reclaimPath, reclaim, ageMs)
+        const lockRaw = withLock ? writeLockFile(lockPath, passingRecord()) : null
+        const r = await runGuard(cwd, makeCliPath(cwd))
+        expect(readFileSync(reclaimPath, 'utf8'), `output: ${r.output}`).toBe(raw)
+        if (lockRaw !== null) expect(readFileSync(lockPath, 'utf8')).toBe(lockRaw)
+        return { r, reclaimPath }
+      }
+      const guardRecord = (overrides: Fields = {}) =>
+        passingRecord({ acquiredAt: undefined, ...overrides })
+
+      // Orphaned with no state.lock at all: still refused, because the next
+      // crash would leave a lock nothing can ever reclaim.
+      const bare = await run(guardRecord(), 60000, false)
+      note(`D-9 orphaned .reclaim (no state.lock): exit=${bare.r.status}`)
+      expect(bare.r.status, `output: ${bare.r.output}`).toBe(6)
+      expect(bare.r.output, `output: ${bare.r.output}`).toContain('is orphaned')
+      expect(bare.r.output, `output: ${bare.r.output}`).toContain(`pid ${DEAD_PID} is not running`)
+      expectRecoverySteps(bare.r.output, bare.reclaimPath)
+
+      // Orphaned beside a state.lock that WOULD pass on its own: the
+      // runtime cannot reclaim it while the guard file exists, so no proceed.
+      const beside = await run(guardRecord(), 60000, true)
+      expect(beside.r.status, `output: ${beside.r.output}`).toBe(6)
+      expect(beside.r.output, `output: ${beside.r.output}`).toContain('is orphaned')
+      expect(beside.r.output, `output: ${beside.r.output}`).not.toContain('proceeding')
+
+      // An owner the runtime cannot identify, and one it cannot read.
+      const foreign = await run(guardRecord({ pidns: 'pid:[1]' }), 60000, false)
+      expect(foreign.r.status, `output: ${foreign.r.output}`).toBe(6)
+      expect(foreign.r.output, `output: ${foreign.r.output}`).toContain('pidns "pid:[1]"')
+      const garbage = await run('{"pid":', 60000, false)
+      expect(garbage.r.status, `output: ${garbage.r.output}`).toBe(6)
+      expect(garbage.r.output, `output: ${garbage.r.output}`).toContain('not valid JSON')
+
+      // A live reclaimer from this container (fresh mtime, after the pid's
+      // start): a server is mid-reclaim, so retry, exit 5.
+      const sleeper = spawnSleeper()
+      try {
+        await delay(50)
+        const live = await run(guardRecord({ pid: sleeper.pid }), 0, false)
+        note(`D-9 live .reclaim: exit=${live.r.status}`)
+        expect(live.r.status, `output: ${live.r.output}`).toBe(5)
+        expect(live.r.output, `output: ${live.r.output}`).toContain('reclaiming a dead lock')
+        expect(live.r.output, `output: ${live.r.output}`).not.toMatch(SELF_HEAL_PROMISE)
+      } finally {
+        sleeper.kill()
+      }
+    },
+    60000
+  )
+
+  it.skipIf(!canRun)(
+    `D-9: a malformed RUFLO_GUARD_TEST_UNREADABLE_IDENTITY exits 7 before the mutex; 'pidns' is accepted (${skipReason})`,
+    async () => {
+      for (const bad of ['', 'host', 'PIDNS', 'pidns ', '9'.repeat(50)]) {
+        const cwd = scratchCwd()
+        const r = await runGuard(cwd, makeCliPath(cwd), {
+          RUFLO_GUARD_TEST_UNREADABLE_IDENTITY: bad,
+        })
         expect(r.status, `value ${JSON.stringify(bad)}; output: ${r.output}`).toBe(7)
-        // Echoed quoted, so '1\n' can't split the line.
-        expect(r.output, `output: ${r.output}`).toContain(
-          `RUFLO_GUARD_TEST_STALE_WINDOW_MS=${JSON.stringify(bad)} is not an integer`
-        )
+        expect(r.output, `output: ${r.output}`).toContain("is not 'pidns' or 'boot'")
+        expect(r.output, `output: ${r.output}`).not.toContain('9'.repeat(41))
         expect(existsSync(mutexPathOf(cwd)), `value ${JSON.stringify(bad)} reached the mutex`).toBe(
           false
         )
       }
-      // A long value is capped at 40 characters, and the cut is marked.
-      const long = '9'.repeat(50)
-      const longCwd = scratchCwd()
-      const longRun = await runGuard(longCwd, makeCliPath(longCwd), {
-        RUFLO_GUARD_TEST_STALE_WINDOW_MS: long,
-      })
-      expect(longRun.status, `output: ${longRun.output}`).toBe(7)
-      expect(longRun.output, `output: ${longRun.output}`).toContain(
-        `=${JSON.stringify('9'.repeat(40))} (truncated) is not an integer`
-      )
-      expect(longRun.output, `output: ${longRun.output}`).not.toContain('9'.repeat(41))
-      // Presence controls: both inclusive bounds are accepted (a `>=` bounds
-      // check would reject 30000), and a run that gets past the check DOES
+      // Presence control: an accepted value gets past the check and does
       // create the mutex db -- the partner for the absence assertion above.
-      for (const good of ['0', String(RUNTIME_LOCK_STALE_MS)]) {
-        const cwd = scratchCwd()
-        const cliPath = makeCliPath(cwd)
-        const ok = await runGuard(cwd, cliPath, { RUFLO_GUARD_TEST_STALE_WINDOW_MS: good })
-        note(`arm V (${JSON.stringify(good)}): exit=${ok.status}`)
-        expect(ok.status, `value ${JSON.stringify(good)}; output: ${ok.output}`).toBe(0)
-        expect(ok.output, `output: ${ok.output}`).toMatch(SEAM_ACTIVE)
-        expect(existsSync(mutexPathOf(cwd)), `output: ${ok.output}`).toBe(true)
-      }
+      const cwd = scratchCwd()
+      const ok = await runGuard(cwd, makeCliPath(cwd), {
+        RUFLO_GUARD_TEST_UNREADABLE_IDENTITY: 'pidns',
+      })
+      expect(ok.status, `output: ${ok.output}`).toBe(0)
+      expect(ok.output, `output: ${ok.output}`).toContain('TEST SEAM ACTIVE')
+      expect(existsSync(mutexPathOf(cwd)), `output: ${ok.output}`).toBe(true)
     },
-    20000
+    30000
   )
 
   // ---- OD-5: every RUFLO_GUARD_TEST_* seam is gated on VITEST -----------
@@ -740,13 +924,28 @@ describe('ruflo-launch-guard.mjs (ADR-170 §§ 4, 7)', () => {
       value: '7',
       check: (r: GuardRun) => expect(r.output).not.toContain('measured 7'),
     },
+    {
+      // SMI-7320 D-9. Honoured, this pauses 15 s before the re-read.
+      seam: 'RUFLO_GUARD_TEST_PAUSE_BETWEEN_READS_MS',
+      value: '15000',
+      check: (r: GuardRun) =>
+        expect(r.elapsed, `paused anyway; output: ${r.output}`).toBeLessThan(10000),
+    },
+    {
+      // SMI-7320 D-9. Honoured, the passing lock below would refuse (exit 6:
+      // own pid namespace unreadable); ignored, it passes and the run exits 0.
+      seam: 'RUFLO_GUARD_TEST_UNREADABLE_IDENTITY',
+      value: 'pidns',
+      check: (r: GuardRun) => expect(r.output).not.toContain('TEST SEAM ACTIVE'),
+    },
   ])(
     `OD-5: $seam set outside vitest is ignored, with one line (${skipReason})`,
     async ({ seam, value, check }) => {
       const cwd = scratchCwd()
       const cliPath = makeCliPath(cwd)
-      // The PAUSE seam only runs once a state.lock is classified.
-      if (seam.includes('PAUSE')) writeStaleLock(realLockPathOf(cwd), 120000)
+      // The PAUSE seams and the identity seam only act once a state.lock is
+      // classified, so give every row a lock that passes the predicate.
+      writeLockFile(realLockPathOf(cwd), passingRecord())
       const r = await runGuard(cwd, cliPath, { [seam]: value, VITEST: undefined })
       note(`OD-5 ${seam}: exit=${r.status} elapsed=${r.elapsed}ms`)
       const ignoredLine = `${seam} is set outside vitest; ignored`
@@ -754,6 +953,32 @@ describe('ruflo-launch-guard.mjs (ADR-170 §§ 4, 7)', () => {
       expect(r.output.split(ignoredLine).length - 1, `output: ${r.output}`).toBe(1)
       check(r)
       expect(r.status, `output: ${r.output}`).toBe(0)
+    },
+    30000
+  )
+
+  it.skipIf(!canRun)(
+    `OD-5: RUFLO_GUARD_TEST_PAUSE_BEFORE_START_TIME_MS set outside vitest is ignored, with one line (${skipReason})`,
+    async () => {
+      // This seam is read only on the live-owner path, so the row in the
+      // table above (a dead-pid lock) would never reach it: use a live one.
+      const cwd = scratchCwd()
+      const sleeper = spawnSleeper()
+      try {
+        writeLockFile(
+          realLockPathOf(cwd),
+          passingRecord({ pid: sleeper.pid, acquiredAt: Date.now() })
+        )
+        const seam = 'RUFLO_GUARD_TEST_PAUSE_BEFORE_START_TIME_MS'
+        const r = await runGuard(cwd, makeCliPath(cwd), { [seam]: '15000', VITEST: undefined })
+        note(`OD-5 ${seam}: exit=${r.status} elapsed=${r.elapsed}ms`)
+        const ignoredLine = `${seam} is set outside vitest; ignored`
+        expect(r.output.split(ignoredLine).length - 1, `output: ${r.output}`).toBe(1)
+        expect(r.elapsed, `paused anyway; output: ${r.output}`).toBeLessThan(10000)
+        expect(r.status, `output: ${r.output}`).toBe(5)
+      } finally {
+        sleeper.kill()
+      }
     },
     30000
   )
@@ -787,105 +1012,13 @@ describe('ruflo-launch-guard.mjs (ADR-170 §§ 4, 7)', () => {
     20000
   )
 
-  it.skipIf(!canRun)(
-    `arm 7: a live state.lock refuses (exit 5); a malformed one warns and proceeds -- neither is deleted (${skipReason})`,
-    async () => {
-      const liveCwd = scratchCwd()
-      const liveCli = makeCliPath(liveCwd)
-      const liveLock = realLockPathOf(liveCwd)
-      const sleeper = spawnSleeper()
-      try {
-        const liveRaw = JSON.stringify({ pid: sleeper.pid, acquiredAt: Date.now() })
-        writeFileSync(liveLock, liveRaw)
-        const live = await runGuard(liveCwd, liveCli)
-        note(`arm 7a (live lock): exit=${live.status} elapsed=${live.elapsed}ms`)
-        expect(live.status, `output: ${live.output}`).toBe(5)
-        expect(live.output).toContain('held by a live server')
-        expect(live.output).toContain('nothing to delete')
-        expect(readFileSync(liveLock, 'utf8')).toBe(liveRaw)
-      } finally {
-        sleeper.kill()
-      }
-
-      const badCwd = scratchCwd()
-      const badCli = makeCliPath(badCwd)
-      const badLock = realLockPathOf(badCwd)
-      const badRaw = JSON.stringify({ garbage: true })
-      writeFileSync(badLock, badRaw)
-      const bad = await runGuard(badCwd, badCli)
-      note(`arm 7b (malformed lock): exit=${bad.status} elapsed=${bad.elapsed}ms`)
-      expect(bad.status, `output: ${bad.output}`).toBe(0)
-      expect(bad.output).toContain('unresolved')
-      expect(bad.output).toContain('proceeding')
-      expect(readFileSync(badLock, 'utf8')).toBe(badRaw)
-    },
-    30000
-  )
-
-  // ---- 7c: the 3.56.1 runtime's six-field lock record (SMI-6744 pin bump, V-5)
-
-  it.skipIf(!canRun)(
-    `arm 7c: a 3.56.1 {pid, acquiredAt, host, platform, pidns, boot} state.lock classifies exactly as the two-field record -- live refuses, stale proceeds, neither is deleted (${skipReason})`,
-    async () => {
-      // @claude-flow/cli 3.56.1's acquireLock writes four more fields than
-      // 3.42.4's {pid, acquiredAt}. The guard authenticates only pid and
-      // acquiredAt, so the property pinned here is EQUIVALENCE: for the same
-      // owner and the same mtime, the six-field record must reach the same
-      // exit status and the same classification as the two-field one. A
-      // guard that treated the extra fields as a foreign shape would read a
-      // live 3.56.1 lock as malformed and proceed past it (exit 0, not 5).
-      const extra = {
-        host: 'smi6744-fixture-host',
-        platform: 'linux',
-        pidns: 'pid:[4026531836]',
-        boot: '00000000-0000-4000-8000-000000000000',
-      }
-      const outcome = async (record: Record<string, unknown>, ageMs: number | null) => {
-        const cwd = scratchCwd()
-        const cliPath = makeCliPath(cwd)
-        const lockPath = realLockPathOf(cwd)
-        const raw = JSON.stringify(record)
-        writeFileSync(lockPath, raw)
-        if (ageMs !== null) {
-          const when = new Date(Date.now() - ageMs)
-          utimesSync(lockPath, when, when)
-        }
-        const r = await runGuard(cwd, cliPath)
-        // Neither shape is ever removed or rewritten by the guard.
-        expect(readFileSync(lockPath, 'utf8'), `output: ${r.output}`).toBe(raw)
-        return r
-      }
-
-      const sleeper = spawnSleeper()
-      try {
-        const acquiredAt = Date.now()
-        const liveTwo = await outcome({ pid: sleeper.pid, acquiredAt }, null)
-        const liveSix = await outcome({ pid: sleeper.pid, acquiredAt, ...extra }, null)
-        note(`arm 7c (live): two-field exit=${liveTwo.status} | six-field exit=${liveSix.status}`)
-        expect(liveTwo.status, `two-field output: ${liveTwo.output}`).toBe(5)
-        expect(liveSix.status, `six-field output: ${liveSix.output}`).toBe(liveTwo.status)
-        expect(liveSix.output).toContain('held by a live server')
-        expect(liveSix.output).not.toContain('unresolved')
-      } finally {
-        sleeper.kill()
-      }
-
-      // Stale: a dead pid whose mtime is already past the runtime's window,
-      // so the guard proceeds at once instead of waiting.
-      const staleAge = RUNTIME_LOCK_STALE_MS + 30000
-      const deadAt = Date.now() - 600000
-      const staleTwo = await outcome({ pid: DEAD_PID, acquiredAt: deadAt }, staleAge)
-      const staleSix = await outcome({ pid: DEAD_PID, acquiredAt: deadAt, ...extra }, staleAge)
-      note(`arm 7c (stale): two-field exit=${staleTwo.status} | six-field exit=${staleSix.status}`)
-      expect(staleTwo.status, `two-field output: ${staleTwo.output}`).toBe(0)
-      expect(staleSix.status, `six-field output: ${staleSix.output}`).toBe(staleTwo.status)
-      for (const r of [staleTwo, staleSix]) {
-        expect(r.output, `output: ${r.output}`).toContain(`pid ${DEAD_PID} is not running`)
-        expect(r.output, `output: ${r.output}`).not.toContain('unresolved')
-      }
-    },
-    30000
-  )
+  // (SMI-7320 D-9 retired arms 6, 6c, G, V, 7, 7c and 9: each was premised on
+  //  3.56.1's 30 s mtime window, which 3.84.0 removed. Their properties are
+  //  now carried by the D-9 predicate arms above -- the passing controls'
+  //  no-wait ceiling replaces the window arithmetic, the live-pid arm
+  //  replaces 7a, the unresolved rows replace 7b's warn-and-proceed with a
+  //  refusal, and the identity rows replace 7c's two-vs-six-field
+  //  equivalence, which no longer holds: a 3.42.4 record now refuses.)
 
   // ---- 8: an unusable mutex database is a distinct, self-describing refusal
 
@@ -913,58 +1046,10 @@ describe('ruflo-launch-guard.mjs (ADR-170 §§ 4, 7)', () => {
     30000
   )
 
-  // ---- 9: a future-dated stale lock's wait is CLAMPED, not open-ended ---
-
-  it.skipIf(!canRun)(
-    `arm 9: a stale state.lock with a FUTURE mtime waits exactly the clamped window, never longer (${skipReason})`,
-    async () => {
-      const cwd = scratchCwd()
-      const cliPath = makeCliPath(cwd)
-      const lockPath = realLockPathOf(cwd)
-      // Unclamped, `window - (now - mtimeMs)` balloons to 5 min of negative
-      // "age" plus the window -- proving the clamp bites, not merely that a
-      // normal wait completed quickly. SMI-7025: the window is shortened to
-      // NINE_WINDOW_MS through the vitest-gated seam; the clamp is the same
-      // code whatever the window.
-      writeStaleLock(lockPath, -5 * 60 * 1000)
-      const guard = launchGuard(cwd, cliPath, {
-        RUFLO_GUARD_TEST_STALE_WINDOW_MS: injectedStaleWindow(NINE_WINDOW_MS),
-      })
-      // A hard kill independent of vitest's per-test timeout, so a missing
-      // clamp (~303 s of sleep) fails this arm in seconds.
-      const killAfterMs = NINE_WINDOW_MS + 10000
-      const killer = setTimeout(() => {
-        try {
-          guard.child.kill('SIGKILL')
-        } catch {
-          // already gone
-        }
-      }, killAfterMs)
-      const r = await guard.done
-      clearTimeout(killer)
-      note(`arm 9: exit=${r.status} signal=${r.signal} elapsed=${r.elapsed}ms`)
-      expect(
-        r.signal,
-        `guard had to be killed after ${killAfterMs}ms -- clamp missing? output: ${r.output}`
-      ).toBe(null)
-      expect(r.status, `output: ${r.output}`).toBe(0)
-      expect(r.output, `output: ${r.output}`).toContain('mtime is in the FUTURE')
-      // The clamp ceiling, from the guard's own printed figure.
-      expect(parseWait(r.output)?.owed, `output: ${r.output}`).toBe(NINE_WINDOW_MS)
-      // It really waited the whole clamped window (a lower bound the arm
-      // lacked before SMI-7025)...
-      expect(r.elapsed, `output: ${r.output}`).toBeGreaterThanOrEqual(NINE_WINDOW_MS)
-      // ...and no longer than the window plus container-stall slack.
-      expect(r.elapsed, `output: ${r.output}`).toBeLessThanOrEqual(NINE_WINDOW_MS + 10000)
-      expect(readFileSync(lockPath, 'utf8')).toContain(String(DEAD_PID))
-    },
-    30000
-  )
-
   // ---- 10: recovery hints name a command this image actually has --------
 
   it.skipIf(!canRun)(
-    `arm 10: exit-3 and exit-5 recovery hints scan /proc, not ps -eo, which this image lacks (${skipReason})`,
+    `arm 10: exit-3, exit-5 and exit-6 recovery hints scan /proc, not ps -eo, which this image lacks (${skipReason})`,
     async () => {
       const cwd3 = scratchCwd()
       const cli3 = makeCliPath(cwd3)
@@ -982,7 +1067,8 @@ describe('ruflo-launch-guard.mjs (ADR-170 §§ 4, 7)', () => {
       const lock5 = realLockPathOf(cwd5)
       const sleeper = spawnSleeper()
       try {
-        writeFileSync(lock5, JSON.stringify({ pid: sleeper.pid, acquiredAt: Date.now() }))
+        // A live owner the 3.84.0 runtime would identify as its own.
+        writeLockFile(lock5, passingRecord({ pid: sleeper.pid, acquiredAt: Date.now() }))
         const exit5 = await runGuard(cwd5, cli5)
         note(`arm 10 (exit 5 hint): exit=${exit5.status}`)
         expect(exit5.status, `output: ${exit5.output}`).toBe(5)
@@ -991,6 +1077,15 @@ describe('ruflo-launch-guard.mjs (ADR-170 §§ 4, 7)', () => {
       } finally {
         sleeper.kill()
       }
+
+      // SMI-7320 D-9: exit 6's recovery steps use the same /proc scan.
+      const cwd6 = scratchCwd()
+      writeLockFile(realLockPathOf(cwd6), 'not json at all')
+      const exit6 = await runGuard(cwd6, makeCliPath(cwd6))
+      note(`arm 10 (exit 6 hint): exit=${exit6.status}`)
+      expect(exit6.status, `output: ${exit6.output}`).toBe(6)
+      expect(exit6.output, `output: ${exit6.output}`).toContain('/proc/[0-9]*')
+      expect(exit6.output, `output: ${exit6.output}`).not.toContain('ps -eo')
     },
     30000
   )
@@ -1220,7 +1315,9 @@ describe('ruflo-launch-guard.mjs (ADR-170 §§ 4, 7)', () => {
 
     // Controls first: the matchers must see a known positive and pass a
     // known negative, or a clean result below means nothing.
-    expect(offends('docker exec -i -e RUFLO_GUARD_TEST_STALE_WINDOW_MS=0 cid node -')).toBe(true)
+    expect(offends('docker exec -i -e RUFLO_GUARD_TEST_UNREADABLE_IDENTITY=pidns cid node -')).toBe(
+      true
+    )
     expect(offends('      - VITEST=true')).toBe(true)
     expect(offends('docker exec -i -e RUFLO_GUARD_CLI_PATH="$CLI_PATH" "$cid" node -')).toBe(false)
 
@@ -1270,6 +1367,200 @@ describe('ruflo-launch-guard.mjs (ADR-170 §§ 4, 7)', () => {
       expect(skipReason).not.toBe('')
     })
   }
+
+  // ---- SMI-7320 D-10 (exit 8): the vector store must be redb; absence needs the marker
+
+  /** Exit-8 output names the store and points to the owner-approved re-creation. */
+  function expectStoreRecovery(output: string, cwd: string): void {
+    expect(output, `output: ${output}`).toContain(storePathOf(cwd))
+    expect(output, `output: ${output}`).toContain('owner approval required')
+    expect(output, `output: ${output}`).toContain('never repair this file in place')
+    expect(output, `output: ${output}`).toContain('.swarm/backups/')
+  }
+
+  it.skipIf(!canRun)(
+    `store: a redb store proceeds and is left byte-identical (${skipReason})`,
+    async () => {
+      const cwd = scratchCwd()
+      const before = readFileSync(storePathOf(cwd))
+      const r = await runGuard(cwd, makeCliPath(cwd))
+      expect(r.status, `output: ${r.output}`).toBe(0)
+      expect(readFileSync(storePathOf(cwd)).equals(before)).toBe(true)
+      expect(existsSync(markerPathOf(cwd))).toBe(false)
+    }
+  )
+
+  for (const [name, bytes, shown] of [
+    [
+      'an RVF file (the D-10 rerun)',
+      Buffer.concat([Buffer.from('SFVR'), Buffer.alloc(12)]),
+      '(RVF)',
+    ],
+    ['a SQLite file', Buffer.from('SQLite format 3\0'), '53514c69'],
+    ['an empty file', Buffer.alloc(0), '(empty)'],
+    // Near misses: every byte of the 4-byte magic is checked, not a prefix of it.
+    ['"rubb"', Buffer.from('rubb\x1a\x0a'), '72756262'],
+    ['"redx"', Buffer.from('redx\x1a\x0a'), '72656478'],
+    ['"r" (1 byte)', Buffer.from('r'), 'first bytes 72 '],
+    ['"re" (2 bytes)', Buffer.from('re'), 'first bytes 7265 '],
+    ['"red" (3 bytes)', Buffer.from('red'), 'first bytes 726564 '],
+  ] as const) {
+    it.skipIf(!canRun)(
+      `store: ${name} refuses with exit 8 and is left untouched (${skipReason})`,
+      async () => {
+        const cwd = scratchCwd()
+        writeFileSync(storePathOf(cwd), bytes)
+        const r = await runGuard(cwd, makeCliPath(cwd))
+        expect(r.status, `output: ${r.output}`).toBe(8)
+        expect(r.output).toContain('is not redb')
+        expect(r.output).toContain(shown)
+        expectStoreRecovery(r.output, cwd)
+        expect(readFileSync(storePathOf(cwd)).equals(Buffer.from(bytes))).toBe(true)
+      }
+    )
+  }
+
+  it.skipIf(!canRun)(
+    `store: an RVF file refuses even with a marker present (${skipReason})`,
+    async () => {
+      const cwd = scratchCwd()
+      writeFileSync(storePathOf(cwd), Buffer.from('SFVR'))
+      writeFileSync(markerPathOf(cwd), '')
+      const r = await runGuard(cwd, makeCliPath(cwd))
+      expect(r.status, `output: ${r.output}`).toBe(8)
+      // The marker authorises creating an absent store, never accepting a wrong one.
+      expect(existsSync(markerPathOf(cwd))).toBe(true)
+    }
+  )
+
+  it.skipIf(!canRun)(
+    `store: an absent store without a marker refuses with exit 8 (${skipReason})`,
+    async () => {
+      const cwd = scratchCwd()
+      rmSync(storePathOf(cwd))
+      const r = await runGuard(cwd, makeCliPath(cwd))
+      expect(r.status, `output: ${r.output}`).toBe(8)
+      expect(r.output).toContain('is absent and no creation marker')
+      expectStoreRecovery(r.output, cwd)
+      expect(existsSync(storePathOf(cwd))).toBe(false)
+    }
+  )
+
+  it.skipIf(!canRun)(
+    `store: an unreadable store (a directory at its path) refuses with exit 8, not as absent (${skipReason})`,
+    async () => {
+      const cwd = scratchCwd()
+      rmSync(storePathOf(cwd))
+      mkdirSync(storePathOf(cwd))
+      writeFileSync(markerPathOf(cwd), '')
+      const r = await runGuard(cwd, makeCliPath(cwd))
+      expect(r.status, `output: ${r.output}`).toBe(8)
+      expect(r.output).toContain('is unreadable')
+      // A marker present doesn't turn "unreadable" into "absent".
+      expect(r.output).not.toContain('creation marker present')
+      expect(existsSync(markerPathOf(cwd))).toBe(true)
+    }
+  )
+
+  // A symlink at the store path is refused as unreadable, whatever it points at: a redb
+  // referent, an RVF one, or nothing (dangling, with a marker present -- never "absent").
+  for (const [name, referent] of [
+    ['a symlink to a redb file', REDB_HEAD],
+    ['a symlink to an RVF file', Buffer.from('SFVR0000', 'latin1')],
+    ['a dangling symlink, marker present', null],
+  ] as const) {
+    it.skipIf(!canRun)(
+      `store: ${name} refuses with exit 8 as unreadable; link and referent untouched (${skipReason})`,
+      async () => {
+        const cwd = scratchCwd()
+        const ref = join(cwd, 'elsewhere.ruvector')
+        if (referent) writeFileSync(ref, referent)
+        rmSync(storePathOf(cwd))
+        symlinkSync(ref, storePathOf(cwd))
+        writeFileSync(markerPathOf(cwd), '')
+        const r = await runGuard(cwd, makeCliPath(cwd))
+        expect(r.status, `output: ${r.output}`).toBe(8)
+        expect(r.output).toContain('is unreadable')
+        expect(r.output).not.toContain('creation marker present')
+        expect(readlinkSync(storePathOf(cwd))).toBe(ref)
+        if (referent) expect(readFileSync(ref).equals(referent)).toBe(true)
+        else expect(existsSync(ref)).toBe(false)
+      }
+    )
+  }
+
+  it.skipIf(!canRun)(
+    `store: a FIFO at the store path refuses with exit 8 as unreadable, without blocking (${skipReason})`,
+    async () => {
+      const cwd = scratchCwd()
+      rmSync(storePathOf(cwd))
+      const mk = spawnSync('mkfifo', [storePathOf(cwd)])
+      expect(mk.status, `mkfifo: ${mk.stderr}`).toBe(0)
+      const r = await runGuard(cwd, makeCliPath(cwd))
+      expect(r.status, `output: ${r.output}`).toBe(8)
+      expect(r.output).toContain('is unreadable')
+      expect(r.output).toContain('not a regular file')
+    }
+  )
+
+  it.skipIf(!canRun)(
+    `store: an absent store with a marker proceeds; the guard never consumes the marker or creates the store (${skipReason})`,
+    async () => {
+      const cwd = scratchCwd()
+      const cliPath = makeCliPath(cwd)
+      rmSync(storePathOf(cwd))
+      writeFileSync(markerPathOf(cwd), '')
+      for (const n of [1, 2]) {
+        const r = await runGuard(cwd, cliPath)
+        expect(r.status, `start ${n} output: ${r.output}`).toBe(0)
+        expect(r.output).toContain('creation marker present')
+        expect(existsSync(markerPathOf(cwd)), `start ${n}`).toBe(true)
+        expect(existsSync(storePathOf(cwd)), `start ${n}`).toBe(false)
+      }
+      // Once the operator removes the marker, absence refuses again.
+      rmSync(markerPathOf(cwd))
+      const after = await runGuard(cwd, cliPath)
+      expect(after.status, `output: ${after.output}`).toBe(8)
+      expect(after.output).toContain('no creation marker')
+    }
+  )
+
+  it.skipIf(!canRun)(
+    `store: a later refusal (a live state.lock, exit 5) leaves the marker in place (${skipReason})`,
+    async () => {
+      const sleeper = spawnSleeper()
+      try {
+        const cwd = scratchCwd()
+        rmSync(storePathOf(cwd))
+        writeFileSync(markerPathOf(cwd), '')
+        writeLockFile(
+          realLockPathOf(cwd),
+          passingRecord({ pid: sleeper.pid, acquiredAt: Date.now() }),
+          60000
+        )
+        const r = await runGuard(cwd, makeCliPath(cwd))
+        expect(r.status, `output: ${r.output}`).toBe(5)
+        // It got past the store check (the marker permitted absence) and refused later.
+        expect(r.output).toContain('creation marker present')
+        expect(existsSync(markerPathOf(cwd))).toBe(true)
+      } finally {
+        sleeper.kill()
+      }
+    }
+  )
+
+  it.skipIf(!canRun)(
+    `store: a marker that is not a regular file refuses with exit 8 (${skipReason})`,
+    async () => {
+      const cwd = scratchCwd()
+      rmSync(storePathOf(cwd))
+      mkdirSync(markerPathOf(cwd))
+      const r = await runGuard(cwd, makeCliPath(cwd))
+      expect(r.status, `output: ${r.output}`).toBe(8)
+      expect(r.output).toContain('is not a regular file')
+      expectStoreRecovery(r.output, cwd)
+    }
+  )
 
   // Cleanup happens per-process-exit (mktemp dirs under the OS tmpdir), but
   // best-effort explicit cleanup keeps a long-lived CI runner tidy too.

@@ -243,6 +243,13 @@ services:
       # (it defaults to ~/.config/ruflo/policy-trust, outside it). The launcher's
       # per-session `docker exec` passes the same value.
       - XDG_CONFIG_HOME=/srv/ruflo/.config
+      # SMI-7320 D-4: the CLI (3.84.0) resolves its model cache via
+      # TRANSFORMERS_CACHE || HF_HOME || ~/.cache/ruflo/models and sets transformers'
+      # env.cacheDir to it. Point it at the cache root the Dockerfile warms (the `.cache`
+      # dir, whose Xenova/all-MiniLM-L6-v2 subdir holds the model); otherwise
+      # network_mode: none turns the miss into an unreachable fetch. The launcher's
+      # per-session `docker exec` passes the same value.
+      - TRANSFORMERS_CACHE=/opt/ruflo-seed/node_modules/@huggingface/transformers/.cache
     volumes:
       - ruflo-data:/srv/ruflo
     # ADR-170 SS1's literal, verbatim, and the ONLY form the ADR gives.

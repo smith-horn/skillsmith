@@ -61,13 +61,9 @@
  *   exactly the residue this redesign exists to eliminate.
  *
  *   `busy_timeout = 3000`: overlapping session starts should SERIALIZE,
- *   not refuse. The decision itself takes single-digit milliseconds, so
- *   3 s absorbs any realistic overlap. Known, bounded exception: the
- *   stale-state.lock wait below (up to 30 s) runs INSIDE the held mutex,
- *   so a second launcher arriving during that window refuses with exit 3
- *   instead of waiting. That refusal is safe and self-describing (retry),
- *   and it is the price of keeping "exactly one launcher decides" true
- *   for the whole decision rather than only part of it.
+ *   not refuse. The decision itself takes single-digit milliseconds and
+ *   never sleeps (SMI-7320 D-9 removed the old 30 s stale-lock wait), so
+ *   3 s absorbs any realistic overlap.
  *
  *   The `owner` row (pid, /proc start time, nonce, ISO timestamp) is
  *   upserted in its own short transaction BEFORE the mutex is taken, and
@@ -87,37 +83,70 @@
  *
  * -- The runtime's own state.lock: read, never written ------------------
  *
- * `state.lock`'s format is owned by @claude-flow/cli, not this repo.
- * Measured live: policy-runtime.js writes it as JSON
- * `{"pid":<int>,"acquiredAt":<Date.now() ms>}` -- since 3.56.1 plus
- * `host`, `platform`, `pidns` and `boot`, which this guard ignores (it
- * reads only `pid` and `acquiredAt`) -- holds it only across a policy
- * transaction, and on a CONTENDED acquire unlinks the lock before retrying,
- * within a LOCK_WAIT_MS (5 s) budget, when either its mtime is older than
- * LOCK_STALE_MS (30 s) or (since 3.56.1, `lockOwnerIsDead`) the lock names
- * this host, platform, PID namespace and boot and its pid is no longer
- * alive -- the second rule removes a dead owner's lock at once, without
- * waiting out the 30 s. Those two runtime self-heals are the only things
- * that remove a state.lock. This guard never does, in any branch:
+ * `state.lock`'s format and rules are owned by @claude-flow/cli, not this
+ * repo. At 3.84.0 (cli/src/services/policy-runtime.ts) `acquireLock`
+ * writes `{pid, acquiredAt, host, platform, pidns, boot, nonce}` (3.56.1
+ * wrote the same less `nonce`; 3.42.4 only `{pid, acquiredAt}`), holds it
+ * across one policy transaction, and on a CONTENDED acquire removes an
+ * existing lock in exactly one case: `lockOwnerIsDead()` is true, checked
+ * inside `reclaimDeadLock()` while holding a `state.lock.reclaim` guard file
+ * created with O_EXCL. `lockOwnerIsDead()` is true only when ALL of:
+ *   - the lock is a regular file of at most 1024 bytes, read without
+ *     following a symlink, and parses as JSON;
+ *   - its `host`, `platform`, `pidns` and `boot` are strictly equal to the
+ *     runtime's own `os.hostname()`, `process.platform`,
+ *     readlink('/proc/self/ns/pid') and /proc/sys/kernel/random/boot_id;
+ *   - on Linux, that pid namespace and boot id were both readable;
+ *   - `pid` is an integer in 1..0x7fffffff and `process.kill(pid, 0)`
+ *     fails with ESRCH (any other error counts as alive);
+ *   - a re-read of the lock is byte-identical to the first read.
+ * There is NO age rule any more: 3.56.1's 30 s mtime self-heal is gone
+ * ("unknown/foreign owners are never stolen merely because their mtime
+ * aged"). A lock that fails the predicate stays until an operator removes
+ * it, and every tool call times out meanwhile. An orphaned
+ * `state.lock.reclaim` makes `reclaimDeadLock()` return without doing
+ * anything, so no dead lock is ever reclaimed again; it too needs an
+ * operator.
  *
- *   live      -> refuse, exit 5 (another server is mid-transaction).
- *   malformed
- *   /unresolved -> warn and PROCEED (a shape this guard cannot
- *                authenticate means an unknown/future runtime format, not
- *                evidence of an owner; wedging the server on it would be
- *                strictly worse than trusting the runtime's own rule).
- *   stale     -> do NOT unlink. Sleep exactly long enough for the lock's
- *                mtime to clear the runtime's 30 s window
- *                (`30000 - (now - mtimeMs)`, skipped when already <= 0),
- *                so the server this launcher is about to exec clears it
- *                itself on its first contended acquire, well inside its
- *                own 5 s budget. The decision is printed either way.
+ * So this guard (SMI-7320 D-9) evaluates that same predicate, field for
+ * field, in the same place the runtime runs it. The launcher pipes this
+ * file into `docker exec` of the ruflo container itself, the same
+ * container (UTS, PID namespace, kernel) the server is exec'd into next, so
+ * os.hostname(), process.platform, /proc/self/ns/pid and the boot id read
+ * here are the values the server will read. It never waits a window, and
+ * it never writes, renames or removes state.lock or state.lock.reclaim.
+ * Its verdict is a snapshot: it can't hold the runtime's lock, so a live
+ * server may take state.lock after a PROCEED. The new server then meets
+ * ordinary contention, which the runtime resolves itself (it waits, or times
+ * out with the bare retryable message). What the guard rules out is a start
+ * on a lock that, as read, the runtime could never reclaim:
+ *
+ *   state.lock.reclaim present ->
+ *     its owner identified and alive (a live server mid-reclaim) -> exit 5;
+ *     anything else (dead, foreign, unreadable, recycled pid) -> exit 6.
+ *   state.lock absent              -> authorized.
+ *   state.lock passes the predicate -> PROCEED; the server reclaims it on
+ *                                      its first contended acquire.
+ *   state.lock owner identified and alive, start time corroborated
+ *                                   -> exit 5 (a server is mid-transaction).
+ *   state.lock changed between the two reads -> exit 5 (it changed hands).
+ *   anything else: unreadable, not a regular file, not JSON, an identity
+ *   field that does not match, an invalid pid, a recycled pid, or this
+ *   container's own pid namespace / boot id unreadable -> exit 6, with the
+ *   exact recovery steps.
  *
  * A live pid is distinguished from a RECYCLED one by converting
  * /proc/<pid>/stat field 22 (clock ticks since boot) plus /proc/stat's
- * `btime` to an epoch-ms start time: a start time later than the lock's
- * own `acquiredAt` (plus RUNTIME_RECYCLE_SLACK_MS of clock noise) means
- * the pid was reused by an unrelated process, so the lock is stale.
+ * `btime` to an epoch-ms start time: a start time later than the record's
+ * `acquiredAt` (the file's mtime when the record has none, e.g. the
+ * `.reclaim` guard) plus RUNTIME_RECYCLE_SLACK_MS means the pid was reused
+ * by an unrelated process. The runtime cannot tell (it sees a live pid and
+ * never reclaims), so that is exit 6, not a proceed.
+ *
+ * Proceeding is never unsafe here: the runtime re-runs the predicate itself
+ * under its own guard, so a guard that proceeds wrongly costs timeouts,
+ * never a stolen live lock. What this guard adds is a refusal that names
+ * the cause and the recovery instead of silent per-call timeouts.
  *
  * This file deliberately does NOT reuse packages/core/src/config/
  * owned-lock* (the `V1Claim {v,pid,token,host,acquiredAt}` shape) even
@@ -130,32 +159,46 @@
  * CRASH-and-DEBRIS class of bug, not a hostile-local-process class.
  *
  * Exit codes (each prints one "[ruflo] guard: ..." line to stderr naming
- * the failing check; every refusal -- 3, 4, 5 -- ends that line with a
- * one-line recovery command):
+ * the failing check; every refusal -- 3, 4, 5, 6 -- ends that line with
+ * the recovery steps):
  *   0 authorized
  *   1 writability probe failed, OR (SMI-6744 L-5, post-merge governance
  *     retro on PR #2931) getconf CLK_TCK measured something other than the
  *     assumed 100 (see USER_HZ below) -- fails CLOSED rather than trusting
- *     an unverified constant classifyRecord()/pidStartTimeEpochMs() depend
- *     on for the live/stale/recycled decision, because a wrong USER_HZ
+ *     an unverified constant classifyLiveOwner()/pidStartTimeEpochMs() depend
+ *     on for the live-vs-recycled decision, because a wrong USER_HZ
  *     inflates a live owner's computed start time past the lock's own
- *     acquiredAt and misclassifies it as a recycled pid -- i.e. stale --
- *     which would let this guard proceed PAST a live real-lock instead of
- *     refusing on it (exit 5). The message names the value read and the
- *     dependent function.
+ *     acquiredAt and misclassifies it as a recycled pid -- exit 6, whose
+ *     recovery steps end in removing the file -- instead of refusing on it
+ *     as live (exit 5). The message names the value read and the dependent
+ *     function.
  *   2 entrypoint realpath mismatch
  *   3 launcher mutex held by another launcher (busy timeout elapsed)
  *   4 launcher mutex database unusable (cannot open / not a database)
- *   5 the runtime's real state.lock is held by a LIVE server
- *   6 RETIRED -- never emitted; kept so a future genuinely-fatal
- *     real-lock condition has a free slot
+ *   5 the runtime's real state.lock (or its state.lock.reclaim guard) is
+ *     held by a LIVE server, or state.lock changed hands while it was read
+ *     -- transient; retry
+ *   6 (SMI-7320 D-9; the slot was kept free for exactly this) state.lock
+ *     or state.lock.reclaim is in a state the 3.84.0 runtime will never
+ *     clear by itself: unresolved, or failing its dead-owner predicate, or
+ *     an orphaned .reclaim -- needs the operator recovery the line names
  *   7 internal error (a bug here, or a broken image: also the catch-all
  *     for any uncaught exception from main(), and for a better-sqlite3
  *     that cannot be loaded at all -- which is an image defect, not a
  *     refusal, and must NOT be answered with exit 4's "delete the
  *     database file" advice). Also a malformed
- *     RUFLO_GUARD_TEST_STALE_WINDOW_MS under vitest (SMI-7025), which
- *     production cannot reach: outside vitest that seam is ignored.
+ *     RUFLO_GUARD_TEST_UNREADABLE_IDENTITY under vitest, which production
+ *     cannot reach: outside vitest that seam is ignored.
+ *   8 (SMI-7320 D-10) the vector store <cwd>/.swarm/agentdb-memory.db.ruvector
+ *     is present but not redb, unreadable, or absent while no creation
+ *     marker <cwd>/.swarm/.allow-store-create (a regular file) exists.
+ *     Measured in a twin: with the file absent and the native backend
+ *     failing, 3.84.0's RVF fallback creates this path as an RVF file, so
+ *     absence is never served silently. The marker only permits ABSENCE,
+ *     never a wrong file. The guard only reads it: the operator writes it
+ *     for one supervised start (cutover step 7.6b, or the owner-approved
+ *     store re-creation, both under a moratorium) and removes it once that
+ *     start left a redb file. Never repaired in place.
  *
  * Operator override (honoured everywhere, NOT a test seam, not gated):
  *   RUFLO_GUARD_SQLITE_MODULE -- absolute path to better-sqlite3;
@@ -190,10 +233,20 @@
  *     of racing the spawn to write the leaked file at a pid this process
  *     had not been assigned yet. No-op (falls back to process.pid) unless
  *     set.
- *   RUFLO_GUARD_TEST_STALE_WINDOW_MS -- shorten the stale-lock window this
- *     guard waits out (SMI-7025), so the stale-lock arms need not sleep the
- *     real 30 s. A plain integer in [0, 30000]; anything else exits 7. It
- *     can only shorten the wait, and it announces itself on stderr.
+ *   RUFLO_GUARD_TEST_PAUSE_BETWEEN_READS_MS -- pause after the dead-owner
+ *     predicate's liveness probe, before its byte-identical re-read, after
+ *     printing a marker line, so a test can change the record between the
+ *     two reads (SMI-7320 D-9 "changed between reads" arm).
+ *   RUFLO_GUARD_TEST_PAUSE_BEFORE_START_TIME_MS -- pause after a live
+ *     owner's signal-0 probe, before its /proc start-time read, after
+ *     printing a marker line, so a test can kill the owner in that gap
+ *     (an owner exiting there is 'changed', exit 5, not exit 6).
+ *   RUFLO_GUARD_TEST_UNREADABLE_IDENTITY -- `pidns` or `boot`: treat this
+ *     container's own pid namespace or boot id as unreadable (undefined),
+ *     as the runtime does when /proc lacks it, to exercise the predicate's
+ *     Linux arm. Any other value exits 7. Announces itself on stderr.
+ *     (SMI-7320 removed SMI-7025's RUFLO_GUARD_TEST_STALE_WINDOW_MS with
+ *     the 30 s wait it shortened.)
  *
  *   Every RUFLO_GUARD_TEST_* seam above is honoured ONLY when VITEST=true
  *   (testSeamEnv, SMI-7025). Outside vitest a set seam is ignored with one
@@ -204,13 +257,17 @@
 import {
   closeSync,
   constants as FS,
+  fstatSync,
+  lstatSync,
   openSync,
   readFileSync,
+  readlinkSync,
+  readSync,
   realpathSync,
-  statSync,
   unlinkSync,
   writeSync,
 } from 'node:fs'
+import { hostname } from 'node:os'
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { createRequire } from 'node:module'
@@ -231,11 +288,11 @@ const PROC_SCAN_CMD_HINT =
 // SMI-6744 L-5 (post-merge governance retro on PR #2931): this was an
 // UNVERIFIED assumption -- pidStartTimeEpochMs() below divides by it to
 // convert /proc/<pid>/stat's tick-based starttime into epoch ms, and
-// classifyRecord() uses that result to decide live vs. stale vs. recycled.
-// A wrong USER_HZ silently inflates or deflates every computed startedAtMs,
-// which can misclassify a LIVE owner as a recycled (i.e. stale) pid and let
-// this guard proceed PAST a real, live state.lock instead of refusing on it
-// (exit 5) -- the exact failure mode a fail-OPEN wrong constant produces.
+// classifyLiveOwner() uses that result to decide live vs. recycled. A wrong
+// USER_HZ silently inflates or deflates every computed startedAtMs, which can
+// misclassify a LIVE owner as a recycled pid (exit 6, whose recovery steps
+// end in removing the file) instead of refusing on it as live (exit 5) --
+// the exact failure mode a fail-OPEN wrong constant produces.
 // verifyUserHz() (called once, at the top of main(), before any of that
 // logic runs) measures the container's actual getconf CLK_TCK and refuses
 // (fails CLOSED, exit 1) unless it equals this literal -- it never
@@ -249,10 +306,12 @@ const USER_HZ = 100
 // absorbs clock/measurement noise (Date.now() ms vs. tick-derived ms);
 // anything past it means the pid was recycled onto an unrelated process.
 const RUNTIME_RECYCLE_SLACK_MS = 2000
-// @claude-flow/cli policy-runtime.js's own LOCK_STALE_MS, measured live.
-// Duplicated here (not imported) because that module is inside the served
-// image, not this repo; the two must be kept in step by hand.
-const RUNTIME_LOCK_STALE_MS = 30000
+// @claude-flow/cli 3.84.0 policy-runtime.ts's own LOCK_MAX_BYTES and pid
+// ceiling, read from its source. Duplicated here (not imported) because that
+// module is inside the served image, not this repo; keep them in step by hand
+// on every pin bump (SMI-7320 V-5 diffs acquireLock/lockOwnerIsDead).
+const RUNTIME_LOCK_MAX_BYTES = 1024
+const RUNTIME_PID_MAX = 0x7fffffff
 const MUTEX_BUSY_TIMEOUT_MS = 3000
 const DEFAULT_SQLITE_MODULE = '/opt/ruflo-seed/node_modules/better-sqlite3'
 const OWNER_TABLE_DDL =
@@ -339,13 +398,127 @@ function mutexUnusableHint(dbPath) {
   )
 }
 
-/** Recovery line for exit 5. */
+/** Recovery line for exit 5. It must not promise a self-heal: at 3.84.0 the
+ * runtime removes a lock only when it can prove the owner dead, so a lock
+ * that stays "live" on every retry is not going to clear by itself. */
 function realLockLiveHint() {
   return (
-    `recover: nothing to delete -- another server is mid policy transaction; ` +
-    `retry, and the runtime clears its own lock after ${RUNTIME_LOCK_STALE_MS}ms. ` +
-    `Confirm with docker exec ${RUFLO_CONTAINER} ${PROC_SCAN_CMD_HINT}`
+    `recover: nothing to delete -- the owner releases the lock when its ` +
+    `transaction ends; retry. If every retry says this, confirm the owner pid is ` +
+    `a running ruflo server with docker exec ${RUFLO_CONTAINER} ${PROC_SCAN_CMD_HINT}`
   )
+}
+
+/** Recovery steps for exit 6: the runtime will never clear `path` itself. */
+function lockRecoveryHint(path) {
+  return (
+    `recover: the runtime never removes this file by itself (it reclaims only a ` +
+    `lock whose owner it proves dead in this container). 1) inspect the exact owner ` +
+    `record: docker exec ${RUFLO_CONTAINER} cat ${path} ; 2) confirm no ruflo server ` +
+    `is running in the container (stop those sessions first if any is): docker exec ` +
+    `${RUFLO_CONTAINER} ${PROC_SCAN_CMD_HINT} ; 3) remove ONLY that file: docker exec ` +
+    `${RUFLO_CONTAINER} rm -f ${path} (never state.json or state.lock.launcher.db); ` +
+    `4) retry`
+  )
+}
+
+/** Recovery line for exit 8. It never repairs in place and never deletes:
+ * the steps are the owner-approved store re-creation (troubleshooting.md, the
+ * "[ruflo] guard:" row, exit 8; claude-flow-guide.md's guard exit-code table). */
+function storeRecoveryHint(target) {
+  return (
+    `recover (owner approval required; see troubleshooting.md's "[ruflo] guard:" row, ` +
+    `exit 8): never repair this file in place. 1) record its first bytes, size and mtime; ` +
+    `2) move it, and ${target}.idmap.json if present, into .swarm/backups/ with a dated ` +
+    `name (delete nothing); 3) record agentdb-memory.db's entry count; 4) under a ` +
+    `moratorium, write the creation marker (docker exec ${RUFLO_CONTAINER} touch ` +
+    `${STORE_MARKER_HINT}), run one start, check the file is now redb with native init ` +
+    `lines, then remove the marker`
+  )
+}
+
+const STORE_FILE = 'agentdb-memory.db.ruvector'
+const STORE_MARKER = '.allow-store-create'
+const STORE_MARKER_HINT = `/srv/ruflo/.swarm/${STORE_MARKER}`
+
+/**
+ * SMI-7320 D-10 (exit 8). Reads only: the vector store and the creation
+ * marker. Present: proceed only on `redb` magic, marker or not. Absent:
+ * proceed only while the marker exists as a regular file. A symlink (live or
+ * dangling), FIFO, directory or other non-regular file at the store path is
+ * refused as unreadable, never treated as absent. The guard never
+ * consumes the marker, so a refusal later in this guard (mutex, state.lock)
+ * or a failed launch never spends it (SMI-7320 review); the operator removes
+ * it after the supervised start is verified.
+ */
+function checkStore(swarmDir) {
+  const target = join(swarmDir, STORE_FILE)
+  // O_NOFOLLOW: a symlink at the store path (live or dangling) is ELOOP, refused as
+  // unreadable below -- never read through, and never mistaken for an absent store.
+  // O_NONBLOCK: a FIFO opens at once (rather than waiting for a writer) and fails
+  // the regular-file check. Without O_NOFOLLOW there is no symlink check, so refuse.
+  // Both are defined on Linux, so this refusal has no test there.
+  if (FS.O_NOFOLLOW === undefined || FS.O_NONBLOCK === undefined) {
+    fail(8, `vector store ${target}: this platform lacks O_NOFOLLOW/O_NONBLOCK`)
+    return
+  }
+  let head
+  try {
+    const fd = openSync(target, FS.O_RDONLY | FS.O_NOFOLLOW | FS.O_NONBLOCK)
+    try {
+      if (!fstatSync(fd).isFile()) {
+        const e = new Error('not a regular file')
+        e.code = 'ENOTREG'
+        throw e
+      }
+      const buf = Buffer.alloc(16)
+      const n = readSync(fd, buf, 0, 16, 0)
+      head = buf.subarray(0, n)
+    } finally {
+      closeSync(fd)
+    }
+  } catch (err) {
+    if (!err || err.code !== 'ENOENT') {
+      fail(
+        8,
+        `vector store ${target} is unreadable: ${errMsg(err)} -- ${storeRecoveryHint(target)}`
+      )
+    }
+    const marker = join(swarmDir, STORE_MARKER)
+    let st
+    try {
+      st = lstatSync(marker)
+    } catch (markerErr) {
+      fail(
+        8,
+        markerErr && markerErr.code === 'ENOENT'
+          ? `vector store ${target} is absent and no creation marker ${marker} exists -- ` +
+              storeRecoveryHint(target)
+          : `vector store ${target} is absent and the creation marker ${marker} is ` +
+              `unreadable: ${errMsg(markerErr)} -- ${storeRecoveryHint(target)}`
+      )
+    }
+    if (!st.isFile()) {
+      fail(
+        8,
+        `vector store ${target} is absent and the creation marker ${marker} is not a regular ` +
+          `file -- ${storeRecoveryHint(target)}`
+      )
+    }
+    note(
+      `vector store ${target} absent; creation marker present, so this start may create it ` +
+        `(remove the marker once the store is verified redb)`
+    )
+    return
+  }
+  if (head.subarray(0, 4).toString('latin1') !== 'redb') {
+    const kind = head.subarray(0, 4).toString('latin1') === 'SFVR' ? ' (RVF)' : ''
+    fail(
+      8,
+      `vector store ${target} is not redb: first bytes ${head.toString('hex') || '(empty)'}${kind} -- ` +
+        storeRecoveryHint(target)
+    )
+  }
 }
 
 /** /proc/<pid>/stat field 22 (starttime), as a decimal string of clock ticks
@@ -395,7 +568,7 @@ function isPidAlive(pid) {
 }
 
 /** Synchronous sleep. Atomics.wait, not a busy loop: this process has no
- * event loop work pending and must not spin a core for up to 30 s. */
+ * event loop work pending and must not spin a core through a test-seam hold. */
 function sleepMs(ms) {
   if (!(ms > 0)) return
   try {
@@ -416,7 +589,7 @@ function sleepMs(ms) {
  * prints all of it, this line included). SMI-7062 forwards it. The
  * launcher passes no host env through `docker exec`, so this is a second
  * layer, not the first: it stops a stray variable in the served container
- * from faking the CLK_TCK check or shortening the stale-lock wait.
+ * from faking the CLK_TCK check or this container's own identity.
  * RUFLO_GUARD_SQLITE_MODULE is an operator escape hatch and does NOT go
  * through here.
  */
@@ -435,30 +608,56 @@ function testSeamEnv(name) {
 }
 
 /**
- * SMI-7025: the stale-lock window this guard waits out. Production always
- * uses RUNTIME_LOCK_STALE_MS. Under vitest, RUFLO_GUARD_TEST_STALE_WINDOW_MS
- * may SHORTEN it (a plain integer in [0, RUNTIME_LOCK_STALE_MS]) so the
- * stale-lock arms need not sleep 30 s in real time; anything else exits 7.
- * The runtime's own 30 s rule is unchanged -- only this guard's wait is.
+ * This container's own identity, read exactly as policy-runtime.ts reads its
+ * PID_NAMESPACE and BOOT_ID (once, at start; undefined on any failure).
+ * `host` is not captured here: the runtime calls os.hostname() at each
+ * check, and so does classifyOwnerRecord(). Under vitest,
+ * RUFLO_GUARD_TEST_UNREADABLE_IDENTITY ('pidns' or 'boot') makes one of the
+ * two undefined, as a missing /proc does for the runtime; any other value
+ * exits 7, echoed quoted and capped so it cannot split or flood the line.
  */
-function resolveStaleWindowMs() {
-  const raw = testSeamEnv('RUFLO_GUARD_TEST_STALE_WINDOW_MS')
-  if (raw === undefined) return RUNTIME_LOCK_STALE_MS
-  if (!/^\d+$/.test(raw) || Number(raw) > RUNTIME_LOCK_STALE_MS) {
-    // The value is echoed quoted and capped, so a newline or a huge value
-    // can't split or flood the line; a cut is marked.
-    const shown = JSON.stringify(raw.slice(0, 40)) + (raw.length > 40 ? ' (truncated)' : '')
-    fail(
-      7,
-      `RUFLO_GUARD_TEST_STALE_WINDOW_MS=${shown} is not an integer in ` +
-        `[0, ${RUNTIME_LOCK_STALE_MS}] -- a test seam, never set in production`
-    )
+function readOwnIdentity() {
+  let pidns
+  let boot
+  try {
+    pidns = readlinkSync('/proc/self/ns/pid')
+  } catch {
+    pidns = undefined
   }
-  note(
-    `TEST SEAM ACTIVE: stale-lock window overridden to ${Number(raw)}ms ` +
-      `(production uses ${RUNTIME_LOCK_STALE_MS}ms)`
-  )
-  return Number(raw)
+  try {
+    boot = readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim()
+  } catch {
+    boot = undefined
+  }
+  const seam = testSeamEnv('RUFLO_GUARD_TEST_UNREADABLE_IDENTITY')
+  if (seam !== undefined) {
+    if (seam !== 'pidns' && seam !== 'boot') {
+      const shown = JSON.stringify(seam.slice(0, 40)) + (seam.length > 40 ? ' (truncated)' : '')
+      fail(
+        7,
+        `RUFLO_GUARD_TEST_UNREADABLE_IDENTITY=${shown} is not 'pidns' or 'boot' -- a test ` +
+          `seam, never set in production`
+      )
+    }
+    if (seam === 'pidns') pidns = undefined
+    else boot = undefined
+    note(`TEST SEAM ACTIVE: this container's own ${seam} is treated as unreadable`)
+  }
+  return { platform: process.platform, pidns, boot }
+}
+
+function testSeamPauseBeforeStartTime(pid) {
+  const ms = Number(testSeamEnv('RUFLO_GUARD_TEST_PAUSE_BEFORE_START_TIME_MS') || 0)
+  if (!(ms > 0)) return
+  note(`test seam: pausing ${ms}ms before reading pid ${pid}'s start time`)
+  sleepMs(ms)
+}
+
+function testSeamPauseBetweenReads(path) {
+  const ms = Number(testSeamEnv('RUFLO_GUARD_TEST_PAUSE_BETWEEN_READS_MS') || 0)
+  if (!(ms > 0)) return
+  note(`test seam: pausing ${ms}ms before re-reading ${path}`)
+  sleepMs(ms)
 }
 
 function testSeamHold() {
@@ -542,77 +741,174 @@ function probeWritable(dir) {
 }
 
 /**
- * Reads+parses the runtime's state.lock. Never throws:
- *   {present:false}
- * | {present:true, malformed:true, reason}
- * | {present:true, malformed:false, record}
- *
- * ONE shape is authenticated: @claude-flow/cli policy-runtime.js's
- * `{pid:<int>, acquiredAt:<ms>}`, measured live. Anything else is
- * malformed, which for the real lock means "warn and proceed", never a
- * refusal and never a delete -- see the header.
+ * policy-runtime.ts's readLockFile(), reproduced: reads `lockPath` only if
+ * it is a regular file of at most RUNTIME_LOCK_MAX_BYTES, never following a
+ * symlink and never blocking on a FIFO. Returns undefined for anything else;
+ * throws what lstat/open/read throw (ENOENT included).
  */
-function readRecord(path) {
-  let raw
+function readLockFile(lockPath) {
+  if (!lstatSync(lockPath).isFile()) return undefined
+  const fd = openSync(lockPath, FS.O_RDONLY | (FS.O_NOFOLLOW ?? 0) | (FS.O_NONBLOCK ?? 0))
   try {
-    raw = readFileSync(path, 'utf8')
-  } catch (err) {
-    if (err && err.code === 'ENOENT') return { present: false }
-    return { present: true, malformed: true, reason: errMsg(err) }
+    const stat = fstatSync(fd)
+    if (!stat.isFile() || stat.size > RUNTIME_LOCK_MAX_BYTES) return undefined
+    const buffer = Buffer.alloc(RUNTIME_LOCK_MAX_BYTES)
+    return buffer.toString('utf8', 0, readSync(fd, buffer, 0, RUNTIME_LOCK_MAX_BYTES, 0))
+  } finally {
+    closeSync(fd)
   }
-  let parsed
-  try {
-    parsed = JSON.parse(raw)
-  } catch (err) {
-    return { present: true, malformed: true, reason: `not valid JSON: ${err.message}` }
-  }
-  if (
-    parsed === null ||
-    typeof parsed !== 'object' ||
-    !Number.isInteger(parsed.pid) ||
-    !Number.isFinite(parsed.acquiredAt)
-  ) {
-    return { present: true, malformed: true, reason: "not the runtime's {pid, acquiredAt} shape" }
-  }
-  return { present: true, malformed: false, record: parsed }
 }
 
-/**
- * 'live' (pid alive AND its start time corroborates acquiredAt -- refuse),
- * 'stale' (pid dead, or a live pid whose start time postdates acquiredAt by
- * more than the slack -- a recycled pid), or 'unresolved' (liveness could
- * not be determined). No branch of this function, or of its callers,
- * removes anything.
- */
-function classifyRecord(record) {
-  let alive
+/** policy-runtime.ts's isPidAlive(): signal 0, and ONLY ESRCH means dead
+ * (EPERM, or any other error, means alive). Deliberately not this file's
+ * /proc-based isPidAlive(): the question here is what the RUNTIME will
+ * conclude, so it is asked the way the runtime asks it. */
+function runtimeSeesPidAlive(pid) {
   try {
-    alive = isPidAlive(record.pid)
-  } catch {
-    return { status: 'unresolved', reason: `pid ${record.pid} liveness undeterminable` }
+    process.kill(pid, 0)
+    return true
+  } catch (err) {
+    return !err || err.code !== 'ESRCH'
   }
-  if (!alive) return { status: 'stale', reason: `pid ${record.pid} is not running` }
+}
 
+const show = (v) => (v === undefined ? 'absent' : JSON.stringify(v))
+
+/**
+ * A live pid named by an identified record: corroborate it with the pid's
+ * start time against the record's acquiredAt (the file's mtime when the
+ * record has none, as the .reclaim guard's does not). A pid that started
+ * later is a RECYCLED pid -- the runtime sees it alive and never reclaims,
+ * so that is unreclaimable, not live.
+ */
+function classifyLiveOwner(pid, owner, mtimeMs) {
+  const hasAcquiredAt = Number.isFinite(owner.acquiredAt)
+  const since = hasAcquiredAt ? owner.acquiredAt : mtimeMs
+  const sinceLabel = hasAcquiredAt ? 'acquiredAt' : 'file mtime'
+  testSeamPauseBeforeStartTime(pid)
   let startedAtMs
   try {
-    startedAtMs = pidStartTimeEpochMs(record.pid)
+    startedAtMs = pidStartTimeEpochMs(pid)
   } catch (err) {
+    // The owner exited between the signal-0 probe and this read: the lock
+    // is mid-change, and a plain retry re-classifies it (dead, and so
+    // reclaimable). Exit 5's "retry", never exit 6's removal steps.
+    if (err && err.code === 'ENOENT') {
+      return {
+        status: 'changed',
+        reason: `pid ${pid} was alive at the liveness probe but exited before its start time was read`,
+      }
+    }
     return {
       status: 'unresolved',
-      reason: `pid ${record.pid} start time unreadable (${errMsg(err)})`,
+      reason:
+        `pid ${pid} is alive but its start time is unreadable (${errMsg(err)}), so a live ` +
+        `owner cannot be told from a recycled pid`,
     }
   }
-  if (startedAtMs > record.acquiredAt + RUNTIME_RECYCLE_SLACK_MS) {
+  if (startedAtMs > since + RUNTIME_RECYCLE_SLACK_MS) {
     return {
-      status: 'stale',
+      status: 'unreclaimable',
       reason:
-        `pid ${record.pid} started at ${startedAtMs} after lock acquiredAt ` +
-        `${record.acquiredAt} (recycled pid)`,
+        `pid ${pid} started at ${startedAtMs}, after the record's ${sinceLabel} ${since}: a ` +
+        `recycled pid, which the runtime treats as a live owner and never reclaims`,
     }
   }
   return {
     status: 'live',
-    reason: `pid ${record.pid} (started ${startedAtMs}, acquiredAt ${record.acquiredAt}) is the live owner`,
+    reason: `pid ${pid} (started ${startedAtMs}, ${sinceLabel} ${since}) is the live owner`,
+  }
+}
+
+/**
+ * Classifies one runtime-owned file (state.lock, or its state.lock.reclaim
+ * guard) by policy-runtime.ts's lockOwnerIsDead() predicate: the same
+ * fields, the same strict comparisons, the same pid range, the same signal-0
+ * probe and the same byte-identical re-read -- reporting WHICH step decided.
+ * Never throws; never writes, renames or removes anything. Returns
+ * {status, reason}, status one of:
+ *   absent        no file
+ *   dead          passes the full predicate: the runtime will reclaim it
+ *   live          identified, alive, start time corroborated
+ *   changed       it changed hands meanwhile: the re-read differed, or a live
+ *                 owner exited before its start time could be read
+ *   unresolved    cannot be read or parsed as a record at all
+ *   unreclaimable a record the runtime can never prove dead
+ */
+function classifyOwnerRecord(path, own) {
+  let mtimeMs
+  try {
+    mtimeMs = lstatSync(path).mtimeMs
+  } catch (err) {
+    if (err && err.code === 'ENOENT') return { status: 'absent' }
+    return { status: 'unresolved', reason: `cannot stat it (${errMsg(err)})` }
+  }
+  let first
+  try {
+    first = readLockFile(path)
+  } catch (err) {
+    if (err && err.code === 'ENOENT') return { status: 'absent' }
+    return { status: 'unresolved', reason: `cannot read it (${errMsg(err)})` }
+  }
+  if (first === undefined) {
+    return {
+      status: 'unresolved',
+      reason: `not a regular file of at most ${RUNTIME_LOCK_MAX_BYTES} bytes`,
+    }
+  }
+  let owner
+  try {
+    owner = JSON.parse(first)
+  } catch (err) {
+    return { status: 'unresolved', reason: `not valid JSON (${err.message})` }
+  }
+  if (!owner) return { status: 'unresolved', reason: `the record is ${show(owner)}` }
+
+  const failed = []
+  const mine = { host: hostname(), platform: own.platform, pidns: own.pidns, boot: own.boot }
+  for (const field of ['host', 'platform', 'pidns', 'boot']) {
+    if (owner[field] !== mine[field]) {
+      failed.push(`${field} ${show(owner[field])} is not this container's ${show(mine[field])}`)
+    }
+  }
+  if (own.platform === 'linux') {
+    if (own.pidns === undefined) failed.push("this container's own pid namespace is unreadable")
+    if (own.boot === undefined) failed.push("this container's own boot id is unreadable")
+  }
+  if (failed.length > 0) {
+    return {
+      status: 'unreclaimable',
+      reason: `the runtime cannot identify its owner: ${failed.join('; ')}`,
+    }
+  }
+  const pid = owner.pid
+  if (typeof pid !== 'number' || !Number.isInteger(pid) || pid <= 0 || pid > RUNTIME_PID_MAX) {
+    return {
+      status: 'unreclaimable',
+      reason: `pid ${show(pid)} is not an integer in 1..${RUNTIME_PID_MAX}`,
+    }
+  }
+  if (runtimeSeesPidAlive(pid)) return classifyLiveOwner(pid, owner, mtimeMs)
+
+  testSeamPauseBetweenReads(path)
+  let second
+  try {
+    second = readLockFile(path)
+  } catch (err) {
+    second = err && err.code === 'ENOENT' ? null : undefined
+  }
+  if (second !== first) {
+    return {
+      status: 'changed',
+      reason:
+        second === null
+          ? `pid ${pid} is not running, but the file was removed before the re-read`
+          : `pid ${pid} is not running, but the record changed between two reads`,
+    }
+  }
+  return {
+    status: 'dead',
+    reason: `pid ${pid} is not running, and host, platform, pidns and boot match this container`,
   }
 }
 
@@ -791,98 +1087,72 @@ function withLauncherMutex(dbPath, decide) {
 }
 
 /**
- * Reads the runtime's state.lock and decides whether a new server may be
- * spawned. NEVER writes, renames, or unlinks it -- see the header for why
- * that is the whole point of this revision.
+ * Decides, from the runtime's own state.lock.reclaim and state.lock, whether
+ * a new server may be spawned (SMI-7320 D-9 -- see the header). NEVER
+ * writes, renames, or unlinks either file, and never waits.
  */
-function checkRealLock(lockPath, staleWindowMs) {
-  const existing = readRecord(lockPath)
-  if (!existing.present) {
+function checkRealLock(lockPath, own) {
+  // The guard file first: while an orphan exists, reclaimDeadLock() returns
+  // at its O_EXCL create and no dead lock is ever reclaimed again, whatever
+  // state.lock itself holds right now.
+  const reclaimPath = `${lockPath}.reclaim`
+  const reclaim = classifyOwnerRecord(reclaimPath, own)
+  if (reclaim.status !== 'absent') {
+    note(`state.lock.reclaim ${reclaimPath} classified ${reclaim.status} (${reclaim.reason})`)
+    if (reclaim.status === 'live' || reclaim.status === 'changed') {
+      fail(
+        5,
+        `state.lock.reclaim ${reclaimPath} is held by a live server reclaiming a dead lock -- ` +
+          `${reclaim.reason}. ${realLockLiveHint()}`
+      )
+    }
+    fail(
+      6,
+      `state.lock.reclaim ${reclaimPath} is orphaned -- ${reclaim.reason}. While it exists the ` +
+        `runtime reclaims no dead lock at all. ${lockRecoveryHint(reclaimPath)}`
+    )
+  }
+
+  const verdict = classifyOwnerRecord(lockPath, own)
+  if (verdict.status === 'absent') {
     note(`no state.lock at ${lockPath} -- authorized`)
     return
   }
-  let mtimeMs = null
-  try {
-    mtimeMs = statSync(lockPath).mtimeMs
-  } catch (err) {
-    note(
-      `warning: could not stat state.lock ${lockPath} (${errMsg(err)}); not waiting on its mtime`
-    )
-  }
-  const verdict = existing.malformed
-    ? { status: 'unresolved', reason: existing.reason }
-    : classifyRecord(existing.record)
-
   // Printed BEFORE the seam pause, and deliberately separate from the
   // action lines below: what this guard CONCLUDED and what it DID are two
   // different facts, and a reader diagnosing a refusal needs both. It also
-  // gives the A1.8 successor-replacement test a real signal to synchronise
-  // on -- an arm that instead guessed a millisecond margin for "the guard
-  // has read the lock by now" would be measuring container load, not this
-  // guard's behaviour.
+  // gives the successor-replacement test (arm 5) a real signal to
+  // synchronise on instead of a guessed millisecond margin.
   note(`state.lock ${lockPath} classified ${verdict.status} (${verdict.reason})`)
 
   testSeamPauseAfterRealLockClassify()
 
+  if (verdict.status === 'dead') {
+    note(
+      `state.lock ${lockPath} passes the runtime's dead-owner predicate; proceeding -- the ` +
+        `server reclaims it on its first contended acquire (this guard never deletes state.lock)`
+    )
+    return
+  }
   if (verdict.status === 'live') {
     fail(
       5,
       `state.lock ${lockPath} held by a live server -- ${verdict.reason}. ${realLockLiveHint()}`
     )
   }
-  if (verdict.status === 'unresolved') {
-    note(
-      `warning: state.lock ${lockPath} unresolved (${verdict.reason}); proceeding without ` +
-        `touching it, the runtime applies its own ${RUNTIME_LOCK_STALE_MS}ms staleness rule`
+  if (verdict.status === 'changed') {
+    fail(
+      5,
+      `state.lock ${lockPath} changed hands while this guard read it, so a server is using it ` +
+        `-- ${verdict.reason}. ${realLockLiveHint()}`
     )
-    return
   }
-  // stale: proven no live owner. The runtime clears it itself once its
-  // mtime clears the runtime's 30 s window, so wait out whatever is left of
-  // that window (staleWindowMs: the same 30 s in production, shorter only
-  // under the vitest-gated SMI-7025 seam) rather than deleting a file a
-  // successor may have just written.
-  if (mtimeMs === null) {
-    note(`state.lock ${lockPath} is stale (${verdict.reason}); proceeding, mtime unreadable`)
-    return
-  }
-  // Rounded: statSync's mtimeMs is a float, and an operator-facing line
-  // reading "waiting 19954.9990234375ms" is noise, not precision. Rounding
-  // here (not at print time) also keeps the figure printed and the figure
-  // actually slept identical.
-  const age = Math.round(Date.now() - mtimeMs)
-  // Clamped to [0, staleWindowMs], the effective window (RUNTIME_LOCK_STALE_MS
-  // in production): `age` can be NEGATIVE when the lock's mtime is in the
-  // future (clock skew, a manually-touched file, or a filesystem that rounds
-  // mtimes forward), and an unclamped `staleWindowMs - age` then exceeds the
-  // window itself -- this guard would wait longer than the thing it is
-  // waiting FOR. The ceiling side is symmetric and free: a correct `age`
-  // never drives `remaining` above staleWindowMs in the first place, so
-  // clamping it costs nothing on the normal path.
-  const mtimeInFuture = age < 0
-  const remaining = Math.min(staleWindowMs, Math.max(0, staleWindowMs - age))
-  // Every figure printed below is the window actually used. Under the
-  // SMI-7025 seam the lines say so, rather than calling a shortened window
-  // "the runtime's own"; in production they are unchanged.
-  const shortened = staleWindowMs !== RUNTIME_LOCK_STALE_MS
-  const windowWait = shortened
-    ? `the ${staleWindowMs}ms test-seam staleness window (the runtime's own is ${RUNTIME_LOCK_STALE_MS}ms)`
-    : `the runtime's own ${staleWindowMs}ms staleness window`
-  const windowPast = shortened
-    ? `the ${staleWindowMs}ms test-seam staleness window`
-    : `the runtime's ${staleWindowMs}ms staleness window`
-  if (remaining > 0) {
-    note(
-      `state.lock ${lockPath} is stale (${verdict.reason}) but only ${age}ms old` +
-        (mtimeInFuture ? ` (mtime is in the FUTURE by ${-age}ms)` : '') +
-        `; waiting ${remaining}ms for ${windowWait} (this guard never deletes state.lock)`
-    )
-    sleepMs(remaining)
-    return
-  }
-  note(
-    `state.lock ${lockPath} is stale (${verdict.reason}) and ${age}ms old, past ${windowPast}; ` +
-      `proceeding without waiting (this guard never deletes state.lock)`
+  // unresolved or unreclaimable: at 3.84.0 nothing but an operator clears
+  // it, and every tool call of the server about to start would time out.
+  fail(
+    6,
+    `state.lock ${lockPath} is ${verdict.status} and the runtime will never reclaim it -- ` +
+      `${verdict.reason}. ${lockRecoveryHint(lockPath)}`
   )
 }
 
@@ -908,7 +1178,7 @@ function verifyUserHz() {
         1,
         `getconf CLK_TCK could not be measured (${detail}) -- refusing rather than trusting ` +
           `the unverified USER_HZ=${USER_HZ} assumption pidStartTimeEpochMs() depends on for its ` +
-          `live/stale/recycled classification`
+          `live-vs-recycled classification`
       )
     }
     raw = result.stdout.trim()
@@ -919,16 +1189,16 @@ function verifyUserHz() {
       1,
       `getconf CLK_TCK returned a non-numeric value '${raw}' -- refusing rather than trusting the ` +
         `unverified USER_HZ=${USER_HZ} assumption pidStartTimeEpochMs() depends on for its ` +
-        `live/stale/recycled classification`
+        `live-vs-recycled classification`
     )
   }
   if (measured !== USER_HZ) {
     fail(
       1,
       `getconf CLK_TCK measured ${measured}, not the assumed USER_HZ=${USER_HZ} this guard's ` +
-        `pidStartTimeEpochMs() (used by classifyRecord() to decide live vs. stale vs. recycled) ` +
-        `depends on -- refusing rather than risk misclassifying a LIVE state.lock owner as stale ` +
-        `and proceeding past it`
+        `pidStartTimeEpochMs() (used by classifyLiveOwner() to decide live vs. recycled) ` +
+        `depends on -- refusing rather than risk misclassifying a LIVE state.lock owner as a ` +
+        `recycled pid`
     )
   }
 }
@@ -955,14 +1225,17 @@ function main() {
       fail(1, errMsg(err))
     }
   }
+  // SMI-7320 D-10: after the probes (so .swarm is known writable, which
+  // consuming the marker needs), before the mutex.
+  checkStore(swarmDir)
 
   cleanupLegacySibling(join(policyDir, 'state.lock.launcher'))
   const mutexPath = join(policyDir, 'state.lock.launcher.db')
   const realLockPath = join(policyDir, 'state.lock')
-  // Resolved before the mutex so a malformed seam value (exit 7) never
-  // reaches the mutex at all.
-  const staleWindowMs = resolveStaleWindowMs()
-  withLauncherMutex(mutexPath, () => checkRealLock(realLockPath, staleWindowMs))
+  // Read before the mutex so a malformed seam value (exit 7) never reaches
+  // the mutex at all.
+  const own = readOwnIdentity()
+  withLauncherMutex(mutexPath, () => checkRealLock(realLockPath, own))
 
   testSeamStderrPad()
   process.exit(0)

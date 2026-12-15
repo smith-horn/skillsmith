@@ -565,6 +565,7 @@ last_call="$(tail -n +"$((last_call_start + 1))" "$DOCKER_LOG")"
 expected_argv="$(printf '%s\n' exec -i -w "$SERVICE_CWD" \
   -e CLAUDE_FLOW_LOG_LEVEL=info -e CLAUDE_FLOW_MEMORY_BACKEND=sqlite \
   -e XDG_CONFIG_HOME=/srv/ruflo/.config \
+  -e TRANSFORMERS_CACHE=/opt/ruflo-seed/node_modules/@huggingface/transformers/.cache \
   "$FAKE_CONTAINER_ID" node "$CLI_PATH" mcp start)"
 # SMI-6744 A1.4: a healthy run must have probed BOTH store files for
 # presence (quad d) and generation (quad c) -- not just memory.db.
@@ -574,7 +575,7 @@ if [ "$rc" -eq 0 ] \
   && grep -qF "serving @claude-flow/cli@$PIN from $EXPECTED_MAIN_CHECKOUT via $CONTAINER_NAME" "$out" \
   && [ "$last_call" = "$expected_argv" ] \
   && grep -q "real-exec-reached" "$out"; then
-  pass healthy "the final docker call's argv is exactly exec -i -w cwd, the three -e in order, container id, node, cli path, mcp start; success line printed, exec reached"
+  pass healthy "the final docker call's argv is exactly exec -i -w cwd, the four -e in order (SMI-7320 D-4 adds TRANSFORMERS_CACHE), container id, node, cli path, mcp start; success line printed, exec reached"
 else
   fail healthy "expected a healthy run with the success line and exactly this final argv (got rc=$rc):
 $expected_argv

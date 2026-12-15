@@ -12,7 +12,14 @@
  * shows versions and names the other fields when only they changed. A path
  * whose package name is on WATCHED_NAMES must be accepted explicitly, by exact
  * path and new version (`@removed` for a removal); unused accept specs also
- * fail.
+ * fail. A name counts as watched after stripping a platform suffix (so the
+ * platform binary of a watched native package is watched), and every package
+ * in the `@ruvector/` scope plus `ruvector-core` is watched. An npm alias is
+ * watched by its real package too: a line counts as watched if its install
+ * path, its lock entry's `name`, or its tarball's package is. Acceptance never
+ * waives registry binding: a watched added/changed line whose `resolved` is
+ * is not the exact registry tarball for its name and version, or has no integrity, fails (SMI-7233); every accepted line
+ * prints its resolved and integrity for the PR body.
  *
  * Usage:
  *   node scripts/ruflo-seed/lock-gate.mjs <before-lock.json> <after-lock.json> \
@@ -40,10 +47,73 @@ export const WATCHED_NAMES = [
 
 const MARK = 'node_modules/'
 
+/** Every watched line's new `resolved` must sit under this registry (SMI-7233). */
+export const REGISTRY_PREFIX = 'https://registry.npmjs.org/'
+
+/** Platform suffix of a native binary package, e.g. `-linux-arm64-gnu`. */
+const PLATFORM_SUFFIX =
+  /-(linux|darwin|win32|freebsd)-(arm64|x64|ia32|arm)(-gnu|-musl|-msvc|-gnueabihf)?$/
+
+/**
+ * Watched = the name (platform suffix stripped) is on WATCHED_NAMES, OR it is
+ * in the `@ruvector/` scope, OR it is `ruvector` or any unscoped `ruvector-*`
+ * package (e.g. `ruvector-core`, `ruvector-onnx-embeddings-wasm`). The platform binary
+ * copy is what actually loads at runtime, so it is watched with its parent.
+ */
+export function isWatched(name) {
+  const base = name.replace(PLATFORM_SUFFIX, '')
+  return (
+    WATCHED_NAMES.includes(name) ||
+    WATCHED_NAMES.includes(base) ||
+    name.startsWith('@ruvector/') ||
+    base === 'ruvector' ||
+    base.startsWith('ruvector-')
+  )
+}
+
+/**
+ * The only tarball URL a watched line may carry: registry + name + '/-/' +
+ * unscoped name + '-' + version + '.tgz' (scoped: @scope/pkg/-/pkg-<v>.tgz).
+ * Host-only checks let another package's tarball or a wrong version through.
+ */
+export function expectedResolved(name, version) {
+  const unscoped = name.slice(name.lastIndexOf('/') + 1)
+  return `${REGISTRY_PREFIX}${name}/-/${unscoped}-${version}.tgz`
+}
+
 /** Package name = text after the LAST `node_modules/` in the install path. */
 export function packageName(path) {
   const i = path.lastIndexOf(MARK)
   return i === -1 ? path : path.slice(i + MARK.length)
+}
+
+/** The package a registry tarball URL names (`.../<name>/-/...`), or null. */
+export function tarballName(resolved) {
+  if (typeof resolved !== 'string' || !resolved.startsWith(REGISTRY_PREFIX)) return null
+  const rest = resolved.slice(REGISTRY_PREFIX.length)
+  const i = rest.indexOf('/-/')
+  return i > 0 ? rest.slice(0, i) : null
+}
+
+/**
+ * An npm alias installs one package under another name: the install path says
+ * `db-adapter`, the lock entry's `name` says `agentdb`, and so does its tarball.
+ * realName is the entry's `name` (npm records it only for an alias), else the
+ * path's. The line is watched if ANY of the path, `name` or tarball names is.
+ */
+export function identities(entries, path) {
+  const names = new Set([packageName(path)])
+  let realName = packageName(path)
+  for (const e of entries) {
+    if (!e) continue
+    if (typeof e.name === 'string' && e.name !== '') {
+      names.add(e.name)
+      realName = e.name
+    }
+    const t = tarballName(e.resolved)
+    if (t) names.add(t)
+  }
+  return { realName, names: [...names] }
 }
 
 /**
@@ -100,17 +170,49 @@ export function compareLocks(beforePackages, afterPackages, acceptSpecs = []) {
     }
   }
   const all = [...added, ...removed, ...changed]
-  const watched = all.filter((l) => WATCHED_NAMES.includes(l.name))
+  for (const l of all) {
+    // The after entry's identity decides the binding; both entries' names decide watching.
+    const id = identities([afterPackages[l.path], beforePackages[l.path]], l.path)
+    const after = identities([afterPackages[l.path]], l.path)
+    l.realName = l.kind === 'removed' ? id.realName : after.realName
+    l.idNames = id.names
+  }
+  const watched = all.filter((l) => l.idNames.some((n) => isWatched(n)))
+  const meta = (k, f) =>
+    afterPackages[k] && afterPackages[k][f] !== undefined ? afterPackages[k][f] : null
+  for (const l of watched) {
+    if (l.kind === 'removed') continue
+    l.resolved = meta(l.path, 'resolved')
+    l.integrity = meta(l.path, 'integrity')
+  }
+  // Registry binding: independent of acceptance. resolved must be the exact
+  // tarball for this name+version and integrity a non-empty string. A watched
+  // install path must also hold the package of its own name: an entry at
+  // node_modules/agentdb whose `name` (and tarball) say lodash is a swapped
+  // package, not an alias, and fails closed.
+  const nonRegistry = watched.filter(
+    (l) =>
+      l.kind !== 'removed' &&
+      !(
+        (!isWatched(packageName(l.path)) || l.realName === packageName(l.path)) &&
+        l.resolved === expectedResolved(l.realName, l.after) &&
+        typeof l.integrity === 'string' &&
+        l.integrity !== ''
+      )
+  )
+  const accepted = []
   const used = new Set()
   const unaccepted = []
   for (const line of watched) {
     const spec = `${line.path}@${line.kind === 'removed' ? 'removed' : line.after}`
-    if (acceptSpecs.includes(spec)) used.add(spec)
-    else unaccepted.push(line)
+    if (acceptSpecs.includes(spec)) {
+      used.add(spec)
+      accepted.push(line)
+    } else unaccepted.push(line)
   }
   // A spec is used only if it matched a watched line exactly.
   const unusedAccepts = acceptSpecs.filter((s) => !used.has(s))
-  return { added, removed, changed, watched, unaccepted, unusedAccepts }
+  return { added, removed, changed, watched, unaccepted, unusedAccepts, nonRegistry, accepted }
 }
 
 function loadPackages(file) {
@@ -165,7 +267,16 @@ export function main(argv, out = console.log, err = console.error) {
   out(`added ${r.added.length}, removed ${r.removed.length}, changed ${r.changed.length}`)
   for (const l of r.unaccepted) out(`UNACCEPTED ${l.kind} ${fmt(l)}`)
   for (const s of r.unusedAccepts) out(`UNUSED-ACCEPT ${s}`)
-  return r.unaccepted.length || r.unusedAccepts.length ? 1 : 0
+  for (const l of r.accepted) {
+    if (l.kind === 'removed') out(`ACCEPTED ${l.path}@removed`)
+    else out(`ACCEPTED ${l.path}@${l.after} resolved=${l.resolved} integrity=${l.integrity}`)
+  }
+  for (const l of r.nonRegistry) {
+    out(
+      `NON-REGISTRY ${l.kind} ${l.path}@${l.after} resolved=${l.resolved} integrity=${l.integrity}`
+    )
+  }
+  return r.unaccepted.length || r.unusedAccepts.length || r.nonRegistry.length ? 1 : 0
 }
 
 // Entry check by realpath, not URL equality: a URL compare fails open (no

@@ -1,0 +1,17 @@
+[
+  {
+    "label": "memory-bridge-status",
+    "method": "tools/call",
+    "params": { "name": "memory_bridge_status", "arguments": {} }
+  },
+  {
+    "label": "hooks-session-start",
+    "method": "tools/call",
+    "params": { "name": "hooks_session-start", "arguments": { "startDaemon": false } }
+  },
+  {
+    "label": "hooks-session-end",
+    "method": "tools/call",
+    "params": { "name": "hooks_session-end", "arguments": { "stopDaemon": false } }
+  }
+]

@@ -46,18 +46,18 @@ describe('Check 79: live repo (presence control)', () => {
   const docPath = join(root, 'docs', 'internal', 'architecture', 'ruflo-tool-classification.md')
   const live = evaluateRufloClassification({ settingsPath, docPath })
 
-  it('array half: core=55 pinned=55 with no findings, always', () => {
-    expect(live.coreCount).toBe(55)
-    expect(live.pinnedCount).toBe(55)
+  it('array half: core=81 pinned=81 with no findings, always', () => {
+    expect(live.coreCount).toBe(81)
+    expect(live.pinnedCount).toBe(81)
     expect(live.findings).toEqual([])
   })
 
   it.skipIf(!existsSync(docPath))(
-    'doc half (only when docs/internal exists; CI has none): doc=55 and rules A-F and F2 are clean',
+    'doc half (only when docs/internal exists; CI has none): doc=81 and rules A-F and F2 are clean',
     () => {
       expect(live.findings).toEqual([])
       expect(live.docChecked).toBe(true)
-      expect(live.docCount).toBe(55)
+      expect(live.docCount).toBe(81)
       expect(live.rows).toBeGreaterThan(0)
     }
   )
@@ -71,14 +71,14 @@ describe('Check 79: base fixture and report denominators', () => {
   it('a correct fixture is clean and counts what it read', () => {
     const r = run(base())
     expect(r.findings).toEqual([])
-    expect([r.coreCount, r.pinnedCount, r.docCount]).toEqual([55, 55, 55])
+    expect([r.coreCount, r.pinnedCount, r.docCount]).toEqual([81, 81, 81])
     expect(r.rows).toBeGreaterThan(5)
   })
 
   it('report lines always print the denominators', () => {
     const [line] = rufloClassificationReportLines(run(base()))
     expect(line.severity).toBe('pass')
-    expect(line.message).toContain('core=55 pinned=55 doc=55')
+    expect(line.message).toContain('core=81 pinned=81 doc=81')
   })
 })
 
@@ -597,12 +597,12 @@ describe('SMI-7184', () => {
     )
   })
 
-  it('SMI-7184 T8 (known negative): the edited real files are clean at 55', () => {
+  it('SMI-7184 T8 (known negative): the edited real files are clean at 81', () => {
     const r = evalReal({})
     applied('T8:none')
     expect(r.findings).toEqual([])
-    expect([r.coreCount, r.pinnedCount]).toEqual([55, 55])
-    if (hasDoc) expect(r.docCount).toBe(55)
+    expect([r.coreCount, r.pinnedCount]).toEqual([81, 81])
+    if (hasDoc) expect(r.docCount).toBe(81)
   })
 })
 
@@ -706,4 +706,53 @@ describe('SMI-7185', () => {
       }
     )
   }
+})
+
+/**
+ * SMI-7320 D-2/D-2c: the 26 denies added with the 3.84.0 bump. Asserts the
+ * property (every name is denied in the enforcement surface, and owned by the
+ * core list rather than Check 75's), not a count the lockstep check already pins.
+ */
+describe('SMI-7320 D-2/D-2c: the 3.84.0 denies', () => {
+  const NEW_DENIES = [
+    'phone_setup',
+    'phone_daemon',
+    'phone_pair',
+    'phone_devices',
+    'phone_revoke',
+    'phone_status',
+    'hooks_fast-apply',
+    'hooks_intelligence_verified-ingest',
+    'memory_list_scopes',
+    'agentdb_episode-delete',
+    'agentdb_episode-get',
+    'agentdb_episode-list',
+    'agentdb_episode-recall',
+    'agentdb_episode-update',
+    'agentdb_hierarchical-get',
+    'agentdb_hierarchical-list',
+    'agentdb_hierarchical-stats',
+    'agentdb_pattern-list',
+    'agentdb_skill-get',
+    'agentdb_skill-list',
+    'managed_agent_control',
+    'managed_agent_interrupt',
+    'managed_agent_learning',
+    'x_federation_invite_revoke',
+    'rure_extract_asar',
+    'hooks_codemod',
+  ].map((n) => `mcp__ruflo__${n}`)
+  const root = join(dirname(fileURLToPath(import.meta.url)), '..', '..')
+  const deny: string[] = JSON.parse(readFileSync(join(root, '.claude', 'settings.json'), 'utf8'))
+    .permissions.deny
+
+  it('names 26 distinct tools', () => {
+    expect(new Set(NEW_DENIES).size).toBe(26)
+  })
+
+  it.each(NEW_DENIES)('%s is denied in settings.json and pinned in the core list', (name) => {
+    expect(deny).toContain(name)
+    expect(CORE).toContain(name)
+    expect(WAVE4).not.toContain(name)
+  })
 })
