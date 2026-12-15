@@ -51,6 +51,7 @@ const CONVERTED: Array<[string, number]> = [
   ['scripts/tests/supabase/private-registry-content-release.structural.test.ts', 0],
   ['scripts/tests/supabase/registry-audit-volume-monitor.structural.test.ts', 2],
   ['scripts/tests/supabase/skills-refresh-metadata-pg-cron.structural.test.ts', 2],
+  ['scripts/tests/supabase/vacuum-overdue-monitor.structural.test.ts', 0],
 ]
 // A real import line (not a comment or a string) of the guard, directly or through its wrappers.
 const GUARD =

@@ -65,6 +65,7 @@ const MEASURED_CRON_FNS = [
   'invoke_scan_coverage_monitor',
   'invoke_sso_domain_reverify',
   'invoke_status_check',
+  'invoke_vacuum_overdue_monitor', // SMI-7348: defined by 20261215000001, not staging-measured
   'invoke_webhook_heartbeat_monitor',
   'purge_departed_team_members_inventory',
   'purge_status_checks',

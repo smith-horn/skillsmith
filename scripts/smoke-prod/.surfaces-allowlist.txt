@@ -176,3 +176,11 @@ supabase/functions/sso-domain-reverify/**
 # audit_logs (registry_audit:volume.checked rows) and the
 # registry_audit_volume_monitor_health table.
 supabase/functions/registry-audit-volume-monitor/**
+
+# SMI-7348: vacuum-overdue-monitor is cron-only (invoked hourly by pg_cron via
+# public.invoke_vacuum_overdue_monitor()). It has an internet-reachable HTTP
+# surface (verify_jwt = false) and gates on isServiceRoleCallerBySecretCompare,
+# so a real smoke check would need the service-role key, which the smoke
+# harness does not hold. Verified instead via audit_logs
+# (db_health:vacuum_overdue.checked rows), per the weekly freshness check.
+supabase/functions/vacuum-overdue-monitor/**
