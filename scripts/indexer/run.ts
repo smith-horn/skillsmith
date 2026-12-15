@@ -144,9 +144,9 @@ async function runDiscoveryBranch(
 
   // SMI-4854 + SMI-4861 Wave 1: Prefetch repo_updated_at + tree_hash maps so
   // Phase 1 can short-circuit the per-skill raw.* fetch when blob SHA +
-  // freshness match. Paginated — an unbounded `.select()` is silently capped
-  // by PostgREST's `max-rows` (1000), which previously starved both maps to
-  // the first ~1000 of the ~8400-row corpus. See prefetch-existing-skills.ts.
+  // freshness match. Keyset-paginated past PostgREST's `max-rows` (1000) cap;
+  // OFFSET paging timed out partway through the table (SMI-7358). See
+  // prefetch-existing-skills.ts.
   const { existingRepoUpdatedAt, treeHashCache, rowsScanned } = await prefetchExistingSkills(
     supabase,
     requestId

@@ -5,9 +5,21 @@
  * SMI-4861: a single unbounded `.select()` is silently capped by PostgREST's
  * `max-rows` (1000). The indexer prefetch feeds two maps from one query — the
  * SMI-4854 `repo_updated_at` skip-gate and the SMI-4861 tree-hash cache — so
- * the cap meant both only ever saw the first 1000 of ~8400 eligible rows,
- * structurally pinning the tree-hash cache hit ratio near ~30% regardless of
- * TTL. This walks the table in `max-rows`-sized pages instead.
+ * this walks the table in `max-rows`-sized pages.
+ *
+ * SMI-7358: pages are fetched by keyset (`repo_url > <last key seen>`), never
+ * by `.range()`. `.range()` becomes SQL `OFFSET`, which re-walks every earlier
+ * row of the index on each page, so page N costs O(N) and the walk hit
+ * PostgREST's 8 s statement timeout around page 45 of a ~556k-row table
+ * (OFFSET 44000 measured at 20.5 s on prod). A keyset page is a bounded index
+ * range scan and costs the same at any depth (measured at 8 ms).
+ *
+ * The walk is deliberately bounded at MAX_PREFETCH_PAGES, about the coverage
+ * the OFFSET walk reached before it timed out. A full walk of the table read
+ * every row but took 412 s and 453 MB RSS (measured read-only against prod,
+ * SMI-7358), and the maps' value is unmeasured: the tree-hash cache path is
+ * flag-gated off. Whether to cover the whole table, or look rows up on
+ * demand instead, is a separate decision tracked on SMI-7359.
  */
 
 import type { SupabaseClient } from '@supabase/supabase-js'
@@ -19,8 +31,8 @@ import {
 
 /** PostgREST `max-rows` cap — also the page size for the paginated walk. */
 export const PREFETCH_PAGE_SIZE = 1000
-/** Safety bound: ~8400 eligible rows today; 1000 pages = 1M-row headroom. */
-const MAX_PREFETCH_PAGES = 1000
+/** Bound on the walk: 45 pages = 45,000 rows (see the module doc). Reaching it is logged. */
+export const MAX_PREFETCH_PAGES = 45
 
 interface SkillPrefetchRow {
   repo_url: string
@@ -41,8 +53,9 @@ export interface PrefetchResult {
 
 /**
  * Load every skill row with a non-null `repo_url`, paging past PostgREST's
- * `max-rows` cap. Ordered by `repo_url` (the upsert conflict key, so unique
- * for non-null rows) to keep `.range()` page boundaries stable.
+ * `max-rows` cap. Ordered by `repo_url`, which is unique (`skills_repo_url_key`),
+ * so `repo_url > lastKey` resumes exactly after the previous page with no row
+ * skipped or repeated.
  *
  * Prefetch failure is non-fatal: a partial result just means fewer skip-gate
  * and cache hits this run — correctness is preserved by the downstream fetch.
@@ -54,15 +67,18 @@ export async function prefetchExistingSkills(
   const existingRepoUpdatedAt = new Map<string, string | null>()
   const treeHashCache: TreeHashCache = new Map<string, TreeHashCacheEntry>()
   let rowsScanned = 0
+  let lastKey: string | null = null
+  let complete = false
 
   for (let page = 0; page < MAX_PREFETCH_PAGES; page++) {
-    const from = page * PREFETCH_PAGE_SIZE
-    const { data, error } = await supabase
+    let query = supabase
       .from('skills')
       .select('repo_url, repo_updated_at, skill_path, tree_hash, last_tree_hash_check')
       .not('repo_url', 'is', null)
+    if (lastKey !== null) query = query.gt('repo_url', lastKey)
+    const { data, error } = await query
       .order('repo_url', { ascending: true })
-      .range(from, from + PREFETCH_PAGE_SIZE - 1)
+      .limit(PREFETCH_PAGE_SIZE)
 
     if (error) {
       console.error(
@@ -71,9 +87,10 @@ export async function prefetchExistingSkills(
           error: error.message,
           request_id: requestId,
           page,
+          rows_scanned: rowsScanned,
         })
       )
-      break
+      return { existingRepoUpdatedAt, treeHashCache, rowsScanned }
     }
 
     const rows = (data ?? []) as SkillPrefetchRow[]
@@ -92,7 +109,23 @@ export async function prefetchExistingSkills(
       }
     }
     rowsScanned += rows.length
-    if (rows.length < PREFETCH_PAGE_SIZE) break
+    if (rows.length < PREFETCH_PAGE_SIZE) {
+      complete = true
+      break
+    }
+    lastKey = rows[rows.length - 1].repo_url
+  }
+
+  if (!complete) {
+    // Expected while the table exceeds the bound; informational, not an error.
+    console.log(
+      JSON.stringify({
+        event: 'repo_updated_at_prefetch_bounded',
+        request_id: requestId,
+        max_pages: MAX_PREFETCH_PAGES,
+        rows_scanned: rowsScanned,
+      })
+    )
   }
 
   return { existingRepoUpdatedAt, treeHashCache, rowsScanned }
