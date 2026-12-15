@@ -14,7 +14,10 @@ import { compareLocks, WATCHED_NAMES, isWatched } from '../ruflo-seed/lock-gate.
 
 const GATE = path.resolve(__dirname, '../ruflo-seed/lock-gate.mjs')
 
-type Pk = Record<string, { version: string; integrity?: string | null; resolved?: string | null }>
+type Pk = Record<
+  string,
+  { version: string; integrity?: string | null; resolved?: string | null; name?: string }
+>
 const REG = 'https://registry.npmjs.org/'
 // An entry without an explicit resolved / integrity gets the exact registry
 // tarball URL for its name+version and a stub integrity, so registry binding
@@ -285,6 +288,51 @@ describe('lock-gate', () => {
       expect(r.code).toBe(0)
       expect(r.out).not.toContain('NON-REGISTRY')
       expect(r.out).toContain(`ACCEPTED ${p}@3.10.2 resolved=${resolved} integrity=sha512-OK`)
+    })
+
+    // npm aliases: the install path names one package, the lock entry's `name` and the
+    // tarball name the real one. The real one decides watching and binding.
+    it('an alias of agentdb is watched under its install path, and binds as agentdb', () => {
+      const a = 'node_modules/db-adapter'
+      const real = `${REG}agentdb/-/agentdb-3.10.2.tgz`
+      const after = lock(bump({ [a]: { version: '3.10.2', name: 'agentdb', resolved: real } }))
+      const r = run(lock(base), after)
+      expect(r.code).toBe(1)
+      expect(r.out).toContain(`UNACCEPTED added ${a} - -> 3.10.2`)
+      const ok = run(lock(base), after, [`${a}@3.10.2`])
+      expect(ok.code).toBe(0)
+      expect(ok.out).not.toContain('NON-REGISTRY')
+    })
+
+    it('a line naming agentdb only through its tarball is watched, and fails the binding', () => {
+      const a = 'node_modules/db-adapter'
+      const real = `${REG}agentdb/-/agentdb-3.10.2.tgz`
+      const after = lock(bump({ [a]: { version: '3.10.2', resolved: real } }))
+      const r = run(lock(base), after, [`${a}@3.10.2`])
+      // The accept was used, so the line was watched and the exit 1 is the binding alone.
+      expect(r.out).not.toContain('UNUSED-ACCEPT')
+      expect(r.code).toBe(1)
+      expect(r.out).toContain(`NON-REGISTRY added ${a}@3.10.2`)
+    })
+
+    it('a scoped alias of @ruvector/core is watched', () => {
+      const a = 'node_modules/vec-core'
+      const real = `${REG}@ruvector/core/-/core-0.1.30.tgz`
+      const after = lock(
+        bump({ [a]: { version: '0.1.30', name: '@ruvector/core', resolved: real } })
+      )
+      const r = run(lock(base), after)
+      expect(r.code).toBe(1)
+      expect(r.out).toContain(`UNACCEPTED added ${a} - -> 0.1.30`)
+    })
+
+    it('an alias of an unwatched package stays unwatched (no over-match)', () => {
+      const a = 'node_modules/react-is-18'
+      const real = `${REG}react-is/-/react-is-18.3.1.tgz`
+      const after = lock(bump({ [a]: { version: '18.3.1', name: 'react-is', resolved: real } }))
+      const r = run(lock(base), after)
+      expect(r.code).toBe(0)
+      expect(r.out).not.toContain('UNACCEPTED')
     })
 
     it('a non-registry resolved on an UNWATCHED line does not trip the binding', () => {

@@ -14,7 +14,9 @@
  * path and new version (`@removed` for a removal); unused accept specs also
  * fail. A name counts as watched after stripping a platform suffix (so the
  * platform binary of a watched native package is watched), and every package
- * in the `@ruvector/` scope plus `ruvector-core` is watched. Acceptance never
+ * in the `@ruvector/` scope plus `ruvector-core` is watched. An npm alias is
+ * watched by its real package too: a line counts as watched if its install
+ * path, its lock entry's `name`, or its tarball's package is. Acceptance never
  * waives registry binding: a watched added/changed line whose `resolved` is
  * is not the exact registry tarball for its name and version, or has no integrity, fails (SMI-7233); every accepted line
  * prints its resolved and integrity for the PR body.
@@ -85,6 +87,35 @@ export function packageName(path) {
   return i === -1 ? path : path.slice(i + MARK.length)
 }
 
+/** The package a registry tarball URL names (`.../<name>/-/...`), or null. */
+export function tarballName(resolved) {
+  if (typeof resolved !== 'string' || !resolved.startsWith(REGISTRY_PREFIX)) return null
+  const rest = resolved.slice(REGISTRY_PREFIX.length)
+  const i = rest.indexOf('/-/')
+  return i > 0 ? rest.slice(0, i) : null
+}
+
+/**
+ * An npm alias installs one package under another name: the install path says
+ * `db-adapter`, the lock entry's `name` says `agentdb`, and so does its tarball.
+ * realName is the entry's `name` (npm records it only for an alias), else the
+ * path's. The line is watched if ANY of the path, `name` or tarball names is.
+ */
+export function identities(entries, path) {
+  const names = new Set([packageName(path)])
+  let realName = packageName(path)
+  for (const e of entries) {
+    if (!e) continue
+    if (typeof e.name === 'string' && e.name !== '') {
+      names.add(e.name)
+      realName = e.name
+    }
+    const t = tarballName(e.resolved)
+    if (t) names.add(t)
+  }
+  return { realName, names: [...names] }
+}
+
 /**
  * Pure comparison. Returns { added, removed, changed, watched, unaccepted,
  * unusedAccepts }. Each line: { kind, path, name, before, after, detail }
@@ -139,7 +170,14 @@ export function compareLocks(beforePackages, afterPackages, acceptSpecs = []) {
     }
   }
   const all = [...added, ...removed, ...changed]
-  const watched = all.filter((l) => isWatched(l.name))
+  for (const l of all) {
+    // The after entry's identity decides the binding; both entries' names decide watching.
+    const id = identities([afterPackages[l.path], beforePackages[l.path]], l.path)
+    const after = identities([afterPackages[l.path]], l.path)
+    l.realName = l.kind === 'removed' ? id.realName : after.realName
+    l.idNames = id.names
+  }
+  const watched = all.filter((l) => l.idNames.some((n) => isWatched(n)))
   const meta = (k, f) =>
     afterPackages[k] && afterPackages[k][f] !== undefined ? afterPackages[k][f] : null
   for (const l of watched) {
@@ -153,7 +191,7 @@ export function compareLocks(beforePackages, afterPackages, acceptSpecs = []) {
     (l) =>
       l.kind !== 'removed' &&
       !(
-        l.resolved === expectedResolved(l.name, l.after) &&
+        l.resolved === expectedResolved(l.realName, l.after) &&
         typeof l.integrity === 'string' &&
         l.integrity !== ''
       )

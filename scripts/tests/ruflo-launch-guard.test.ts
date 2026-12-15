@@ -62,6 +62,7 @@ import {
   readFileSync,
   readlinkSync,
   rmSync,
+  symlinkSync,
   utimesSync,
   writeFileSync,
 } from 'node:fs'
@@ -1460,6 +1461,33 @@ describe('ruflo-launch-guard.mjs (ADR-170 §§ 4, 7)', () => {
       expect(existsSync(markerPathOf(cwd))).toBe(true)
     }
   )
+
+  // A symlink at the store path is refused as unreadable, whatever it points at: a redb
+  // referent, an RVF one, or nothing (dangling, with a marker present -- never "absent").
+  for (const [name, referent] of [
+    ['a symlink to a redb file', REDB_HEAD],
+    ['a symlink to an RVF file', Buffer.from('SFVR0000', 'latin1')],
+    ['a dangling symlink, marker present', null],
+  ] as const) {
+    it.skipIf(!canRun)(
+      `store: ${name} refuses with exit 8 as unreadable; link and referent untouched (${skipReason})`,
+      async () => {
+        const cwd = scratchCwd()
+        const ref = join(cwd, 'elsewhere.ruvector')
+        if (referent) writeFileSync(ref, referent)
+        rmSync(storePathOf(cwd))
+        symlinkSync(ref, storePathOf(cwd))
+        writeFileSync(markerPathOf(cwd), '')
+        const r = await runGuard(cwd, makeCliPath(cwd))
+        expect(r.status, `output: ${r.output}`).toBe(8)
+        expect(r.output).toContain('is unreadable')
+        expect(r.output).not.toContain('creation marker present')
+        expect(readlinkSync(storePathOf(cwd))).toBe(ref)
+        if (referent) expect(readFileSync(ref).equals(referent)).toBe(true)
+        else expect(existsSync(ref)).toBe(false)
+      }
+    )
+  }
 
   it.skipIf(!canRun)(
     `store: an absent store with a marker proceeds; the guard never consumes the marker or creates the store (${skipReason})`,

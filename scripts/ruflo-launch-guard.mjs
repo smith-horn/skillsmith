@@ -114,7 +114,12 @@
  * container (UTS, PID namespace, kernel) the server is exec'd into next, so
  * os.hostname(), process.platform, /proc/self/ns/pid and the boot id read
  * here are the values the server will read. It never waits a window, and
- * it never writes, renames or removes state.lock or state.lock.reclaim:
+ * it never writes, renames or removes state.lock or state.lock.reclaim.
+ * Its verdict is a snapshot: it can't hold the runtime's lock, so a live
+ * server may take state.lock after a PROCEED. The new server then meets
+ * ordinary contention, which the runtime resolves itself (it waits, or times
+ * out with the bare retryable message). What the guard rules out is a start
+ * on a lock that, as read, the runtime could never reclaim:
  *
  *   state.lock.reclaim present ->
  *     its owner identified and alive (a live server mid-reclaim) -> exit 5;
@@ -448,8 +453,15 @@ function checkStore(swarmDir) {
   const target = join(swarmDir, STORE_FILE)
   let head
   try {
-    const fd = openSync(target, 'r')
+    // O_NOFOLLOW: a symlink at the store path (live or dangling) is ELOOP, refused as
+    // unreadable below -- never read through, and never mistaken for an absent store.
+    const fd = openSync(target, FS.O_RDONLY | FS.O_NOFOLLOW)
     try {
+      if (!fstatSync(fd).isFile()) {
+        const e = new Error('not a regular file')
+        e.code = 'ENOTREG'
+        throw e
+      }
       const buf = Buffer.alloc(16)
       const n = readSync(fd, buf, 0, 16, 0)
       head = buf.subarray(0, n)
