@@ -453,15 +453,17 @@ const STORE_MARKER_HINT = `/srv/ruflo/.swarm/${STORE_MARKER}`
  */
 function checkStore(swarmDir) {
   const target = join(swarmDir, STORE_FILE)
+  // O_NOFOLLOW: a symlink at the store path (live or dangling) is ELOOP, refused as
+  // unreadable below -- never read through, and never mistaken for an absent store.
+  // O_NONBLOCK: a FIFO opens at once (rather than waiting for a writer) and fails
+  // the regular-file check. Without O_NOFOLLOW there is no symlink check, so refuse.
+  // Both are defined on Linux, so this refusal has no test there.
+  if (FS.O_NOFOLLOW === undefined || FS.O_NONBLOCK === undefined) {
+    fail(8, `vector store ${target}: this platform lacks O_NOFOLLOW/O_NONBLOCK`)
+    return
+  }
   let head
   try {
-    // O_NOFOLLOW: a symlink at the store path (live or dangling) is ELOOP, refused as
-    // unreadable below -- never read through, and never mistaken for an absent store.
-    // O_NONBLOCK: a FIFO opens at once (rather than waiting for a writer) and fails
-    // the regular-file check. Without O_NOFOLLOW there is no symlink check, so refuse.
-    if (FS.O_NOFOLLOW === undefined || FS.O_NONBLOCK === undefined) {
-      fail(8, `vector store ${target}: this platform lacks O_NOFOLLOW/O_NONBLOCK`)
-    }
     const fd = openSync(target, FS.O_RDONLY | FS.O_NOFOLLOW | FS.O_NONBLOCK)
     try {
       if (!fstatSync(fd).isFile()) {
