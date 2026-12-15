@@ -4,8 +4,11 @@
 // Spawns the served ruflo MCP server over stdio through
 // scripts/mcp-ruflo-launcher.sh (never any other path, so the launcher's own
 // acceptance checks run first and its stderr is available as a `reason`),
-// calls `memory_bridge_status`, pipes the payload through `bridgeVerdict()`
-// (scripts/lib/ruflo-bridge-verdict.mjs), and persists the returned verdict
+// calls `memory_bridge_status` and then `embeddings_generate` on a fixed text in
+// the same session, judges both with `embeddingVerdict()`
+// (scripts/lib/ruflo-embedding-fingerprint.mjs: the label via `bridgeVerdict()`,
+// then the vector against a committed reference -- SMI-7349, because a fallback
+// embedder can answer under an `onnx` label), and persists the returned verdict
 // and reason atomically to `~/.skillsmith/ruflo-bridge.state`.
 //
 // Invoked from `.husky/post-merge`, OUTSIDE its lockfile conditional (D1.1),
@@ -34,13 +37,21 @@
 //
 // Spec: docs/internal/implementation/smi-6744-bridge-verdict-consumer.md.
 
-import { execFileSync, spawn } from 'node:child_process'
+import { execFileSync } from 'node:child_process'
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import { isMainModule } from './lib/is-main-module.mjs'
-import { bridgeVerdict, DERIVED_FROM } from './lib/ruflo-bridge-verdict.mjs'
+import { DERIVED_FROM } from './lib/ruflo-bridge-verdict.mjs'
+import {
+  embeddingVerdict,
+  FINGERPRINT_FILE,
+  loadFingerprint,
+  readManifestedPin,
+} from './lib/ruflo-embedding-fingerprint.mjs'
+import { createBudget, NOMINAL, processStartMs } from './ruflo-bridge-probe.budget.mjs'
+import { callMemoryBridgeStatus } from './ruflo-bridge-probe.client.mjs'
 import { checkIndependentIdentity } from './ruflo-bridge-probe.identity.mjs'
 import {
   acquireBridgeLock,
@@ -113,21 +124,14 @@ export function extractLearningCounters(payload) {
   }
 }
 
-// ---- Deadlines, and why these numbers ------------------------------------
+// ---- Deadlines ------------------------------------------------------------
 // The invariant is that this writer never terminates without having written
 // something. The hook SIGTERMs at 60 s and SIGKILLs at 65 s, and SIGKILL
-// cannot write — so every internal deadline plus classification plus the
-// write must finish inside 60 s with margin. An earlier revision spent
-// 55 s + 10 s on the two status calls alone, which exceeded the SIGTERM
-// before classification began: the code gate found it as its second blocker.
-//
-// Budget: 30 s first call + 8 s second call + ~10 s for D4's own docker
-// probes (several 5 s ceilings, not all on the same path) = ~48 s, leaving
-// ~12 s for classification and the atomic write. The relationship that must
-// hold is FIRST + SECOND + D4 + write < SIGTERM < SIGKILL < stale-lock
-// threshold; changing any one of them requires re-checking the chain.
-const FIRST_CALL_MS = 30_000
-const SECOND_CALL_MS = 8_000
+// cannot write. SMI-7349 (plan R-2) replaced fixed per-call deadlines with one
+// budget from process start (./ruflo-bridge-probe.budget.mjs): every wait is
+// min(nominal, time left), so a long lock wait or a slow D4 shortens what
+// follows instead of pushing the write past the SIGTERM. The old comment here
+// put D4 at "~10 s"; its docker calls run in sequence and could reach 40 s.
 
 // ---- Host-resolved key (D3) -----------------------------------------------
 // Identical derivation to retrieval-autoheal.sh's MAIN_REPO resolution: the
@@ -154,119 +158,7 @@ export function resolveHostKey() {
   }
 }
 
-// ---- Minimal stdio JSON-RPC client (modeled on scripts/ruflo-acceptance/mcp-probe.mjs) ----
-function callMemoryBridgeStatus(timeoutMs) {
-  return new Promise((resolve) => {
-    const child = spawn(LAUNCHER, [], { stdio: ['pipe', 'pipe', 'pipe'] })
-    let buf = ''
-    let stderr = ''
-    const replies = new Map()
-    child.stdout.on('data', (d) => {
-      buf += d.toString('utf8')
-      let nl
-      while ((nl = buf.indexOf('\n')) >= 0) {
-        const line = buf.slice(0, nl)
-        buf = buf.slice(nl + 1)
-        if (!line.trim()) continue
-        try {
-          const msg = JSON.parse(line)
-          if (msg.id != null) replies.set(msg.id, msg)
-        } catch {
-          // a non-JSON stdout line is not a reply
-        }
-      }
-    })
-    child.stderr.on('data', (d) => {
-      stderr += d.toString('utf8')
-    })
-    let closed = null
-    child.on('close', (code, signal) => {
-      closed = { code, signal }
-    })
-    child.on('error', (e) => {
-      closed = { code: null, signal: null, spawnError: e.message }
-    })
-
-    const send = (o) => {
-      try {
-        child.stdin.write(`${JSON.stringify(o)}\n`)
-      } catch {
-        // the child may already be gone
-      }
-    }
-    const firstLauncherLine = () => {
-      const line = stderr.split('\n').find((l) => l.startsWith('[ruflo]'))
-      return line ?? (stderr.trim().split('\n')[0] || 'no stderr from the launcher')
-    }
-
-    const waitFor = (id, onDone) => {
-      const t0 = Date.now()
-      const iv = setInterval(() => {
-        if (replies.has(id)) {
-          clearInterval(iv)
-          onDone({ ok: true, message: replies.get(id) })
-        } else if (closed) {
-          clearInterval(iv)
-          onDone({ ok: false, reason: firstLauncherLine() })
-        } else if (Date.now() - t0 > timeoutMs) {
-          clearInterval(iv)
-          try {
-            child.kill('SIGTERM')
-          } catch {
-            // best-effort
-          }
-          onDone({ ok: false, reason: `timeout waiting for the server after ${timeoutMs}ms` })
-        }
-      }, 25)
-    }
-
-    send({
-      jsonrpc: '2.0',
-      id: 1,
-      method: 'initialize',
-      params: {
-        protocolVersion: '2024-11-05',
-        capabilities: {},
-        clientInfo: { name: 'ruflo-bridge-probe', version: '1' },
-      },
-    })
-    waitFor(1, (initResult) => {
-      if (!initResult.ok) return resolve(initResult)
-      send({ jsonrpc: '2.0', method: 'notifications/initialized', params: {} })
-      send({
-        jsonrpc: '2.0',
-        id: 2,
-        method: 'tools/call',
-        params: { name: 'memory_bridge_status', arguments: {} },
-      })
-      waitFor(2, (statusResult) => {
-        try {
-          child.stdin.end()
-        } catch {
-          // already gone
-        }
-        setTimeout(() => {
-          try {
-            child.kill('SIGTERM')
-          } catch {
-            // already gone
-          }
-        }, 500)
-        if (!statusResult.ok) return resolve(statusResult)
-        const msg = statusResult.message
-        if (msg.error) {
-          return resolve({ ok: false, reason: `JSON-RPC error: ${JSON.stringify(msg.error)}` })
-        }
-        try {
-          const parsed = JSON.parse(msg.result.content[0].text)
-          resolve({ ok: true, payload: parsed })
-        } catch (e) {
-          resolve({ ok: false, reason: `unparseable tool result: ${e.message}` })
-        }
-      })
-    })
-  })
-}
+// ---- Stdio JSON-RPC client: ./ruflo-bridge-probe.client.mjs (SMI-7349 split) ----
 
 // ---- D4: independent identity + write-free freshness fallback -------------
 //
@@ -281,6 +173,7 @@ async function main() {
     return 0
   }
 
+  const budget = createBudget(processStartMs())
   const key = resolveHostKey()
   const logLines = []
   const log = (line) => logLines.push(`${new Date().toISOString()} ${line}`)
@@ -299,8 +192,12 @@ async function main() {
       return 0
     }
 
-    log('probing memory_bridge_status via the launcher')
-    const first = await callMemoryBridgeStatus(FIRST_CALL_MS)
+    log('probing memory_bridge_status and embeddings_generate via the launcher')
+    const firstMs = budget.slice(NOMINAL.firstCall)
+    const first =
+      firstMs > 0
+        ? await callMemoryBridgeStatus(LAUNCHER, firstMs, () => budget.slice(NOMINAL.generate))
+        : { ok: false, reason: 'probe deadline reached before the server was asked (lock wait)' }
     let entry
     let exitCode = 0
 
@@ -333,13 +230,33 @@ async function main() {
       } catch {
         // side-file write is diagnostic only — never block on it
       }
-      const verdict = bridgeVerdict(first.payload)
+      // SMI-7349: the label verdict, then the vector against the committed reference.
+      const generate = first.generate
+      if (generate && !generate.ok) log(`fingerprint call failed: ${generate.reason}`)
+      const verdict = embeddingVerdict({
+        status: first.payload,
+        reply: generate?.ok ? generate.reply : null,
+        fingerprint: loadFingerprint(FINGERPRINT_FILE),
+        pin: readManifestedPin(join(HERE, '..')),
+      })
+      log(
+        verdict.vector
+          ? `fingerprint: ${verdict.vector.verdict} maxAbsDiff=${verdict.vector.maxAbsDiff ?? 'n/a'} -- ${verdict.vector.reason}`
+          : `fingerprint: not compared (label verdict ${verdict.verdict})`
+      )
       const { patternsLearned, trajectoriesRecorded } = extractLearningCounters(first.payload)
 
       let finalVerdict = verdict.verdict
-      let finalReason = verdict.reason
+      let finalReason =
+        verdict.verdict === 'vector-invalid' && generate && !generate.ok
+          ? `${verdict.reason}: ${generate.reason}`
+          : verdict.reason
       if (finalVerdict === 'healthy' || finalVerdict === 'degraded') {
-        const second = await callMemoryBridgeStatus(SECOND_CALL_MS)
+        const secondMs = budget.slice(NOMINAL.secondCall)
+        const second =
+          secondMs > 0
+            ? await callMemoryBridgeStatus(LAUNCHER, secondMs)
+            : { ok: false, reason: 'probe deadline reached' }
         const secondTotal = second.ok ? second.payload?.agentdb?.totalEntries : undefined
         const d4 = checkIndependentIdentity(first.payload, secondTotal, log, {
           execFileSync,
@@ -347,6 +264,7 @@ async function main() {
           CONTAINER_NAME,
           AGENTDB_DB_PATH,
           AUTHORITY_FILE,
+          budget: budget.child(NOMINAL.d4),
         })
         // Three outcomes, never two. 'contradicted' is an active problem and
         // reads as degraded; 'inconclusive' is the could-not-ask case and gets

@@ -1217,7 +1217,9 @@ describe("the writer's orchestration: lock before probe, held through the write"
       src.findIndex((l) => !l.trim().startsWith('//') && l.includes(needle))
 
     const acquireIdx = idxOf('acquireBridgeLock(')
-    const probeIdx = idxOf('callMemoryBridgeStatus(FIRST_CALL_MS)')
+    // SMI-7349: the first status call now takes the launcher and a budgeted
+    // timeout (firstMs) and carries the fingerprint call in the same session.
+    const probeIdx = idxOf('callMemoryBridgeStatus(LAUNCHER, firstMs')
     const writeIdx = idxOf('writeEntryIfOwned(')
     const releaseIdx = idxOf('releaseBridgeLock(')
 

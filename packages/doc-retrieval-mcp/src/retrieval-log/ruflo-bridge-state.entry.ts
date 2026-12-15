@@ -43,6 +43,13 @@ export const KNOWN_VERDICTS = [
   // the authority file) differs from the detector's 'malformed' (re-run the
   // detector against the payload).
   'unverified',
+  // SMI-7349, written by the probe from embeddingVerdict()
+  // (scripts/lib/ruflo-embedding-fingerprint.mjs): the label said onnx but the
+  // vector for the fingerprint text is not the model's; the committed reference
+  // does not match the ruflo pin; or no usable vector came back. None is healthy.
+  'degraded-embeddings',
+  'reference-stale',
+  'vector-invalid',
   'not-evaluated',
   'malformed',
   'unrecognized',

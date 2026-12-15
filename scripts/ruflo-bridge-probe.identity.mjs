@@ -38,8 +38,20 @@
 // cannot run is not the same as a check that found a problem, and promoting
 // "inconclusive" to "wrong" would make this a second point of failure for
 // the thing it exists to make more trustworthy.
+import { D4_EXEC_MS } from './ruflo-bridge-probe.budget.mjs'
+
 export function checkIndependentIdentity(firstPayload, secondTotalEntries, log, deps) {
   const { execFileSync, readFileSync, CONTAINER_NAME, AGENTDB_DB_PATH, AUTHORITY_FILE } = deps
+  // SMI-7349 (plan R-2): every docker exec takes min(5 s, what is left of D4's budget).
+  // With nothing left it throws, and the catch below reports `inconclusive` -- a written
+  // verdict -- instead of the hook's SIGKILL ending the probe before it can write.
+  // No budget (a caller that predates it) keeps the old fixed 5 s.
+  const execOpts = () => {
+    if (!deps.budget) return { encoding: 'utf8', timeout: D4_EXEC_MS }
+    const timeout = deps.budget.slice(D4_EXEC_MS)
+    if (timeout <= 0) throw new Error('D4 deadline reached before the check finished')
+    return { encoding: 'utf8', timeout }
+  }
   try {
     const authorityRaw = readFileSync(AUTHORITY_FILE, 'utf8')
     const authority = JSON.parse(authorityRaw)
@@ -85,7 +97,7 @@ export function checkIndependentIdentity(firstPayload, secondTotalEntries, log, 
           'for f in "$p"/fd/*; do tgt=$(readlink "$f" 2>/dev/null); ' +
           'case "$tgt" in *agentdb-memory.db) echo "$pid $tgt";; esac; done;; esac; done',
       ],
-      { encoding: 'utf8', timeout: 5000 }
+      execOpts()
     )
     const holders = holderScan
       .split('\n')
@@ -123,12 +135,12 @@ export function checkIndependentIdentity(firstPayload, secondTotalEntries, log, 
     const statOpen = execFileSync(
       'docker',
       ['exec', CONTAINER_NAME, 'stat', '-c', '%d:%i', openAgentDb],
-      { encoding: 'utf8', timeout: 5000 }
+      execOpts()
     ).trim()
     const statExpected = execFileSync(
       'docker',
       ['exec', CONTAINER_NAME, 'stat', '-c', '%d:%i', AGENTDB_DB_PATH],
-      { encoding: 'utf8', timeout: 5000 }
+      execOpts()
     ).trim()
     if (statOpen !== statExpected) {
       return {
@@ -149,16 +161,17 @@ export function checkIndependentIdentity(firstPayload, secondTotalEntries, log, 
           '-c',
           `for f in /proc/${hp}/fd/*; do tgt=$(readlink "$f" 2>/dev/null); case "$tgt" in *agentdb-memory.db) echo "$tgt";; esac; done`,
         ],
-        { encoding: 'utf8', timeout: 5000 }
+        execOpts()
       )
       for (const tgt of hTargets
         .split('\n')
         .map((x) => x.trim())
         .filter(Boolean)) {
-        const s = execFileSync('docker', ['exec', CONTAINER_NAME, 'stat', '-c', '%d:%i', tgt], {
-          encoding: 'utf8',
-          timeout: 5000,
-        }).trim()
+        const s = execFileSync(
+          'docker',
+          ['exec', CONTAINER_NAME, 'stat', '-c', '%d:%i', tgt],
+          execOpts()
+        ).trim()
         if (s !== statExpected) {
           return {
             status: 'contradicted',
@@ -176,7 +189,7 @@ export function checkIndependentIdentity(firstPayload, secondTotalEntries, log, 
         '-e',
         `const D=require('/opt/ruflo-seed/node_modules/better-sqlite3/lib/index.js');const db=new D(${JSON.stringify(openAgentDb)},{readonly:true});const r=db.prepare('SELECT id FROM store_generation').get();process.stdout.write(r?r.id:'')`,
       ],
-      { encoding: 'utf8', timeout: 5000 }
+      execOpts()
     ).trim()
     if (genRaw && genRaw !== expectedGeneration) {
       return {
