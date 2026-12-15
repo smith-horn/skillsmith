@@ -326,6 +326,46 @@ describe('lock-gate', () => {
       expect(r.out).toContain(`UNACCEPTED added ${a} - -> 0.1.30`)
     })
 
+    it('a watched path holding another package fails closed, even accepted with its exact tarball', () => {
+      const lodash = `${REG}lodash/-/lodash-4.17.21.tgz`
+      const after = lock(bump({ [p]: { version: '4.17.21', name: 'lodash', resolved: lodash } }))
+      const r = run(lock(base), after, [`${p}@4.17.21`])
+      expect(r.out).not.toContain('UNUSED-ACCEPT')
+      expect(r.code).toBe(1)
+      expect(r.out).toContain(`NON-REGISTRY changed ${p}@4.17.21`)
+    })
+
+    it('an accepted scoped alias binds to its exact scoped tarball', () => {
+      const a = 'node_modules/vec-core'
+      const real = `${REG}@ruvector/core/-/core-0.1.30.tgz`
+      const after = lock(
+        bump({ [a]: { version: '0.1.30', name: '@ruvector/core', resolved: real } })
+      )
+      const ok = run(lock(base), after, [`${a}@0.1.30`])
+      expect(ok.code).toBe(0)
+      expect(ok.out).not.toContain('NON-REGISTRY')
+      const wrong = `${REG}@ruvector/core/-/other-0.1.30.tgz`
+      const bad = lock(
+        bump({ [a]: { version: '0.1.30', name: '@ruvector/core', resolved: wrong } })
+      )
+      expect(run(lock(base), bad, [`${a}@0.1.30`]).out).toContain('NON-REGISTRY')
+    })
+
+    it('a changed alias line is watched and must be accepted', () => {
+      const a = 'node_modules/db-adapter'
+      const at = (v: string) => `${REG}agentdb/-/agentdb-${v}.tgz`
+      const before = lock(
+        bump({ [a]: { version: '3.10.1', name: 'agentdb', resolved: at('3.10.1') } })
+      )
+      const after = lock(
+        bump({ [a]: { version: '3.10.2', name: 'agentdb', resolved: at('3.10.2') } })
+      )
+      const r = run(before, after)
+      expect(r.code).toBe(1)
+      expect(r.out).toContain(`UNACCEPTED changed ${a} 3.10.1 -> 3.10.2`)
+      expect(run(before, after, [`${a}@3.10.2`]).code).toBe(0)
+    })
+
     it('an alias of an unwatched package stays unwatched (no over-match)', () => {
       const a = 'node_modules/react-is-18'
       const real = `${REG}react-is/-/react-is-18.3.1.tgz`

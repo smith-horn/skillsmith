@@ -444,7 +444,9 @@ const STORE_MARKER_HINT = `/srv/ruflo/.swarm/${STORE_MARKER}`
 /**
  * SMI-7320 D-10 (exit 8). Reads only: the vector store and the creation
  * marker. Present: proceed only on `redb` magic, marker or not. Absent:
- * proceed only while the marker exists as a regular file. The guard never
+ * proceed only while the marker exists as a regular file. A symlink (live or
+ * dangling), FIFO, directory or other non-regular file at the store path is
+ * refused as unreadable, never treated as absent. The guard never
  * consumes the marker, so a refusal later in this guard (mutex, state.lock)
  * or a failed launch never spends it (SMI-7320 review); the operator removes
  * it after the supervised start is verified.
@@ -455,7 +457,12 @@ function checkStore(swarmDir) {
   try {
     // O_NOFOLLOW: a symlink at the store path (live or dangling) is ELOOP, refused as
     // unreadable below -- never read through, and never mistaken for an absent store.
-    const fd = openSync(target, FS.O_RDONLY | FS.O_NOFOLLOW)
+    // O_NONBLOCK: a FIFO opens at once (rather than waiting for a writer) and fails
+    // the regular-file check. Without O_NOFOLLOW there is no symlink check, so refuse.
+    if (FS.O_NOFOLLOW === undefined || FS.O_NONBLOCK === undefined) {
+      fail(8, `vector store ${target}: this platform lacks O_NOFOLLOW/O_NONBLOCK`)
+    }
+    const fd = openSync(target, FS.O_RDONLY | FS.O_NOFOLLOW | FS.O_NONBLOCK)
     try {
       if (!fstatSync(fd).isFile()) {
         const e = new Error('not a regular file')

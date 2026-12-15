@@ -1490,6 +1490,20 @@ describe('ruflo-launch-guard.mjs (ADR-170 §§ 4, 7)', () => {
   }
 
   it.skipIf(!canRun)(
+    `store: a FIFO at the store path refuses with exit 8 as unreadable, without blocking (${skipReason})`,
+    async () => {
+      const cwd = scratchCwd()
+      rmSync(storePathOf(cwd))
+      const mk = spawnSync('mkfifo', [storePathOf(cwd)])
+      expect(mk.status, `mkfifo: ${mk.stderr}`).toBe(0)
+      const r = await runGuard(cwd, makeCliPath(cwd))
+      expect(r.status, `output: ${r.output}`).toBe(8)
+      expect(r.output).toContain('is unreadable')
+      expect(r.output).toContain('not a regular file')
+    }
+  )
+
+  it.skipIf(!canRun)(
     `store: an absent store with a marker proceeds; the guard never consumes the marker or creates the store (${skipReason})`,
     async () => {
       const cwd = scratchCwd()

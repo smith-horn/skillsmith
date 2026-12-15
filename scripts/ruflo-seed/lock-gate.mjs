@@ -186,11 +186,15 @@ export function compareLocks(beforePackages, afterPackages, acceptSpecs = []) {
     l.integrity = meta(l.path, 'integrity')
   }
   // Registry binding: independent of acceptance. resolved must be the exact
-  // tarball for this name+version and integrity a non-empty string.
+  // tarball for this name+version and integrity a non-empty string. A watched
+  // install path must also hold the package of its own name: an entry at
+  // node_modules/agentdb whose `name` (and tarball) say lodash is a swapped
+  // package, not an alias, and fails closed.
   const nonRegistry = watched.filter(
     (l) =>
       l.kind !== 'removed' &&
       !(
+        (!isWatched(packageName(l.path)) || l.realName === packageName(l.path)) &&
         l.resolved === expectedResolved(l.realName, l.after) &&
         typeof l.integrity === 'string' &&
         l.integrity !== ''
