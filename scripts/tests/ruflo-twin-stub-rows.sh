@@ -65,7 +65,8 @@ code_of() { # a helper's exit code: inspect_code, for the containers whose argv 
 case "$1" in
   context) [ -e "$S/context_fail" ] && exit 1; echo default ;;
   version) [ -e "$S/version_fail" ] && exit 1; echo 99.0.0-stub ;;
-  info) case "$*" in *OperatingSystem*) [ -e "$S/desktop" ] && echo 'Docker Desktop' || echo 'Ubuntu 24.04 LTS'; exit 0 ;; esac
+  info) case "$*" in *OperatingSystem*) [ -e "$S/os_fail" ] && exit 1
+      [ -e "$S/desktop" ] && echo 'Docker Desktop' || echo 'Ubuntu 24.04 LTS'; exit 0 ;; esac
     fx systemtime || date -u +%Y-%m-%dT%H:%M:%S.123456789Z ;;
   image)
     for r in "$@"; do :; done
@@ -437,6 +438,8 @@ fresh && touch "$CO/state/context_fail" && run natives $G
 want_rc context-fails 4 && row context-fails-reason "$(yes0 err_has 'docker context show failed')" "reason"
 fresh && touch "$CO/state/version_fail" && run natives $G
 want_rc version-fails 4 && row version-fails-reason "$(yes0 err_has 'docker version failed')" "reason"
+fresh && touch "$CO/state/os_fail" && run natives $G
+want_rc os-fails 4 && row os-fails-reason "$(yes0 err_has 'docker info OperatingSystem failed')" "reason"
 fresh && touch "$CO/state/cp_fail" && run natives $G
 want_rc twin-cp-fails 4 && row twin-cp-fails-reason "$(yes0 err_has 'twin-harness.mjs into cand failed')" "reason"
 
