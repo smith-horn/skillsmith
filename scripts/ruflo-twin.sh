@@ -232,8 +232,8 @@ for f in $RUNNER_FILES; do
   echo "blob $blob $f" >>"$OUT/RUN.txt"
 done
 ctx=$(dk context show) || die 4 "docker context show failed"
-srv=$(dk version --format '{{.Server.Version}}') || die 4 "docker version failed"
-printf 'docker_context=%s\ndocker_server=%s\n' "$ctx" "$srv" >>"$OUT/RUN.txt"
+srv=$(dk version --format '{{.Server.Version}}') || die 4 "docker version failed"; dos=$(dk info --format '{{.OperatingSystem}}') || die 4 "docker info failed"
+printf 'docker_context=%s\ndocker_server=%s\ndocker_os=%s\n' "$ctx" "$srv" "$dos" >>"$OUT/RUN.txt"
 
 image_id() { # ref -> IMG_ID; refuses an image that declares volumes (an anonymous volume escapes the label)
   local out
@@ -256,7 +256,7 @@ new_ctr() { # verb(create|run) name image-id netmode mounts docker-args... -> NE
   [[ $out =~ $CID_RE ]] || die 4 "docker $verb did not print a container ID: $out"
   got=$(dk inspect --format "{{.Name}}|{{index .Config.Labels \"$LABEL_KEY\"}}|{{.Image}}|{{.HostConfig.NetworkMode}}|{{range .Mounts}}{{.Type}}:{{if eq .Type \"volume\"}}{{.Name}}{{else}}{{.Source}}{{end}}:{{.Destination}}:{{.RW}} {{end}}" "$out") ||
     die 4 "docker inspect $out failed"
-  if [ "$(canon "$(printf '%s' "$got" | sed -E 's#([| ])bind:/host_mnt/#\1bind:/#g')")" != "$(canon "/$name|$RUNID|$img|$net|$mounts")" ]; then # Docker Desktop reports a bind source as /host_mnt<path>
+  if [ "$(canon "$got")" != "$(canon "/$name|$RUNID|$img|$net|$mounts")" ] && { [ "$dos" != 'Docker Desktop' ] || [ "$(canon "$got")" != "$(canon "$(printf '%s' "/$name|$RUNID|$img|$net|$mounts" | sed -E 's#([| ])bind:/#\1bind:/host_mnt/#g')")" ]; }; then # Desktop only: binds read /host_mnt<path>
     echo "unverified $out (want /$name|$RUNID|$img|$net|$mounts; got $got): left untouched" >>"$OUT/RUN.txt"
     echo "VERDICT run INVALID container $out failed verification and was left untouched" | tee -a "$OUT/SUMMARY.txt"
     FINAL_RC=3

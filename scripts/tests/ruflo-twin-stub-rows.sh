@@ -65,7 +65,8 @@ code_of() { # a helper's exit code: inspect_code, for the containers whose argv 
 case "$1" in
   context) [ -e "$S/context_fail" ] && exit 1; echo default ;;
   version) [ -e "$S/version_fail" ] && exit 1; echo 99.0.0-stub ;;
-  info) fx systemtime || date -u +%Y-%m-%dT%H:%M:%S.123456789Z ;;
+  info) case "$*" in *OperatingSystem*) [ -e "$S/desktop" ] && echo 'Docker Desktop' || echo 'Ubuntu 24.04 LTS'; exit 0 ;; esac
+    fx systemtime || date -u +%Y-%m-%dT%H:%M:%S.123456789Z ;;
   image)
     for r in "$@"; do :; done
     case "$r" in sha256:*) id=$r ;; *) id=$NETSHOOT_ID ;; esac
@@ -406,11 +407,14 @@ for t in 'lrwxrwxrwx root/root 0 2026-11-17 03:29 ./x -> /etc/passwd' 'hrw-r--r-
   row "tar-reason [${t%% *}]" "$(yes0 err_has 'archive refused')" "not refused by the member check"
   row "tar-no-volume [${t%% *}]" "$(called volume create)" "volume created before the refusal"
 done
-# Docker Desktop reports the archive bind as /host_mnt<path>: accepted. Any other source: refused.
-fresh && touch "$CO/state/host_mnt" && run rehearse $R
-want_rc host-mnt-bind-accepted 0
-fresh && touch "$CO/state/host_mnt_other" && run rehearse $R
+# Docker Desktop reports the archive bind as /host_mnt<path>: accepted there only. Any other source,
+# or the same /host_mnt form from a daemon that isn't Docker Desktop: refused.
+fresh && touch "$CO/state/host_mnt" "$CO/state/desktop" && run rehearse $R
+want_rc host-mnt-bind-accepted 0 && row host-mnt-os-recorded "$(runtxt | grep -qx 'docker_os=Docker Desktop' && echo 0 || echo 1)" "RUN.txt"
+fresh && touch "$CO/state/host_mnt_other" "$CO/state/desktop" && run rehearse $R
 want_rc host-mnt-other-source-refused 3 && row host-mnt-other-no-volume-use "$(called run)" "a twin ran on an unverified restore"
+fresh && touch "$CO/state/host_mnt" && run rehearse $R
+want_rc host-mnt-not-desktop-refused 3 && row host-mnt-not-desktop-no-run "$(called run)" "a twin ran off a non-Desktop /host_mnt bind"
 fresh && echo /srv/ruflo/odd >"$CO/state/find" && run rehearse $R
 want_rc restored-non-regular 4 && row restored-non-regular-reason "$(yes0 err_has 'non-regular entries')" "reason"
 # A helper's nonzero exit and a failed copy into a twin each stop the run (exit 4) where they happen.
