@@ -46,7 +46,9 @@ describe('SMI-7349 vector verdicts in the session-priming banner', () => {
     expect(l).toContain('bridge DEGRADED')
     expect(l).toContain("labelled 'onnx'")
     expect(l).toContain('0.2 from the reference')
-    expect(l).toContain('ruflo-service-up.sh')
+    expect(l).toContain("Dockerfile's verify digests")
+    // A restart is not the remedy: ruflo-service-up.sh is a no-op on a running service.
+    expect(l).not.toContain('ruflo-service-up.sh')
   })
 
   it('reference-stale points at the fingerprint generator, not at the service', () => {
@@ -56,7 +58,7 @@ describe('SMI-7349 vector verdicts in the session-priming banner', () => {
     )
     expect(l).toContain('does not match the ruflo pin')
     expect(l).toContain('make-embedding-fingerprint.mjs')
-    expect(l).not.toContain('ruflo-service-up.sh')
+    expect(l).not.toContain("Dockerfile's verify digests")
   })
 
   it('vector-invalid says no usable embedding came back, with the reason', () => {

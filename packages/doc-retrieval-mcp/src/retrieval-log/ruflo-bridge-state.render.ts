@@ -170,7 +170,9 @@ export function renderBridgeVerdictLine(
   if (entry.verdict === 'degraded-embeddings') {
     return line(
       `bridge DEGRADED: labelled '${entry.observedBackend ?? 'onnx'}' but the embedding is not the model's (${ageSuffix}): ${entry.reason}`,
-      `the model did not load in the service; check its model cache, run: ${START_COMMAND}, then re-run: ${PROBE_COMMAND}`,
+      // Not START_COMMAND: on a running service that is `compose up -d`, a no-op, and each
+      // session's server loads the model itself, so a restart repeats the same load.
+      `the served model files or cache are wrong: check them against the Dockerfile's verify digests (troubleshooting.md, [ruflo-bridge] row), then re-run: ${PROBE_COMMAND}`,
       now
     )
   }
