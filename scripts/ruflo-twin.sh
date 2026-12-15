@@ -256,7 +256,7 @@ new_ctr() { # verb(create|run) name image-id netmode mounts docker-args... -> NE
   [[ $out =~ $CID_RE ]] || die 4 "docker $verb did not print a container ID: $out"
   got=$(dk inspect --format "{{.Name}}|{{index .Config.Labels \"$LABEL_KEY\"}}|{{.Image}}|{{.HostConfig.NetworkMode}}|{{range .Mounts}}{{.Type}}:{{if eq .Type \"volume\"}}{{.Name}}{{else}}{{.Source}}{{end}}:{{.Destination}}:{{.RW}} {{end}}" "$out") ||
     die 4 "docker inspect $out failed"
-  if [ "$(canon "$got")" != "$(canon "/$name|$RUNID|$img|$net|$mounts")" ]; then
+  if [ "$(canon "$(printf '%s' "$got" | sed -E 's#([| ])bind:/host_mnt/#\1bind:/#g')")" != "$(canon "/$name|$RUNID|$img|$net|$mounts")" ]; then # Docker Desktop reports a bind source as /host_mnt<path>
     echo "unverified $out (want /$name|$RUNID|$img|$net|$mounts; got $got): left untouched" >>"$OUT/RUN.txt"
     echo "VERDICT run INVALID container $out failed verification and was left untouched" | tee -a "$OUT/SUMMARY.txt"
     FINAL_RC=3

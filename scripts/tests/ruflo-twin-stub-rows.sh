@@ -92,7 +92,9 @@ case "$1" in
         sha256:*) [ -z "$img" ] && img=${a[$i]} ;;
         nicolaka/*) img=$NETSHOOT_ID ;;
         -v) v=${a[$((i + 1))]}; src=${v%%:*}; rest=${v#*:}; dst=${rest%%:*}
-            case "$src" in /*) m="$m bind:$src:$dst:false" ;; *) m="$m volume:$src:$dst:true" ;; esac ;;
+            # host_mnt: report a bind as Docker Desktop does; host_mnt_other: as another path.
+            case "$src" in /*) [ -e "$S/host_mnt" ] && src=/host_mnt$src; [ -e "$S/host_mnt_other" ] && src=/host_mnt$src.x
+                m="$m bind:$src:$dst:false" ;; *) m="$m volume:$src:$dst:true" ;; esac ;;
       esac
       i=$((i + 1))
     done
@@ -404,6 +406,11 @@ for t in 'lrwxrwxrwx root/root 0 2026-11-17 03:29 ./x -> /etc/passwd' 'hrw-r--r-
   row "tar-reason [${t%% *}]" "$(yes0 err_has 'archive refused')" "not refused by the member check"
   row "tar-no-volume [${t%% *}]" "$(called volume create)" "volume created before the refusal"
 done
+# Docker Desktop reports the archive bind as /host_mnt<path>: accepted. Any other source: refused.
+fresh && touch "$CO/state/host_mnt" && run rehearse $R
+want_rc host-mnt-bind-accepted 0
+fresh && touch "$CO/state/host_mnt_other" && run rehearse $R
+want_rc host-mnt-other-source-refused 3 && row host-mnt-other-no-volume-use "$(called run)" "a twin ran on an unverified restore"
 fresh && echo /srv/ruflo/odd >"$CO/state/find" && run rehearse $R
 want_rc restored-non-regular 4 && row restored-non-regular-reason "$(yes0 err_has 'non-regular entries')" "reason"
 # A helper's nonzero exit and a failed copy into a twin each stop the run (exit 4) where they happen.
