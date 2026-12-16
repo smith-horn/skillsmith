@@ -1,9 +1,13 @@
 -- SMI-6636 Wave 1a: tests for migration 20261217000000_organizations_wave1a_schema.sql
 --
--- Tests exercise two surfaces introduced by that migration:
---   (1) trigger_org_has_owner / enforce_org_has_owner() on public.organization_members
---       (design §3.2a)
---   (2) teams_ownership_shape_check + the one-character slug rejection (design §3.0, §3.1)
+-- Tests exercise these surfaces introduced by that migration:
+--   O-1..O-5  trigger_org_has_owner / enforce_org_has_owner() (design §3.2a)
+--   O-6, O-7  teams_ownership_shape_check + the one-character slug rejection (§3.0, §3.1)
+--   O-8       no client privilege, table- or column-level, plus RLS on all six tables
+--   O-9       org_secret schema-USAGE denial, service_role included (§3.4a, §5.4)
+--   O-10      at most one ACTIVE agreement per org (ADR-160 §1)
+--   O-11      service_role holds exactly SELECT/INSERT/UPDATE/DELETE (ADR-182), behaviourally too
+--   O-12      no API role holds EXECUTE on enforce_org_has_owner()
 --
 -- Runner (local db-only stack after `supabase db reset --no-seed`; -i is required, or stdin
 -- never reaches psql and the run prints nothing):
@@ -18,11 +22,10 @@
 -- `NOTICE:  All organizations Wave 1a schema tests passed`. Any failure raises an
 -- exception and aborts the run.
 --
--- NOT covered here, deliberately: the two-concurrent-sessions race test the design names
--- for trigger_org_has_owner's `FOR UPDATE` ("two concurrent deletions of the last two owner
--- rows leave exactly one") — that needs a two-backend concurrency harness, not a single
--- psql script, and was not in this task's required-case list. Flagged in the task report
--- rather than silently dropped.
+-- NOT covered here: the two-concurrent-sessions race test for trigger_org_has_owner's
+-- `FOR UPDATE` ("two concurrent deletions of the last two owner rows leave exactly one").
+-- It needs two real backends, so it lives in the sibling runner
+-- 20261217000000_organizations_wave1a_race.test.sh (SMI-7364). Run both.
 
 \set ON_ERROR_STOP on
 \set QUIET on
@@ -611,6 +614,7 @@ DO $$
 DECLARE
   v_org        TEXT;
   v_name       TEXT;
+  v_audit      BIGINT;
   v_truncated  BOOLEAN := FALSE;
 BEGIN
   -- Fail closed: without membership SET ROLE raises anyway, but say why.
@@ -622,6 +626,12 @@ BEGIN
   INSERT INTO public.organizations (name, slug)
   VALUES ('O11 Service Org', 'o11-service-org') RETURNING id INTO v_org;
   SELECT name INTO v_name FROM public.organizations WHERE id = v_org;
+  -- The one identity-column table: service_role must insert without a sequence grant
+  -- (CHECK77_IDENTITY_NEEDS_SEQUENCE_GRANT = false in audit-check77.mjs). Pinned here so a
+  -- Postgres change to identity-sequence privileges surfaces as a test failure, not a 42501
+  -- in admin-org-manage.
+  INSERT INTO public.organization_audit_events (org_id, action, result)
+  VALUES (v_org, 'o11.probe', 'success') RETURNING id INTO v_audit;
   BEGIN
     TRUNCATE public.organization_members;
     v_truncated := TRUE;
@@ -634,11 +644,45 @@ BEGIN
     RAISE EXCEPTION 'O-11 FAIL: service_role could not read back its own insert (got %)',
                     COALESCE(v_name, '<null>');
   END IF;
+  IF v_audit IS NULL THEN
+    RAISE EXCEPTION 'O-11 FAIL: service_role insert into organization_audit_events returned no id';
+  END IF;
   IF v_truncated THEN
     RAISE EXCEPTION 'O-11 FAIL: service_role TRUNCATEd organization_members, bypassing '
                     'trigger_org_has_owner';
   END IF;
   RAISE NOTICE 'O-11 PASS';
+END $$;
+ROLLBACK;
+
+-- =============================================================================
+-- ### O-12: no API role holds EXECUTE on enforce_org_has_owner().
+--
+-- A new function grants EXECUTE to PUBLIC, and every API role inherits it. The migration's first
+-- form revoked from anon only, which removed nothing; audit:standards Check 52 passed it. This
+-- asserts the result. O-1..O-5 are the paired positive: the trigger still fires without any
+-- caller holding EXECUTE.
+-- =============================================================================
+BEGIN;
+DO $$
+DECLARE
+  v_role TEXT;
+BEGIN
+  IF to_regprocedure('public.enforce_org_has_owner()') IS NULL THEN
+    RAISE EXCEPTION 'O-12 FAIL: public.enforce_org_has_owner() does not exist';
+  END IF;
+  FOREACH v_role IN ARRAY ARRAY['anon', 'authenticated', 'service_role'] LOOP
+    IF has_function_privilege(v_role, 'public.enforce_org_has_owner()', 'EXECUTE') THEN
+      RAISE EXCEPTION 'O-12 FAIL: % holds EXECUTE on enforce_org_has_owner() -- the revoke must '
+                      'name PUBLIC, or every role keeps it by inheritance', v_role;
+    END IF;
+  END LOOP;
+  -- Known-positive: the owner keeps EXECUTE, so a false above is not an instrument that only
+  -- ever answers false.
+  IF NOT has_function_privilege('postgres', 'public.enforce_org_has_owner()', 'EXECUTE') THEN
+    RAISE EXCEPTION 'O-12 FAIL (control): postgres lacks EXECUTE, so the denials prove nothing';
+  END IF;
+  RAISE NOTICE 'O-12 PASS';
 END $$;
 ROLLBACK;
 
@@ -693,6 +737,10 @@ BEGIN
      OR has_schema_privilege('authenticated', 'org_secret', 'USAGE')
      OR has_schema_privilege('service_role', 'org_secret', 'USAGE') THEN
     RAISE EXCEPTION 'SUMMARY REFUSED: anon, authenticated or service_role holds USAGE on org_secret';
+  END IF;
+  IF has_function_privilege('anon', 'public.enforce_org_has_owner()', 'EXECUTE')
+     OR has_function_privilege('authenticated', 'public.enforce_org_has_owner()', 'EXECUTE') THEN
+    RAISE EXCEPTION 'SUMMARY REFUSED: a client role holds EXECUTE on enforce_org_has_owner()';
   END IF;
 
   RAISE NOTICE 'All organizations Wave 1a schema tests passed';
