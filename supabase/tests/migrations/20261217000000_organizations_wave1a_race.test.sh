@@ -50,11 +50,20 @@ SLUG="race-$TAG"
 APP_A="race_a_$TAG"
 APP_B="race_b_$TAG"
 
-sweep_sql() {  # $1 = SQL predicate on organizations (o) selecting fixtures to remove
-  # Ending the org first lets the owner trigger admit deleting its last owner on cascade.
+# Exactly this runner's fixture shape, never a prefix match: slug "race-" + 16 hex, the fixed
+# name, and users "race-<16 hex>-a|b@example.test". Anything else is not ours to touch.
+FIXTURE_ORG="o.name = 'Race Org' AND o.slug ~ '^race-[0-9a-f]{16}$'"
+FIXTURE_USER="email ~ '^race-[0-9a-f]{16}-[ab]@example\\.test$'"
+
+sweep_sql() {  # $1 = extra SQL predicate on organizations (o)
+  # One transaction, run with ON_ERROR_STOP: if any delete fails, the status change rolls back
+  # with it, so a fixture is never left switched to 'ended' and still present. Ending the org
+  # first lets the owner trigger admit deleting its last owner on cascade.
   cat <<SQL
-UPDATE public.organizations o SET status = 'ended' WHERE $1;
-DELETE FROM public.organizations o WHERE $1;
+BEGIN;
+UPDATE public.organizations o SET status = 'ended' WHERE $FIXTURE_ORG AND $1;
+DELETE FROM public.organizations o WHERE $FIXTURE_ORG AND $1;
+COMMIT;
 SQL
 }
 
@@ -63,23 +72,28 @@ cleanup() {
   trap - EXIT INT TERM
   [ -n "$A_PID" ] && kill "$A_PID" 2>/dev/null
   [ -n "$B_PID" ] && kill "$B_PID" 2>/dev/null
-  psql_as race_cleanup >/dev/null 2>&1 <<SQL
-SELECT pg_terminate_backend(pid) FROM pg_stat_activity
- WHERE application_name IN ('$APP_A', '$APP_B') AND pid <> pg_backend_pid();
+  psql_as race_cleanup -c "SELECT pg_terminate_backend(pid) FROM pg_stat_activity
+    WHERE application_name IN ('$APP_A', '$APP_B') AND pid <> pg_backend_pid()" >/dev/null 2>&1
+  psql_as race_cleanup -v ON_ERROR_STOP=1 >/dev/null 2>"$TMP/cleanup.err" <<SQL || {
 $(sweep_sql "o.slug = '$SLUG'")
-DELETE FROM auth.users WHERE email IN ('$SLUG-a@example.test', '$SLUG-b@example.test');
+DELETE FROM auth.users WHERE $FIXTURE_USER
+  AND email IN ('$SLUG-a@example.test', '$SLUG-b@example.test');
 SQL
+    echo "WARNING: fixture cleanup for $SLUG failed; nothing was half-removed:" >&2
+    cat "$TMP/cleanup.err" >&2
+  }
   rm -rf "$TMP"
 }
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-# Startup sweep of fixtures an interrupted run left behind.
-psql_as race_sweep >/dev/null 2>&1 <<SQL
-$(sweep_sql "o.slug LIKE 'race-%' AND o.created_at < now() - interval '15 minutes'")
+# Startup sweep of fixtures an interrupted run left behind: this runner's exact shape only,
+# older than 15 minutes. A failed sweep changes nothing and does not block the run.
+psql_as race_sweep -v ON_ERROR_STOP=1 >/dev/null 2>&1 <<SQL
+$(sweep_sql "o.created_at < now() - interval '15 minutes'")
 DELETE FROM auth.users
- WHERE email LIKE 'race-%@example.test' AND created_at < now() - interval '15 minutes';
+ WHERE $FIXTURE_USER AND created_at < now() - interval '15 minutes';
 SQL
 
 # Setup in ONE transaction: trigger_org_requires_owner refuses an organization that has no owner
