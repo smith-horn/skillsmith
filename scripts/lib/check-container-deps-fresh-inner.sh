@@ -95,6 +95,9 @@ acquire() {
                 rm -f "$LEGACY_DIR/owner"
                 rmdir "$LEGACY_DIR/.reclaiming" 2>/dev/null
                 rmdir "$LEGACY_DIR" 2>/dev/null
+                # Cleared: proceed now, without spending a try or a sleep.
+                # Still present (rmdir refused): count and sleep below.
+                [ "$(legacy_state)" = absent ] && break
                 ;;
         esac
         _n=$((_n + 1))

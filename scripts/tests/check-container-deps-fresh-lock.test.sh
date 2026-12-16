@@ -120,14 +120,14 @@ assert_eq "S6b: guard acquired only after the child exited" "yes" "$([ -n "$ACQ6
 # directory may be an old guard between its mkdir and its owner write, so it
 # is respected (exit 1).
 # =========================================================================
-legacy_case() { # $1 name, $2 owner-content-or-empty, $3 age-minutes
+legacy_case() { # $1 name, $2 owner-content-or-empty, $3 age-minutes, [$4 max-tries, default 2]
   local main="$TMP_ROOT/main-$1" app="$TMP_ROOT/app-$1"
   setup_main_repo "$main"; setup_fake_app_dir "$app" stale
   mkdir -p "$app/node_modules/$LEGACY_NAME"
   [ -n "$2" ] && printf '%s\n' "$2" > "$app/node_modules/$LEGACY_NAME/owner"
   [ "$3" -gt 0 ] && touch -d "-$3 minutes" "$app/node_modules/$LEGACY_NAME"
   : > "$NPM_CALL_LOG"
-  LC_RC=$(direct_guard "$main" "$app" SKILLSMITH_LOCK_MAX_TRIES=2 SKILLSMITH_LOCK_SLEEP_SECS=0)
+  LC_RC=$(direct_guard "$main" "$app" SKILLSMITH_LOCK_MAX_TRIES="${4:-2}" SKILLSMITH_LOCK_SLEEP_SECS=0)
   LC_LEFT=$([ -d "$app/node_modules/$LEGACY_NAME" ] && echo yes || echo no)
 }
 ( : ) & DEAD6=$!; wait "$DEAD6" 2>/dev/null || true
@@ -137,6 +137,10 @@ legacy_case stranded "" 5
 assert_eq "S6d: old ownerless legacy lock (the measured stranding) -> removed, guard proceeds" "0|1|no" "$LC_RC|$(npm_call_count)|$LC_LEFT"
 legacy_case fresh "" 0
 assert_eq "S6e: fresh ownerless legacy lock -> respected (exit 1, no install, kept)" "1|0|yes" "$LC_RC|$(npm_call_count)|$LC_LEFT"
+# S6f: clearing stale legacy state must not spend the last try: with one
+# try allowed, the guard still proceeds right after removing it.
+legacy_case dead1 "$DEAD6:0" 0 1
+assert_eq "S6f: stale legacy lock cleared on the only try -> guard proceeds" "0|1|no" "$LC_RC|$(npm_call_count)|$LC_LEFT"
 
 # =========================================================================
 # S7: barrier race. B starts only once A's fake npm has recorded its call,
