@@ -109,10 +109,12 @@ export function readManifestedPin(repoRoot, readFile = (p) => readFileSync(p, 'u
         reason: 'no @huggingface/transformers version in scripts/ruflo-seed/package-lock.json',
       }
     const dockerfile = readFile(path.join(repoRoot, 'Dockerfile'))
+    // One fixed pattern for every `verify "<file>" <sha256>` line, then an exact
+    // name comparison: no regex is built from a file name (CodeQL, PR 3377).
+    const verifies = [...dockerfile.matchAll(/verify\s+"([^"]+)"\s+([0-9a-f]{64})\b/g)]
     const modelDigests = {}
     for (const f of MODEL_FILES) {
-      const re = new RegExp(`verify\\s+"${f.replace(/[.]/g, '\\.')}"\\s+([0-9a-f]{64})\\b`, 'g')
-      const found = [...dockerfile.matchAll(re)].map((m) => m[1])
+      const found = verifies.filter((m) => m[1] === f).map((m) => m[2])
       if (found.length !== 1)
         return {
           ok: false,

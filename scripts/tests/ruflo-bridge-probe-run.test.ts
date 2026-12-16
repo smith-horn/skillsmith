@@ -11,8 +11,9 @@ import { describe, expect, it } from 'vitest'
 
 import { readManifestedPin } from '../lib/ruflo-embedding-fingerprint.mjs'
 import { loadFingerprint, FINGERPRINT_FILE } from '../lib/ruflo-embedding-fingerprint.mjs'
+import { shouldProbe as realShouldProbe } from '../../packages/doc-retrieval-mcp/src/retrieval-log/ruflo-bridge-state.js'
 import { createBudget, DEADLINE_MS } from '../ruflo-bridge-probe.budget.mjs'
-import { runProbe } from '../ruflo-bridge-probe.mjs'
+import { realDeps, runProbe } from '../ruflo-bridge-probe.mjs'
 
 const here = path.dirname(fileURLToPath(import.meta.url))
 const REPO = path.join(here, '..', '..')
@@ -42,6 +43,8 @@ async function run(opts: {
   startAgo?: number
   acquireTakes?: number
   pin?: unknown
+  /** An entry another probe wrote; with it, the REAL shouldProbe decides. */
+  prior?: { evaluatedAt: string; verdict: string }
 }): Promise<Run> {
   let t = opts.startAgo ?? 0
   const r: Run = { code: -1, entries: [], log: [], acquireTimeouts: [], statusCalls: 0, d4Calls: 0 }
@@ -55,8 +58,8 @@ async function run(opts: {
       return opts.lockFree === false ? null : { token: 'h' }
     },
     releaseBridgeLock: () => {},
-    readState: () => ({}),
-    shouldProbe: () => true,
+    readState: () => (opts.prior ? { k: opts.prior } : {}),
+    shouldProbe: opts.prior ? realShouldProbe : () => true,
     writeEntryIfOwned: (_k: string, entry: { verdict: string; reason: string }) => {
       r.entries.push(entry)
       return true
@@ -106,6 +109,60 @@ describe('runProbe: the lock wait is inside the one deadline', () => {
     expect(r.statusCalls).toBe(0)
     expect(r.entries.map((e) => e.verdict)).toEqual(['unreadable'])
     expect(r.code).toBe(2)
+  })
+  it('a late acquire after another probe wrote: the real debounce stops it before the server is asked', async () => {
+    // The holder wrote 20 s into this probe's 30 s wait; shouldProbe is the real one.
+    const fresh = {
+      evaluatedAt: new Date(1_765_000_000_000 + 20_000).toISOString(),
+      verdict: 'healthy',
+    }
+    const r = await run({ acquireTakes: 30_000, prior: fresh })
+    expect(r.statusCalls).toBe(0)
+    expect(r.entries).toEqual([])
+    expect(r.code).toBe(0)
+    expect(r.log.join('\n')).toContain('debounced')
+  })
+  it('control: the same late acquire with an entry 25 h old does probe, so the debounce is what stopped it above', async () => {
+    const old = {
+      evaluatedAt: new Date(1_765_000_000_000 - 25 * 3_600_000).toISOString(),
+      verdict: 'healthy',
+    }
+    const r = await run({ acquireTakes: 30_000, prior: old })
+    expect(r.statusCalls).toBeGreaterThan(0)
+    expect(r.entries.map((e) => e.verdict)).toEqual(['healthy'])
+  })
+})
+
+describe('realDeps(): the production wiring runProbe is driven with', () => {
+  it('D4 is handed the authority file and the served container, and nothing else is faked', () => {
+    const reads: string[] = []
+    const execs: string[][] = []
+    const deps = realDeps({
+      readFileSync: ((p: string) => {
+        reads.push(p)
+        return JSON.stringify({ generationUuid: 'g' })
+      }) as unknown as typeof readFileSync,
+      execFileSync: ((_cmd: string, args: string[]) => {
+        execs.push(args)
+        throw new Error('stop after the first docker call')
+      }) as never,
+    })
+    const r = deps.checkIdentity(
+      { agentdb: { totalEntries: 1 } },
+      1,
+      () => {},
+      createBudget(0, () => 0)
+    )
+    expect(r.status).toBe('inconclusive')
+    expect(reads).toHaveLength(1)
+    expect(reads[0]).toMatch(/\/\.skillsmith\/ruflo-store\.json$/)
+    expect(execs[0].slice(0, 2)).toEqual(['exec', 'skillsmith-ruflo-1'])
+  })
+  it('the fingerprint and the pin come from the committed files, and they agree', () => {
+    const deps = realDeps()
+    expect(deps.loadFingerprint().text).toBe('skillsmith ruflo bridge fingerprint')
+    expect(deps.readPin().ok).toBe(true)
+    expect(deps.loadFingerprint().cliVersion).toBe(deps.readPin().pin.cliVersion)
   })
 })
 

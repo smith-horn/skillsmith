@@ -319,8 +319,12 @@ export async function runProbe(d) {
   }
 }
 
-/** The real dependencies runProbe() is driven with outside tests. */
-function realDeps() {
+/**
+ * The real dependencies runProbe() is driven with outside tests. `io` exists so a
+ * test can check this wiring itself (what D4 is handed) without touching docker
+ * or the authority file; production calls realDeps() with no argument.
+ */
+export function realDeps(io = { execFileSync, readFileSync }) {
   return {
     budget: createBudget(processStartMs()),
     key: resolveHostKey(),
@@ -337,8 +341,8 @@ function realDeps() {
     flushLog,
     checkIdentity: (payload, secondTotal, log, budget) =>
       checkIndependentIdentity(payload, secondTotal, log, {
-        execFileSync,
-        readFileSync,
+        execFileSync: io.execFileSync,
+        readFileSync: io.readFileSync,
         CONTAINER_NAME,
         AGENTDB_DB_PATH,
         AUTHORITY_FILE,

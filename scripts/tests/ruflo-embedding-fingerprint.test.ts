@@ -221,6 +221,14 @@ describe('readManifestedPin reads the three pins, and refuses an ambiguous repo'
     )
     expect(r.ok).toBe(false)
   })
+  it('two Dockerfile verify lines for one file (two different digests) are refused, not resolved to either', () => {
+    const r = readManifestedPin(REPO, (p: string) =>
+      p.endsWith('Dockerfile')
+        ? `${real(p)}\n    && verify "onnx/model.onnx" ${'a'.repeat(64)} \\\n`
+        : real(p)
+    )
+    expect(r.ok).toBe(false)
+  })
   it('a missing Dockerfile verify line is refused', () => {
     const r = readManifestedPin(REPO, (p: string) =>
       p.endsWith('Dockerfile')
