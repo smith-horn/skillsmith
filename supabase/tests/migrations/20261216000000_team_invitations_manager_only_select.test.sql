@@ -660,9 +660,10 @@ BEGIN
   END IF;
 
   -- (e) cleanup_expired_team_invitations -- the cron sweep (`daily-team-invitations-cleanup`,
-  -- 30 3 * * *). GRANTed to service_role only, so this runs as the connecting (superuser)
-  -- role rather than via SET ROLE authenticated -- superusers bypass GRANT checks, which is
-  -- fine here: the point is confirming this definer function's own table access still works
+  -- 30 3 * * *). GRANTed to service_role only, so this runs as the connecting role rather
+  -- than via SET ROLE authenticated. On Supabase that role is `postgres`, which is NOT a
+  -- superuser (measured 2026-12-16: rolsuper = f) but owns the table and holds EXECUTE here,
+  -- which is fine: the point is confirming this definer function's own table access still works
   -- after steps 1-3 of the migration, not re-testing who may call it.
   INSERT INTO team_invitations (team_id, invited_email, role, token, invited_by, expires_at)
   VALUES (v_team, 'i8-expired@example.com', 'member', v_expired_tok, v_owner,
@@ -685,9 +686,11 @@ ROLLBACK;
 -- ### I-9: service_role is untouched. The migration names only anon and authenticated, and
 -- edge functions (team-invite-send's role lookup, for one) read this table as service_role.
 -- A mutation that widened the REVOKE to service_role passed I-1..I-8, because I-5 inspects
--- only the client roles and I-8's cleanup leg runs as superuser (cross-family review,
--- 2026-12-16). So: assert the privileges service-role callers rely on, then make a real read
--- AS service_role.
+-- only the client roles and I-8's cleanup leg runs as the connecting role, which owns the
+-- table (cross-family review, 2026-12-16). So: assert the privileges service-role callers
+-- rely on, then make a real read AS service_role. After SET LOCAL ROLE the check uses
+-- service_role's own privileges: measured with a known-negative, a read of a table
+-- service_role holds no grant on is refused under the same SET LOCAL ROLE.
 -- =============================================================================
 BEGIN;
 DO $$
