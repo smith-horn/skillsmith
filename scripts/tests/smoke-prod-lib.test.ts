@@ -277,9 +277,17 @@ describe('smoke-prod/lib.sh — smoke_trunc_bytes (SMI-7363)', () => {
 describe('smoke-prod scripts never pipe into head (SMI-7363)', () => {
   // Scans the whole source, not line by line: a pipe split across lines
   // (`... |` then `head -n1` on the next line, or a `\` continuation) is the
-  // same SIGPIPE hazard. Comment-only lines are blanked first, keeping line
-  // numbers for the report.
-  const HEAD_PIPE = /\|(?:\s|\\\n)*head\b/g
+  // same SIGPIPE hazard. Also catches `|&`, wrapper words (`command head`,
+  // `env -i head`, `stdbuf -o0 head`), path-qualified, quoted and `\head`.
+  // Comment-only lines are blanked first, keeping line numbers for the report.
+  // This is a text heuristic, not a shell parser: the behaviour test above is
+  // what proves with_retry survives; this keeps the known shapes out.
+  const SEP = String.raw`(?:\s|\\\n)`
+  const WRAP = String.raw`(?:(?:command|exec|builtin|env|nohup|stdbuf|time)${SEP}+(?:-\S*${SEP}+)*)*`
+  const HEAD_PIPE = new RegExp(
+    String.raw`\|&?${SEP}*${WRAP}\\?["']?(?:[^\s|;&()'"]*/)?head["']?(?=[\s;|&)]|$)`,
+    'g'
+  )
   const findHeadPipes = (src: string): number[] => {
     const code = src
       .split('\n')
@@ -293,8 +301,20 @@ describe('smoke-prod scripts never pipe into head (SMI-7363)', () => {
     expect(findHeadPipes(`a=1\nfirst=$(printf '%s' "$out" |\n  head -n1)`)).toEqual([2])
     expect(findHeadPipes(`first=$(printf '%s' "$out" \\\n  | head -n1)`)).toEqual([2])
     expect(findHeadPipes(`first=$(printf '%s' "$out" | \\\n  head -n1)`)).toEqual([1])
+    for (const bypass of [
+      `x=$(printf '%s' "$out" | command head -n1)`,
+      `x=$(printf '%s' "$out" | /usr/bin/head -n1)`,
+      `x=$(printf '%s' "$out" | "head" -n1)`,
+      `x=$(printf '%s' "$out" | \\head -n1)`,
+      `x=$(printf '%s' "$out" | env -i head -n1)`,
+      `x=$(printf '%s' "$out" | stdbuf -o0 head -n1)`,
+      `x=$(printf '%s' "$out" |& head -n1)`,
+    ]) {
+      expect(findHeadPipes(bypass), bypass).toEqual([1])
+    }
     expect(findHeadPipes(`status=\${resp%%$'\\n'*}`)).toEqual([])
     expect(findHeadPipes(`  # a comment may say | head -n1`)).toEqual([])
+    expect(findHeadPipes(`x | headers_parse; curl --head "$u"; y | tail -n1`)).toEqual([])
   })
 
   it('finds no `| head` in scripts/smoke-prod.sh or scripts/smoke-prod/*.sh', () => {
