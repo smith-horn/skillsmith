@@ -407,7 +407,8 @@ start_port_holder() { # $1 ready-file, $2 none|child
 }
 wait_file() { local n=0; while [ ! -e "$1" ] && [ "$n" -lt 200 ]; do sleep 0.05; n=$((n + 1)); done; }
 try_port_lock() { # prints the acquire rc with a 1 s wait
-  ( SKILLSMITH_WORKTREE_PORT_LOCK_WAIT=1; WORKTREE_PORT_LOCK_WAIT=1
+  # shellcheck disable=SC2034  # read by acquire_worktree_port_lock (sourced _lib.sh)
+  ( WORKTREE_PORT_LOCK_WAIT=1
     acquire_worktree_port_lock "$ROOT_E" >/dev/null 2>&1; echo $? )
 }
 
@@ -450,7 +451,10 @@ RESULT_E7="$(run_race)"
 unset SKILLSMITH_WORKTREE_PORT_FORCE_NO_LOCK_TOOL
 P1_E7="$(printf '%s' "$RESULT_E7" | cut -d'|' -f1)"
 P2_E7="$(printf '%s' "$RESULT_E7" | cut -d'|' -f2)"
-assert_eq "groupE7 (no lock tool): acquire warns and returns 1" "yes" "$(case "$WARN_E7" in *"no flock"*"rc=1") echo yes ;; *) echo "no: $WARN_E7" ;; esac)"
+# [[ ]], not `case` inside $(...) (bash 3.2 misparses the `)` there) and not
+# `| grep -q` (an early-exiting reader under pipefail, the SMI-7363 trap).
+if [[ "$WARN_E7" == *"no flock"*"rc=1" ]]; then E7_OK=yes; else E7_OK="no: $WARN_E7"; fi
+assert_eq "groupE7 (no lock tool): acquire warns and returns 1" "yes" "$E7_OK"
 if ports_overlap "$P1_E7" "$P2_E7"; then
   echo "PASS groupE7 (no lock tool): the unlocked race collides, as documented"
   pass=$((pass + 1))
