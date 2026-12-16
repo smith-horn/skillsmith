@@ -95,6 +95,27 @@ seed_arm1() {
   observation "S1 full reply" "$(node "$HARNESS/lib/jqlite.mjs" "$EVD/s1-probe.json" bridgeStatusJson 2>/dev/null || echo ERR)"
 }
 
+# seed_s2_run <tag> <image> -- one S2-shaped run (status, init, every S2 text) in a
+# throwaway --network none container on a scratch volume; writes $EVD/necessity-<tag>-probe.json.
+# Production's TRANSFORMERS_CACHE is set for parity with compose and the launcher (SMI-7355,
+# owner decision W0-3); Wave 0 measured that it does not change which model file is opened.
+seed_s2_run() {
+  _vol="a14-necessity-$1-$$"
+  docker volume create "$_vol" >/dev/null
+  run_capture _rc "$EVD/necessity-$1-probe.log" node "$HARNESS/mcp-probe.mjs" \
+    --out "$EVD/necessity-$1-probe.json" --plan "$EVD/necessity-plan.json" --canaries 0 --timeout-ms 90000 -- \
+    docker run --rm -i --network none -v "$_vol":/srv/ruflo -w /srv/ruflo -e XDG_CONFIG_HOME=/srv/ruflo/.config \
+    -e "TRANSFORMERS_CACHE=$S2_TC" --entrypoint node "$2" /opt/ruflo-seed/node_modules/@claude-flow/cli/bin/cli.js mcp start
+  docker volume rm "$_vol" >/dev/null 2>&1 || true
+}
+
+# seed_s2_score <tag> -> prints "<VERDICT> <reason>" from s2-score.mjs (mutant vs the control run).
+seed_s2_score() {
+  node "$HARNESS/s2-score.mjs" --mutant "$EVD/necessity-$1-probe.json" --control "$EVD/necessity-control-probe.json" \
+    --baseline "$EVD/necessity-baseline.json" >"$EVD/necessity-$1-score.txt" 2>&1
+  sed -n '1s/^S2 //p' "$EVD/necessity-$1-score.txt"
+}
+
 # seed_necessity_image <tag> <dockerfile-body> <label>
 seed_necessity_image() {
   _tag="$1"
@@ -107,65 +128,54 @@ seed_necessity_image() {
     predicate "S2 $_label build" 1 "the derived image builds" "docker build rc=$_bld; see $EVD/necessity-$_tag-build.log"
     return 0
   fi
-  # A throwaway scratch volume as cwd: never the live store.
-  _vol="a14-necessity-$_tag-$$"
-  docker volume create "$_vol" >/dev/null
-  printf '[{"label":"bridge_status","params":{"name":"memory_bridge_status","arguments":{}}},{"label":"init","params":{"name":"embeddings_init","arguments":{"hyperbolic":false,"force":true}}},{"label":"generate:necessity-probe","params":{"name":"embeddings_generate","arguments":{"text":"necessity-probe","hyperbolic":false,"normalize":true}}}]\n' >"$EVD/necessity-plan.json"
-  run_capture _rc "$EVD/necessity-$_tag-probe.log" node "$HARNESS/mcp-probe.mjs" \
-    --out "$EVD/necessity-$_tag-probe.json" --plan "$EVD/necessity-plan.json" --canaries 0 --timeout-ms 90000 -- \
-    docker run --rm -i --network none -v "$_vol":/srv/ruflo -w /srv/ruflo -e XDG_CONFIG_HOME=/srv/ruflo/.config --entrypoint node "ruflo-a14-$_tag" \
-    /opt/ruflo-seed/node_modules/@claude-flow/cli/bin/cli.js mcp start
-  _backend="$(node "$HARNESS/lib/jqlite.mjs" "$EVD/necessity-$_tag-probe.json" bridgeBackend 2>/dev/null || echo ERR)"
-  _outcome="$(node "$HARNESS/lib/jqlite.mjs" "$EVD/necessity-$_tag-probe.json" probeOutcome 2>/dev/null || echo ERR)"
-  # M-12: before scoring this KILLED (which is read as "the model was
-  # necessary"), require that the derived container answered
-  # memory_bridge_status AT ALL. bridgeStatusJson is 'none' both when the
-  # container never replied (crashed, never started speaking JSON-RPC) and
-  # when the reply itself was unparseable -- neither is evidence about the
-  # model mutation, so scoring either as KILLED would be a false positive
-  # attributed to the wrong cause.
-  _answered="$(node "$HARNESS/lib/jqlite.mjs" "$EVD/necessity-$_tag-probe.json" bridgeStatusJson 2>/dev/null || echo ERR)"
-  docker volume rm "$_vol" >/dev/null 2>&1 || true
+  seed_s2_run "$_tag" "ruflo-a14-$_tag"
   docker rmi "ruflo-a14-$_tag" >/dev/null 2>&1 || true
-  if [ "$_answered" = "none" ] || [ "$_answered" = "ERR" ]; then
-    mutation "S2 $_label" 1 "the derived container never answered memory_bridge_status (bridgeStatusJson=$_answered embeddingBackend=$_backend probeOutcome=$_outcome probeRc=$_rc) -- not attributable to the model mutation; re-run before reading this as a kill"
-    return 0
-  fi
-  # § 2 arm 2: "the same request must fail or return mock".
-  if [ "$_backend" != "onnx" ] || [ "$_outcome" != "ok" ]; then ok=0; else ok=1; fi
-  mutation "S2 $_label" "$ok" "embeddingBackend=$_backend probeOutcome=$_outcome probeRc=$_rc (onnx+ok would mean the manifested model was not necessary)"
-  # A surviving image still reported onnx. That is not the end of the question:
-  # arm 3 compares against the MANIFESTED artifacts, so if the vector diverges,
-  # arm 3 catches what arm 2's self-reported label missed. Measured, not assumed.
-  if [ "$ok" -ne 0 ]; then
-    _div="$(node -e '
-      const fs = require("fs");
-      const p = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
-      const b = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
-      const r = (p.responses || []).find((x) => x.label === "generate:necessity-probe");
-      const got = r && r.parsed && r.parsed.embedding;
-      const want = b.vectors && b.vectors["necessity-probe"];
-      if (!got || !want) { process.stdout.write("could not compare: got=" + !!got + " baseline=" + !!want); process.exit(0); }
-      let max = 0;
-      for (let i = 0; i < want.length; i += 1) max = Math.max(max, Math.abs(got[i] - want[i]));
-      process.stdout.write("maxAbsDiff vs the manifested recomputation = " + max + (max > 0 ? " (DIVERGED: arm 3 would catch this image)" : " (identical: arm 3 would NOT catch it either)"));
-    ' "$EVD/necessity-$_tag-probe.json" "$EVD/necessity-baseline.json" 2>&1 || echo "comparison failed")"
-    observation "S2 $_label follow-up" "$_div"
-  fi
+  # SMI-7355: scored per response by s2-score.mjs (R-1, W0-2, W0-4), not by the label alone.
+  # NEVER_ANSWERED is not a kill: it is recorded as a survivor with a re-run note, as M-12 did.
+  _score="$(seed_s2_score "$_tag")"
+  case "$_score" in
+    KILLED*) mutation "S2 $_label" 0 "${_score#KILLED } (detail: $EVD/necessity-$_tag-score.txt)" ;;
+    SURVIVED*) mutation "S2 $_label" 1 "${_score#SURVIVED } -- the manifested model was not necessary for these texts (detail: $EVD/necessity-$_tag-score.txt)" ;;
+    NEVER_ANSWERED*) mutation "S2 $_label" 1 "never answered: ${_score#NEVER_ANSWERED } -- not attributable to the model mutation; re-run before reading this as a kill" ;;
+    *) mutation "S2 $_label" 1 "the scorer gave no verdict ('$_score'); see $EVD/necessity-$_tag-score.txt" ;;
+  esac
 }
 
 seed_arm2() {
   h2 "§ 2 arm 2 -- necessity by removal (derived images, throwaway containers)"
-  arm "S2" "with ONLY onnx/model.onnx removed, and separately with only its bytes corrupted at the same size, the same request must fail or report mock"
-  applied "docker build THREE images FROM $IMAGE (removal, header corruption, weight-region corruption); each runs the served cli entrypoint directly (--entrypoint node) so the seed-manifest gate does not pre-empt the model arm; scratch volume as cwd; --network none; each image is removed afterwards"
-  _cache=/opt/ruflo-seed/node_modules/@huggingface/transformers/.cache/Xenova/all-MiniLM-L6-v2/onnx/model.onnx
-  # The baseline the surviving-image follow-up compares against: the unmodified
-  # manifested artifacts, recomputed in their own process.
+  arm "S2" "with ONLY onnx/model.onnx removed, and separately with only its bytes corrupted at the same size, the server must be caught: a changed label, a vector beyond 1e-5 of the manifested recomputation, or a malformed vector where the unmutated image answers correctly (SMI-7355)"
+  applied "docker build THREE images FROM $IMAGE (removal, header corruption, weight-region corruption); each runs the served cli entrypoint directly (--entrypoint node) so the seed-manifest gate does not pre-empt the model arm; scratch volume as cwd; --network none; TRANSFORMERS_CACHE as production; the unmutated image runs the same plan as the paired control; each mutant is scored by s2-score.mjs; each image is removed afterwards"
+  S2_TC=/opt/ruflo-seed/node_modules/@huggingface/transformers/.cache
+  _cache=$S2_TC/Xenova/all-MiniLM-L6-v2/onnx/model.onnx
+  # W0-3: a second text built from the token rows the weight-region window overwrites,
+  # read from the UNMUTATED model. Without it that mutant answers necessity-probe
+  # identically (plan § Wave 0 Results, Q3).
+  run_capture _win "$EVD/necessity-window.json" docker run --rm --network none -v "$REPO_ROOT/scripts":/scripts:ro \
+    --entrypoint node "$IMAGE" /scripts/ruflo-acceptance/s2-window.mjs --model "$_cache" \
+    --tokenizer "$S2_TC/Xenova/all-MiniLM-L6-v2/tokenizer.json" --seek-kib 20000 --count-kib 64
+  _wtext="$(node -e 'const l=require("fs").readFileSync(process.argv[1],"utf8").trim().split("\n").pop();const j=JSON.parse(l);if(!j.ok)process.exit(3);process.stdout.write(j.text)' "$EVD/necessity-window.json" 2>/dev/null)" || _wtext=""
+  if [ -z "$_wtext" ]; then
+    limitation "S2 window text unavailable (rc=$_win, see $EVD/necessity-window.json): every mutant is asked necessity-probe only, so the weight-region mutant is expected to survive"
+  else
+    observation "S2 window text" "$_wtext"
+  fi
+  node -e 'const [f,...t]=process.argv.slice(1);const g=(x)=>({label:"generate:"+(x===t[0]?x:"window-hit"),params:{name:"embeddings_generate",arguments:{text:x,hyperbolic:false,normalize:true}}});require("fs").writeFileSync(f,JSON.stringify([{label:"bridge_status",params:{name:"memory_bridge_status",arguments:{}}},{label:"init",params:{name:"embeddings_init",arguments:{hyperbolic:false,force:true}}},...t.filter(Boolean).map(g)])+"\n")' \
+    "$EVD/necessity-plan.json" necessity-probe "$_wtext"
+  # The baseline every text is compared against: the unmodified manifested artifacts,
+  # recomputed in their own process.
+  set -- --text necessity-probe
+  [ -n "$_wtext" ] && set -- "$@" --text "$_wtext"
   run_capture _base "$EVD/necessity-baseline.log" \
     docker run --rm --network none -v "$HARNESS":/harness:ro -v "$SCRATCH":/scratch --entrypoint node "$IMAGE" \
     /harness/recompute.mjs --where container --transformers /opt/ruflo-seed/node_modules/@huggingface/transformers \
-    --cache /opt/ruflo-seed/node_modules/@huggingface/transformers/.cache --out /scratch/necessity-baseline.json --text necessity-probe
+    --cache "$S2_TC" --out /scratch/necessity-baseline.json "$@"
   cp "$SCRATCH/necessity-baseline.json" "$EVD/necessity-baseline.json" 2>/dev/null || printf '{}\n' >"$EVD/necessity-baseline.json"
+  # The paired control (W0-2): the unmutated image, same plan, same environment. A mutant's
+  # malformed vector counts as a kill only where this run answers that text correctly.
+  seed_s2_run control "$IMAGE"
+  _ctl="$(seed_s2_score control)"
+  case "$_ctl" in SURVIVED*) ok=0 ;; *) ok=1 ;; esac
+  predicate "S2 paired control" "$ok" "the unmutated image answers every S2 text within 1e-5 of the recomputation (scored against itself)" "$_ctl"
   seed_necessity_image "nomodel" "RUN rm $_cache" "model.onnx removed"
   # conv=notrunc keeps the file length identical, so these arms differ from the
   # removal arm in bytes alone -- "only its bytes corrupted", as § 2 words it.
