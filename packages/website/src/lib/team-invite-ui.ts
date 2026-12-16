@@ -20,7 +20,7 @@ import {
   type PendingInvitation,
 } from './team-invitations'
 
-// SMI-6636 Wave 1a: `TeamMemberRow` and `Viewer` moved to the `.types.ts`
+// SMI-6653: `TeamMemberRow` and `Viewer` moved to the `.types.ts`
 // sibling when this file crossed the 500-line pre-commit gate. Re-exported here
 // so existing importers of `team-invite-ui` keep resolving — the split is a
 // file-length remedy, not an API change.

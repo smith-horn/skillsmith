@@ -2,7 +2,7 @@
  * Shared types for the team-members / team-invite UI wiring.
  * @module lib/team-invite-ui.types
  *
- * Split out of `team-invite-ui.ts` (SMI-6636 Wave 1a) when that file crossed the
+ * Split out of `team-invite-ui.ts` (SMI-6653) when that file crossed the
  * 500-line pre-commit gate. Types rather than helpers, matching the existing
  * `auth-callback-handler.types.ts` sibling convention in this directory. These
  * are consumed by `members.astro` as well as by the UI module, so a types file
