@@ -51,6 +51,9 @@ function textsOf(mutant, control) {
 /** { kind: 'accepted', maxAbsDiff } | { kind: 'rejected', reason } | { kind: 'unanswered', reason } */
 function judge(response, baselineVec) {
   if (!response) return { kind: 'unanswered', reason: 'no response for this text' }
+  if (response.message?.result?.isError === true) {
+    return { kind: 'unanswered', reason: 'tool result isError' }
+  }
   if (response.message?.error) {
     return {
       kind: 'unanswered',
@@ -73,14 +76,24 @@ function judge(response, baselineVec) {
  * @returns {{ verdict: 'KILLED'|'SURVIVED'|'NEVER_ANSWERED', reason: string, perText: object[], label: unknown }}
  */
 export function scoreS2({ mutant, control, baseline }) {
-  const statusOf = (probe) =>
-    (probe?.responses ?? []).find((r) => r?.params?.name === 'memory_bridge_status')?.parsed ?? null
-  const status = statusOf(mutant)
-  if (status === null || typeof status !== 'object') {
+  // The status reply is judged by the same validity rules as a vector reply (PR 3379 gate):
+  // a JSON-RPC error, an isError tool result, or success:false is a failed answer, so a
+  // label it carries is not evidence about the model and can never be a kill.
+  const statusResp = (mutant?.responses ?? []).find(
+    (r) => r?.params?.name === 'memory_bridge_status'
+  )
+  const status = statusResp?.parsed ?? null
+  const failed = statusResp?.message?.error
+    ? `JSON-RPC error ${JSON.stringify(statusResp.message.error)}`
+    : statusResp?.message?.result?.isError === true
+      ? 'tool result isError'
+      : status !== null && typeof status === 'object' && status.success === false
+        ? 'success false'
+        : null
+  if (status === null || typeof status !== 'object' || failed) {
     return {
       verdict: 'NEVER_ANSWERED',
-      reason:
-        'the mutant never answered memory_bridge_status (M-12): not attributable to the mutation',
+      reason: `the mutant never answered memory_bridge_status (M-12${failed ? `: ${failed}` : ''}): not attributable to the mutation`,
       perText: [],
       label: null,
     }

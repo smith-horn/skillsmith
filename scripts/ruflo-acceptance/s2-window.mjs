@@ -32,6 +32,50 @@ function varint(n) {
   return Buffer.from(out)
 }
 
+/** Read a protobuf varint at `pos`: { value, next } or null when it runs off the buffer or past 8 bytes. */
+function readVarint(buf, pos) {
+  let value = 0
+  let mul = 1
+  for (let i = pos; i < buf.length && i < pos + 8; i += 1) {
+    value += (buf[i] & 127) * mul
+    if ((buf[i] & 128) === 0) return { value, next: i + 1 }
+    mul *= 128
+  }
+  return null
+}
+
+/**
+ * Walk a TensorProto's fields from `pos` (just after its name field) until field 9
+ * (raw_data). Each field is skipped by its wire type: 0 varint, 1 fixed64, 2 length-
+ * delimited, 5 fixed32. Returns { start, length } or null on anything malformed, on
+ * another name field (the next tensor), or after MAX_FIELDS fields.
+ */
+const MAX_FIELDS = 16
+function rawDataAfter(buf, pos) {
+  let p = pos
+  for (let n = 0; n < MAX_FIELDS && p < buf.length; n += 1) {
+    const key = readVarint(buf, p)
+    if (!key) return null
+    const field = Math.floor(key.value / 8)
+    const wire = key.value % 8
+    p = key.next
+    if (field === 8) return null
+    if (wire === 2) {
+      const len = readVarint(buf, p)
+      if (!len || len.next + len.value > buf.length) return null
+      if (field === 9) return { start: len.next, length: len.value }
+      p = len.next + len.value
+    } else if (wire === 0) {
+      const v = readVarint(buf, p)
+      if (!v) return null
+      p = v.next
+    } else if (wire === 1) p += 8
+    else if (wire === 5) p += 4
+    else return null
+  }
+  return null
+}
+
 /**
  * @param {Buffer} model the unmutated onnx/model.onnx
  * @param {Record<string, number>} vocab tokenizer.json model.vocab (token -> id)
@@ -42,18 +86,24 @@ export function locateWindow(model, vocab, { seekBytes, countBytes, dim = 384 })
   if (rows === 0) return { ok: false, reason: 'empty vocabulary' }
   const rowBytes = dim * BYTES_PER_FLOAT
   const tableBytes = rows * rowBytes
-  // TensorProto.raw_data is field 9, length-delimited: tag 0x4a, then the byte length.
-  const tag = Buffer.concat([Buffer.from([0x4a]), varint(tableBytes)])
+  // The table's TensorProto: its `name` (field 8, length-delimited: tag 0x42, length, bytes)
+  // must occur exactly once as a real field, and its `raw_data` (field 9) is found by walking
+  // that message's following fields by wire type, never by byte search (PR 3379 gate), so
+  // a tag-like byte run inside another field's payload cannot be taken for it.
   const name = Buffer.from(TABLE)
-  let start = -1
-  for (let at = model.indexOf(name); at >= 0; at = model.indexOf(name, at + 1)) {
-    const t = model.indexOf(tag, at)
-    if (t >= 0 && t - at < 256) {
-      start = t + tag.length
-      break
-    }
+  const nameField = Buffer.concat([Buffer.from([0x42]), varint(name.length), name])
+  const hits = []
+  for (let at = model.indexOf(nameField); at >= 0; at = model.indexOf(nameField, at + 1))
+    hits.push(at)
+  if (hits.length !== 1) {
+    return { ok: false, reason: `expected one ${TABLE} name field, found ${hits.length}` }
   }
-  if (start < 0) return { ok: false, reason: `no ${TABLE} raw_data of ${tableBytes} bytes found` }
+  const raw = rawDataAfter(model, hits[0] + nameField.length)
+  if (!raw) return { ok: false, reason: `no raw_data field follows the ${TABLE} name field` }
+  if (raw.length !== tableBytes) {
+    return { ok: false, reason: `${TABLE} raw_data is ${raw.length} bytes, expected ${tableBytes}` }
+  }
+  const start = raw.start
   const end = start + tableBytes
   if (seekBytes < start || seekBytes + countBytes > end) {
     return {

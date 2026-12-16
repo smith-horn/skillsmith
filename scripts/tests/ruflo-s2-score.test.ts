@@ -172,6 +172,26 @@ describe('labels and the tolerance (W0-4: 1e-5, as literals)', () => {
   it('a malformed label (not a string) never kills; with perfect vectors it is NEVER_ANSWERED', () => {
     expect(score(status(7)(CONTROL)).verdict).toBe('NEVER_ANSWERED')
   })
+  // PR 3379 gate: a failed status reply's label is not evidence. Each carries `mock`, which
+  // would kill if it were read (control: the 'mock' test above).
+  it('a status reply with success:false is NEVER_ANSWERED, even carrying a non-onnx label', () => {
+    const p = status('mock')(CONTROL)
+    const r = p.responses.find((x) => x.label === 'bridge_status') as Resp
+    r.parsed = { ...(r.parsed as object), success: false }
+    expect(score(p).verdict).toBe('NEVER_ANSWERED')
+  })
+  it('a status reply that is a JSON-RPC error is NEVER_ANSWERED, even with a parsed non-onnx label', () => {
+    const p = status('mock')(CONTROL)
+    const r = p.responses.find((x) => x.label === 'bridge_status') as Resp
+    r.message = { ...r.message, error: { code: -32000, message: 'x' } }
+    expect(score(p).verdict).toBe('NEVER_ANSWERED')
+  })
+  it('a status reply flagged isError is NEVER_ANSWERED, even with a non-onnx label', () => {
+    const p = status('mock')(CONTROL)
+    const r = p.responses.find((x) => x.label === 'bridge_status') as Resp
+    r.message = { ...r.message, result: { ...(r.message.result as object), isError: true } }
+    expect(score(p).verdict).toBe('NEVER_ANSWERED')
+  })
   const shift = (d: number) =>
     withGen(CONTROL, WT, vec(baseVec(WT).map((x, i) => (i === 5 ? x + d : x))))
   it('0.9e-5 off survives; 1.1e-5 off is KILLED', () => {
@@ -217,15 +237,38 @@ describe('s2-window: the text is built from rows the corruption window overwrite
       out.push((v & 127) | 128)
     }
   }
-  const prefix = Buffer.concat([
-    Buffer.alloc(100),
-    Buffer.from('embeddings.word_embeddings.weight'),
-    Buffer.from([0x4a]),
-    varint(tableBytes),
-  ])
+  // The TensorProto as ONNX serialises it: name (field 8), data_type (field 2, varint),
+  // then raw_data (field 9, tag 0x4a, varint length).
+  const NAME = Buffer.from('embeddings.word_embeddings.weight')
+  const nameField = Buffer.concat([Buffer.from([0x42]), varint(NAME.length), NAME])
+  const dataType = Buffer.from([0x10, 0x01])
+  const rawTag = Buffer.concat([Buffer.from([0x4a]), varint(tableBytes)])
+  const prefix = Buffer.concat([Buffer.alloc(100), nameField, dataType, rawTag])
   const model = Buffer.concat([prefix, Buffer.alloc(tableBytes), Buffer.alloc(50)])
   const start = prefix.length
   const row = DIM * 4
+  it('a decoy raw_data tag inside another field after the name is skipped, not taken (PR 3379 gate)', () => {
+    // doc_string (field 13, tag 0x6a) whose payload is exactly a raw_data tag and length:
+    // a byte search for the tag would start the table 2 bytes into this field.
+    const decoyPayload = Buffer.concat([rawTag, Buffer.alloc(6)])
+    const decoy = Buffer.concat([Buffer.from([0x6a]), varint(decoyPayload.length), decoyPayload])
+    const pre = Buffer.concat([Buffer.alloc(100), nameField, decoy, dataType, rawTag])
+    const m = Buffer.concat([pre, Buffer.alloc(tableBytes), Buffer.alloc(50)])
+    const r = locateWindow(m, vocab, {
+      seekBytes: pre.length + 2 * row,
+      countBytes: 8 * row,
+      dim: DIM,
+    })
+    expect(r.ok).toBe(true)
+    expect(r.tableStart).toBe(pre.length)
+    expect([r.firstRow, r.lastRow]).toEqual([2, 9])
+  })
+  it('two name fields for the table are refused, not resolved to either', () => {
+    const m = Buffer.concat([nameField, prefix, Buffer.alloc(tableBytes)])
+    expect(
+      locateWindow(m, vocab, { seekBytes: start + 2 * row, countBytes: 8 * row, dim: DIM }).reason
+    ).toContain('expected one')
+  })
   it('a window over rows 2..9 yields whole words from rows 3..8 (edge rows skipped, ## pieces skipped)', () => {
     const r = locateWindow(model, vocab, {
       seekBytes: start + 2 * row,
