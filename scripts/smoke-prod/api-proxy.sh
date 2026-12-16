@@ -78,7 +78,7 @@ check_api_proxy_header_fidelity() {
   t1=$(now_ms)
   ms=$((t1 - t0))
 
-  status=$(printf '%s' "$resp" | head -n1)
+  status=${resp%%$'\n'*}
   headers=$(printf '%s' "$resp" | tail -n +2)
 
   # Forward direction: 401 means the auth header was dropped and the request

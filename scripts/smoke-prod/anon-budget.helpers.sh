@@ -147,7 +147,7 @@ _anon_budget_reset() {
   local ip_hash="$1"
   local resp status
   resp=$(_anon_budget_adjust "$ip_hash" "-1") || true
-  status=$(printf '%s' "$resp" | head -n1)
+  status=${resp%%$'\n'*}
   case "$status" in
     2??) ;;
     *)

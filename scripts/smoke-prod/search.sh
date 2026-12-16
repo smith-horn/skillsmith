@@ -156,7 +156,7 @@ check_fuzzy_short_query_bounded() {
     -d "$payload") || true
   t1=$(now_ms)
   ms=$((t1 - t0))
-  status=$(printf '%s' "$resp" | head -n1)
+  status=${resp%%$'\n'*}
   body=$(printf '%s' "$resp" | tail -n +2)
 
   if [ "$status" != "200" ]; then
@@ -207,7 +207,7 @@ check_fuzzy_recall_short_token() {
     -d "$payload") || true
   t1=$(now_ms)
   ms=$((t1 - t0))
-  status=$(printf '%s' "$resp" | head -n1)
+  status=${resp%%$'\n'*}
   body=$(printf '%s' "$resp" | tail -n +2)
 
   if [ "$status" != "200" ]; then
@@ -244,7 +244,7 @@ check_recommend_fallback_2char() {
     -d "$payload") || true
   t1=$(now_ms)
   ms=$((t1 - t0))
-  status=$(printf '%s' "$resp" | head -n1)
+  status=${resp%%$'\n'*}
   body=$(printf '%s' "$resp" | tail -n +2)
 
   case "$status" in
@@ -310,7 +310,7 @@ check_fuzzy_normal_query_no_regression() {
     -d "$payload") || true
   t1=$(now_ms)
   ms=$((t1 - t0))
-  status=$(printf '%s' "$resp" | head -n1)
+  status=${resp%%$'\n'*}
   body=$(printf '%s' "$resp" | tail -n +2)
 
   if [ "$status" != "200" ]; then
@@ -363,7 +363,7 @@ check_fuzzy_stage2_fallback_recall() {
     -d "$payload") || true
   t1=$(now_ms)
   ms=$((t1 - t0))
-  status=$(printf '%s' "$resp" | head -n1)
+  status=${resp%%$'\n'*}
   body=$(printf '%s' "$resp" | tail -n +2)
 
   if [ "$status" != "200" ]; then
