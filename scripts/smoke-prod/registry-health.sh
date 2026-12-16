@@ -60,7 +60,7 @@ _check_tier1_skill() {
   t1=$(now_ms)
   ms=$((t1 - t0))
 
-  status=$(printf '%s' "$resp" | head -n1)
+  status=${resp%%$'\n'*}
   body=$(printf '%s' "$resp" | tail -n +2)
 
   # Parse JSON response. Extract trust_tier and repo_url fields.
@@ -212,7 +212,7 @@ check_private_registry_get_requires_jwt() {
   out=$(with_retry _private_registry_get_probe "$url")
   t1=$(now_ms)
   ms=$((t1 - t0))
-  status=$(printf '%s' "$out" | head -n1)
+  status=${out%%$'\n'*}
   headers=$(printf '%s' "$out" | tail -n +2 | tr -d '\r')
 
   if [ "$status" != "401" ]; then
@@ -275,7 +275,7 @@ check_registry_sync_requires_team_tier() {
   t1=$(now_ms)
   ms=$((t1 - t0))
 
-  status=$(printf '%s' "$resp" | head -n1)
+  status=${resp%%$'\n'*}
   body=$(printf '%s' "$resp" | tail -n +2)
 
   if [ "$status" != "403" ]; then

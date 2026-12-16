@@ -93,7 +93,7 @@ http_body() {
 with_retry() {
   local out first
   if out=$("$@" 2>&1); then
-    first=$(printf '%s' "$out" | head -n1)
+    first=${out%%$'\n'*}
     if [[ "$first" != "000" ]]; then
       printf '%s' "$out"
       return 0

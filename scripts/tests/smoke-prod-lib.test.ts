@@ -44,8 +44,8 @@
  *     http_status/the probes all emit).
  */
 import { describe, it, expect } from 'vitest'
-import { execFileSync } from 'node:child_process'
-import { readFileSync, writeFileSync, rmSync } from 'node:fs'
+import { execFileSync, spawnSync } from 'node:child_process'
+import { readFileSync, readdirSync, writeFileSync, rmSync } from 'node:fs'
 import { dirname, resolve, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { tmpdir } from 'node:os'
@@ -204,6 +204,65 @@ describe('smoke-prod/lib.sh — with_retry matches only the status token (SMI-62
     })
     expect(out).not.toContain('retrying in 2s')
     expect(out).toContain('line with 000 embedded')
+  })
+
+  // SMI-7363: with_retry took the status line with `printf | head -n1`.
+  // Under pipefail, head exiting after line one kills printf with SIGPIPE
+  // once the output outgrows the pipe buffer, and set -e ended the caller
+  // with 141 and no message. A 300 KB body made that fail on every trial
+  // measured; the status must come from the string itself, with no pipe.
+  it('survives a body larger than the pipe buffer under set -euo pipefail', () => {
+    const script = `
+      set -euo pipefail
+      . "$LIB_SH"
+      big=$(head -c 300000 /dev/zero | tr '\\0' x)
+      fake_call() {
+        printf '200\\n%s\\nEND-MARKER' "$big"
+      }
+      # Call it directly, as the failing CI test did: inside $(...) bash
+      # drops set -e (no inherit_errexit), which would hide the 141.
+      with_retry fake_call
+      printf '\\nRC-OK'
+    `
+    const r = spawnSync('bash', ['-c', script], {
+      encoding: 'utf-8',
+      env: { ...process.env, LIB_SH },
+      maxBuffer: 4 * 1024 * 1024,
+    })
+    expect({ status: r.status, signal: r.signal }).toEqual({ status: 0, signal: null })
+    const out = r.stdout
+    expect(out.length).toBe(300021)
+    expect(out.endsWith('\nEND-MARKER\nRC-OK')).toBe(true)
+    expect(out).not.toContain('retrying in 2s')
+  })
+})
+
+describe('smoke-prod scripts never pipe into head (SMI-7363)', () => {
+  const HEAD_PIPE = /\|\s*head\b/
+  it('the pattern catches the shape it guards against', () => {
+    expect(HEAD_PIPE.test(`first=$(printf '%s' "$out" | head -n1)`)).toBe(true)
+    expect(HEAD_PIPE.test(`x=$(printf '%s' "$b" | tr -d '\\n' |head -c 500)`)).toBe(true)
+    expect(HEAD_PIPE.test(`status=\${resp%%$'\\n'*}`)).toBe(false)
+  })
+
+  it('finds no `| head` in scripts/smoke-prod.sh or scripts/smoke-prod/*.sh', () => {
+    const files = [
+      SMOKE_PROD_SH,
+      ...readdirSync(SMOKE_PROD_DIR)
+        .filter((f) => f.endsWith('.sh'))
+        .map((f) => join(SMOKE_PROD_DIR, f)),
+    ]
+    // Presence control: lib.sh and website.sh are both in the scanned set.
+    expect(files).toContain(LIB_SH)
+    expect(files).toContain(join(SMOKE_PROD_DIR, 'website.sh'))
+    const offenders = files.flatMap((f) =>
+      readFileSync(f, 'utf-8')
+        .split('\n')
+        .map((line, i) => ({ f, n: i + 1, line }))
+        .filter(({ line }) => !line.trimStart().startsWith('#') && HEAD_PIPE.test(line))
+        .map(({ f, n, line }) => `${f}:${n}: ${line.trim()}`)
+    )
+    expect(offenders.join('\n')).toBe('')
   })
 })
 
