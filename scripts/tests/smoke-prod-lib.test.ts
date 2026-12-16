@@ -42,6 +42,13 @@
  *     "transient failure, retrying in 2s..." line despite a 200 status).
  *     The fix matches only the first line (the status token http_body/
  *     http_status/the probes all emit).
+ *
+ * SMI-7363 NO PIPE INTO head: `printf '%s' "$out" | head -n1` under
+ *     pipefail returns 141 when head exits before printf finishes writing,
+ *     which killed a directly-called with_retry. Every smoke-prod script
+ *     now takes the first line with a parameter expansion; one test drives
+ *     with_retry with a body larger than the pipe buffer, and a static guard
+ *     keeps `| head` out of the smoke-prod scripts.
  */
 import { describe, it, expect } from 'vitest'
 import { execFileSync, spawnSync } from 'node:child_process'
