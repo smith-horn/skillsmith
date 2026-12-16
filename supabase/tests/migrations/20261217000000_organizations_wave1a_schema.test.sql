@@ -7,7 +7,9 @@
 --   O-9       org_secret schema-USAGE denial, service_role included (§3.4a, §5.4)
 --   O-10      at most one ACTIVE agreement per org (ADR-160 §1)
 --   O-11      service_role holds exactly SELECT/INSERT/UPDATE/DELETE (ADR-182), behaviourally too
---   O-12      no API role holds EXECUTE on enforce_org_has_owner()
+--   O-12      no API role holds EXECUTE on either owner-enforcement function
+--   O-13      an active or suspended organization must have an owner at commit
+--   O-14      an organization_companies row must point at a team its own org provisioned
 --
 -- Runner (local db-only stack after `supabase db reset --no-seed`; -i is required, or stdin
 -- never reaches psql and the run prints nothing):
@@ -446,6 +448,24 @@ BEGIN
                       'assertions above prove nothing', v_tbl;
     END IF;
     v_control := v_control + 1;
+
+    -- Exactly one policy, and it is the RESTRICTIVE deny-all for both client roles. A second
+    -- (permissive) policy, a dropped one, or a USING clause other than false all fail here.
+    IF (SELECT count(*) FROM pg_policy WHERE polrelid = ('public.' || v_tbl)::REGCLASS) <> 1
+       OR NOT EXISTS (
+         SELECT 1 FROM pg_policy p
+          WHERE p.polrelid = ('public.' || v_tbl)::REGCLASS
+            AND p.polname = v_tbl || '_deny_clients'
+            AND NOT p.polpermissive
+            AND p.polcmd = '*'
+            AND pg_get_expr(p.polqual, p.polrelid) = 'false'
+            AND pg_get_expr(p.polwithcheck, p.polrelid) = 'false'
+            AND p.polroles @> ARRAY['anon'::REGROLE, 'authenticated'::REGROLE]::OID[]
+            AND cardinality(p.polroles) = 2
+       ) THEN
+      RAISE EXCEPTION 'O-8 FAIL: public.% does not carry exactly one RESTRICTIVE deny-all policy '
+                      'for anon and authenticated', v_tbl;
+    END IF;
   END LOOP;
 
   -- Denominator, reported rather than assumed: a sweep over an empty or short list is the
@@ -667,22 +687,159 @@ BEGIN;
 DO $$
 DECLARE
   v_role TEXT;
+  v_fn   TEXT;
+  v_seen INTEGER := 0;
 BEGIN
-  IF to_regprocedure('public.enforce_org_has_owner()') IS NULL THEN
-    RAISE EXCEPTION 'O-12 FAIL: public.enforce_org_has_owner() does not exist';
+  FOREACH v_fn IN ARRAY ARRAY['public.enforce_org_has_owner()',
+                              'public.enforce_org_requires_owner()'] LOOP
+    IF to_regprocedure(v_fn) IS NULL THEN
+      RAISE EXCEPTION 'O-12 FAIL: % does not exist', v_fn;
+    END IF;
+    FOREACH v_role IN ARRAY ARRAY['anon', 'authenticated', 'service_role'] LOOP
+      IF has_function_privilege(v_role, v_fn, 'EXECUTE') THEN
+        RAISE EXCEPTION 'O-12 FAIL: % holds EXECUTE on % -- the revoke must name PUBLIC, or '
+                        'every role keeps it by inheritance', v_role, v_fn;
+      END IF;
+    END LOOP;
+    -- Known-positive: the owner keeps EXECUTE, so a false above is not an instrument that only
+    -- ever answers false.
+    IF NOT has_function_privilege('postgres', v_fn, 'EXECUTE') THEN
+      RAISE EXCEPTION 'O-12 FAIL (control): postgres lacks EXECUTE on %, so the denials prove '
+                      'nothing', v_fn;
+    END IF;
+    v_seen := v_seen + 1;
+  END LOOP;
+  IF v_seen <> 2 THEN
+    RAISE EXCEPTION 'O-12 FAIL: checked % functions, expected 2', v_seen;
   END IF;
-  FOREACH v_role IN ARRAY ARRAY['anon', 'authenticated', 'service_role'] LOOP
-    IF has_function_privilege(v_role, 'public.enforce_org_has_owner()', 'EXECUTE') THEN
-      RAISE EXCEPTION 'O-12 FAIL: % holds EXECUTE on enforce_org_has_owner() -- the revoke must '
-                      'name PUBLIC, or every role keeps it by inheritance', v_role;
+  RAISE NOTICE 'O-12 PASS (% functions)', v_seen;
+END $$;
+ROLLBACK;
+
+-- =============================================================================
+-- ### O-13: an active or suspended organization must have an org_owner at commit.
+--
+-- trigger_org_requires_owner is DEFERRABLE INITIALLY DEFERRED, so it fires at COMMIT -- which
+-- these BEGIN ... ROLLBACK blocks never reach. `SET CONSTRAINTS ... IMMEDIATE` fires the queued
+-- events at that point instead, which is how each case below observes the commit-time check.
+-- Every case pairs a refusal with an acceptance, so a trigger that refuses everything fails too.
+-- =============================================================================
+BEGIN;
+DO $$
+DECLARE
+  v_user  UUID := gen_random_uuid();
+  v_org   TEXT;
+  v_case  TEXT;
+  v_hit   BOOLEAN;
+BEGIN
+  INSERT INTO auth.users (id, email, raw_app_meta_data, raw_user_meta_data)
+  VALUES (v_user, 'org-o13@example.com', '{"provider":"email"}'::jsonb, '{}'::jsonb);
+
+  -- (a) refused: an active organization committed with no owner.
+  v_hit := FALSE;
+  BEGIN
+    INSERT INTO public.organizations (name, slug) VALUES ('O13 a', 'o13-a');
+    SET CONSTRAINTS public.trigger_org_requires_owner IMMEDIATE;
+  EXCEPTION WHEN check_violation THEN v_hit := TRUE;
+  END;
+  SET CONSTRAINTS public.trigger_org_requires_owner DEFERRED;
+  IF NOT v_hit THEN
+    RAISE EXCEPTION 'O-13 FAIL (a): an active organization with no owner was accepted at commit';
+  END IF;
+
+  -- (b) accepted: the normal create path, organization then owner in one transaction.
+  INSERT INTO public.organizations (name, slug) VALUES ('O13 b', 'o13-b') RETURNING id INTO v_org;
+  INSERT INTO public.organization_members (org_id, user_id, role) VALUES (v_org, v_user, 'org_owner');
+  BEGIN
+    SET CONSTRAINTS public.trigger_org_requires_owner IMMEDIATE;
+  EXCEPTION WHEN check_violation THEN
+    RAISE EXCEPTION 'O-13 FAIL (b): organization-then-owner in one transaction was refused: %', SQLERRM;
+  END;
+  SET CONSTRAINTS public.trigger_org_requires_owner DEFERRED;
+
+  -- (c), (d) refused: an ended, ownerless organization (accepted: ended needs no owner) moved
+  -- back to an owner-requiring status.
+  FOREACH v_case IN ARRAY ARRAY['active', 'suspended'] LOOP
+    INSERT INTO public.organizations (name, slug, status)
+    VALUES ('O13 ' || v_case, 'o13-ended-' || v_case, 'ended') RETURNING id INTO v_org;
+    BEGIN
+      SET CONSTRAINTS public.trigger_org_requires_owner IMMEDIATE;
+    EXCEPTION WHEN check_violation THEN
+      RAISE EXCEPTION 'O-13 FAIL: an ended organization with no owner was refused: %', SQLERRM;
+    END;
+    SET CONSTRAINTS public.trigger_org_requires_owner DEFERRED;
+    v_hit := FALSE;
+    BEGIN
+      UPDATE public.organizations SET status = v_case WHERE id = v_org;
+      SET CONSTRAINTS public.trigger_org_requires_owner IMMEDIATE;
+    EXCEPTION WHEN check_violation THEN v_hit := TRUE;
+    END;
+    SET CONSTRAINTS public.trigger_org_requires_owner DEFERRED;
+    IF NOT v_hit THEN
+      RAISE EXCEPTION 'O-13 FAIL: ended -> % with no owner was accepted at commit', v_case;
     END IF;
   END LOOP;
-  -- Known-positive: the owner keeps EXECUTE, so a false above is not an instrument that only
-  -- ever answers false.
-  IF NOT has_function_privilege('postgres', 'public.enforce_org_has_owner()', 'EXECUTE') THEN
-    RAISE EXCEPTION 'O-12 FAIL (control): postgres lacks EXECUTE, so the denials prove nothing';
+
+  RAISE NOTICE 'O-13 PASS';
+END $$;
+ROLLBACK;
+
+-- =============================================================================
+-- ### O-14: an organization_companies row must point at a team its own org provisioned.
+--
+-- The composite FK (team_id, org_id) -> teams (id, provisioned_by_org_id). Without it, a direct
+-- service_role write could attach organization A to a self-serve team, or to a team that
+-- organization B provisioned. One acceptance and two refusals.
+-- =============================================================================
+BEGIN;
+DO $$
+DECLARE
+  v_user   UUID := gen_random_uuid();
+  v_org_a  TEXT;
+  v_org_b  TEXT;
+  v_team_a TEXT;
+  v_team_b TEXT;
+  v_self   TEXT;
+  v_hit    BOOLEAN;
+BEGIN
+  INSERT INTO auth.users (id, email, raw_app_meta_data, raw_user_meta_data)
+  VALUES (v_user, 'org-o14@example.com', '{"provider":"email"}'::jsonb, '{}'::jsonb);
+  INSERT INTO public.organizations (name, slug) VALUES ('O14 A', 'o14-a') RETURNING id INTO v_org_a;
+  INSERT INTO public.organizations (name, slug) VALUES ('O14 B', 'o14-b') RETURNING id INTO v_org_b;
+  INSERT INTO public.teams (name, provisioned_by_org_id) VALUES ('O14 team A', v_org_a)
+    RETURNING id INTO v_team_a;
+  INSERT INTO public.teams (name, provisioned_by_org_id) VALUES ('O14 team B', v_org_b)
+    RETURNING id INTO v_team_b;
+  INSERT INTO public.teams (name, owner_id) VALUES ('O14 self-serve', v_user)
+    RETURNING id INTO v_self;
+
+  -- accepted: A's company on A's team.
+  INSERT INTO public.organization_companies (org_id, team_id, external_company_id)
+  VALUES (v_org_a, v_team_a, 'ext-a');
+
+  -- refused: A's company on a self-serve team.
+  v_hit := FALSE;
+  BEGIN
+    INSERT INTO public.organization_companies (org_id, team_id, external_company_id)
+    VALUES (v_org_a, v_self, 'ext-self');
+  EXCEPTION WHEN foreign_key_violation THEN v_hit := TRUE;
+  END;
+  IF NOT v_hit THEN
+    RAISE EXCEPTION 'O-14 FAIL: organization A was attached to a self-serve team';
   END IF;
-  RAISE NOTICE 'O-12 PASS';
+
+  -- refused: A's company on the team organization B provisioned.
+  v_hit := FALSE;
+  BEGIN
+    INSERT INTO public.organization_companies (org_id, team_id, external_company_id)
+    VALUES (v_org_a, v_team_b, 'ext-b');
+  EXCEPTION WHEN foreign_key_violation THEN v_hit := TRUE;
+  END;
+  IF NOT v_hit THEN
+    RAISE EXCEPTION 'O-14 FAIL: organization A was attached to a team organization B provisioned';
+  END IF;
+
+  RAISE NOTICE 'O-14 PASS';
 END $$;
 ROLLBACK;
 
@@ -739,8 +896,10 @@ BEGIN
     RAISE EXCEPTION 'SUMMARY REFUSED: anon, authenticated or service_role holds USAGE on org_secret';
   END IF;
   IF has_function_privilege('anon', 'public.enforce_org_has_owner()', 'EXECUTE')
-     OR has_function_privilege('authenticated', 'public.enforce_org_has_owner()', 'EXECUTE') THEN
-    RAISE EXCEPTION 'SUMMARY REFUSED: a client role holds EXECUTE on enforce_org_has_owner()';
+     OR has_function_privilege('authenticated', 'public.enforce_org_has_owner()', 'EXECUTE')
+     OR has_function_privilege('anon', 'public.enforce_org_requires_owner()', 'EXECUTE')
+     OR has_function_privilege('authenticated', 'public.enforce_org_requires_owner()', 'EXECUTE') THEN
+    RAISE EXCEPTION 'SUMMARY REFUSED: a client role holds EXECUTE on an owner-enforcement function';
   END IF;
 
   RAISE NOTICE 'All organizations Wave 1a schema tests passed';
