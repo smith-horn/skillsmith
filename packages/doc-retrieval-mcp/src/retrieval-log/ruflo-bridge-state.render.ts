@@ -166,7 +166,31 @@ export function renderBridgeVerdictLine(
       now
     )
   }
-  // not-evaluated / unrecognized / malformed(detector) / any token outside the six
+  // SMI-7349: the vector verdicts. Each names its own remedy; none reads healthy.
+  if (entry.verdict === 'degraded-embeddings') {
+    return line(
+      `bridge DEGRADED: labelled '${entry.observedBackend ?? 'onnx'}' but the embedding is not the model's (${ageSuffix}): ${entry.reason}`,
+      // Not START_COMMAND: on a running service that is `compose up -d`, a no-op, and each
+      // session's server loads the model itself, so a restart repeats the same load.
+      `the served model files or cache are wrong: check them against the Dockerfile's verify digests (troubleshooting.md, [ruflo-bridge] row), then re-run: ${PROBE_COMMAND}`,
+      now
+    )
+  }
+  if (entry.verdict === 'reference-stale') {
+    return line(
+      `embedding check not run: the committed reference does not match the ruflo pin (${ageSuffix}): ${entry.reason}`,
+      `regenerate it: node scripts/ruflo-acceptance/make-embedding-fingerprint.mjs (procedure in its header), then re-run: ${PROBE_COMMAND}`,
+      now
+    )
+  }
+  if (entry.verdict === 'vector-invalid') {
+    return line(
+      `bridge returned no usable embedding (${ageSuffix}): ${entry.reason}`,
+      `re-run: ${PROBE_COMMAND}; if it repeats, treat the bridge as degraded and check the service's model files`,
+      now
+    )
+  }
+  // not-evaluated / unrecognized / malformed(detector) / any token outside the known set
   const { state, action } = detectorNotEvaluatedText(entry)
   return line(`${state} (${ageSuffix})`, action, now)
 }

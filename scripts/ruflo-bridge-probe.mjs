@@ -4,8 +4,11 @@
 // Spawns the served ruflo MCP server over stdio through
 // scripts/mcp-ruflo-launcher.sh (never any other path, so the launcher's own
 // acceptance checks run first and its stderr is available as a `reason`),
-// calls `memory_bridge_status`, pipes the payload through `bridgeVerdict()`
-// (scripts/lib/ruflo-bridge-verdict.mjs), and persists the returned verdict
+// calls `memory_bridge_status` and then `embeddings_generate` on a fixed text in
+// the same session, judges both with `embeddingVerdict()`
+// (scripts/lib/ruflo-embedding-fingerprint.mjs: the label via `bridgeVerdict()`,
+// then the vector against a committed reference -- SMI-7349, because a fallback
+// embedder can answer under an `onnx` label), and persists the returned verdict
 // and reason atomically to `~/.skillsmith/ruflo-bridge.state`.
 //
 // Invoked from `.husky/post-merge`, OUTSIDE its lockfile conditional (D1.1),
@@ -34,13 +37,21 @@
 //
 // Spec: docs/internal/implementation/smi-6744-bridge-verdict-consumer.md.
 
-import { execFileSync, spawn } from 'node:child_process'
+import { execFileSync } from 'node:child_process'
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import { isMainModule } from './lib/is-main-module.mjs'
-import { bridgeVerdict, DERIVED_FROM } from './lib/ruflo-bridge-verdict.mjs'
+import { DERIVED_FROM } from './lib/ruflo-bridge-verdict.mjs'
+import {
+  embeddingVerdict,
+  FINGERPRINT_FILE,
+  loadFingerprint,
+  readManifestedPin,
+} from './lib/ruflo-embedding-fingerprint.mjs'
+import { createBudget, NOMINAL, processStartMs } from './ruflo-bridge-probe.budget.mjs'
+import { callMemoryBridgeStatus } from './ruflo-bridge-probe.client.mjs'
 import { checkIndependentIdentity } from './ruflo-bridge-probe.identity.mjs'
 import {
   acquireBridgeLock,
@@ -113,21 +124,14 @@ export function extractLearningCounters(payload) {
   }
 }
 
-// ---- Deadlines, and why these numbers ------------------------------------
+// ---- Deadlines ------------------------------------------------------------
 // The invariant is that this writer never terminates without having written
 // something. The hook SIGTERMs at 60 s and SIGKILLs at 65 s, and SIGKILL
-// cannot write — so every internal deadline plus classification plus the
-// write must finish inside 60 s with margin. An earlier revision spent
-// 55 s + 10 s on the two status calls alone, which exceeded the SIGTERM
-// before classification began: the code gate found it as its second blocker.
-//
-// Budget: 30 s first call + 8 s second call + ~10 s for D4's own docker
-// probes (several 5 s ceilings, not all on the same path) = ~48 s, leaving
-// ~12 s for classification and the atomic write. The relationship that must
-// hold is FIRST + SECOND + D4 + write < SIGTERM < SIGKILL < stale-lock
-// threshold; changing any one of them requires re-checking the chain.
-const FIRST_CALL_MS = 30_000
-const SECOND_CALL_MS = 8_000
+// cannot write. SMI-7349 (plan R-2) replaced fixed per-call deadlines with one
+// budget from process start (./ruflo-bridge-probe.budget.mjs): every wait is
+// min(nominal, time left), so a long lock wait or a slow D4 shortens what
+// follows instead of pushing the write past the SIGTERM. The old comment here
+// put D4 at "~10 s"; its docker calls run in sequence and could reach 40 s.
 
 // ---- Host-resolved key (D3) -----------------------------------------------
 // Identical derivation to retrieval-autoheal.sh's MAIN_REPO resolution: the
@@ -154,119 +158,7 @@ export function resolveHostKey() {
   }
 }
 
-// ---- Minimal stdio JSON-RPC client (modeled on scripts/ruflo-acceptance/mcp-probe.mjs) ----
-function callMemoryBridgeStatus(timeoutMs) {
-  return new Promise((resolve) => {
-    const child = spawn(LAUNCHER, [], { stdio: ['pipe', 'pipe', 'pipe'] })
-    let buf = ''
-    let stderr = ''
-    const replies = new Map()
-    child.stdout.on('data', (d) => {
-      buf += d.toString('utf8')
-      let nl
-      while ((nl = buf.indexOf('\n')) >= 0) {
-        const line = buf.slice(0, nl)
-        buf = buf.slice(nl + 1)
-        if (!line.trim()) continue
-        try {
-          const msg = JSON.parse(line)
-          if (msg.id != null) replies.set(msg.id, msg)
-        } catch {
-          // a non-JSON stdout line is not a reply
-        }
-      }
-    })
-    child.stderr.on('data', (d) => {
-      stderr += d.toString('utf8')
-    })
-    let closed = null
-    child.on('close', (code, signal) => {
-      closed = { code, signal }
-    })
-    child.on('error', (e) => {
-      closed = { code: null, signal: null, spawnError: e.message }
-    })
-
-    const send = (o) => {
-      try {
-        child.stdin.write(`${JSON.stringify(o)}\n`)
-      } catch {
-        // the child may already be gone
-      }
-    }
-    const firstLauncherLine = () => {
-      const line = stderr.split('\n').find((l) => l.startsWith('[ruflo]'))
-      return line ?? (stderr.trim().split('\n')[0] || 'no stderr from the launcher')
-    }
-
-    const waitFor = (id, onDone) => {
-      const t0 = Date.now()
-      const iv = setInterval(() => {
-        if (replies.has(id)) {
-          clearInterval(iv)
-          onDone({ ok: true, message: replies.get(id) })
-        } else if (closed) {
-          clearInterval(iv)
-          onDone({ ok: false, reason: firstLauncherLine() })
-        } else if (Date.now() - t0 > timeoutMs) {
-          clearInterval(iv)
-          try {
-            child.kill('SIGTERM')
-          } catch {
-            // best-effort
-          }
-          onDone({ ok: false, reason: `timeout waiting for the server after ${timeoutMs}ms` })
-        }
-      }, 25)
-    }
-
-    send({
-      jsonrpc: '2.0',
-      id: 1,
-      method: 'initialize',
-      params: {
-        protocolVersion: '2024-11-05',
-        capabilities: {},
-        clientInfo: { name: 'ruflo-bridge-probe', version: '1' },
-      },
-    })
-    waitFor(1, (initResult) => {
-      if (!initResult.ok) return resolve(initResult)
-      send({ jsonrpc: '2.0', method: 'notifications/initialized', params: {} })
-      send({
-        jsonrpc: '2.0',
-        id: 2,
-        method: 'tools/call',
-        params: { name: 'memory_bridge_status', arguments: {} },
-      })
-      waitFor(2, (statusResult) => {
-        try {
-          child.stdin.end()
-        } catch {
-          // already gone
-        }
-        setTimeout(() => {
-          try {
-            child.kill('SIGTERM')
-          } catch {
-            // already gone
-          }
-        }, 500)
-        if (!statusResult.ok) return resolve(statusResult)
-        const msg = statusResult.message
-        if (msg.error) {
-          return resolve({ ok: false, reason: `JSON-RPC error: ${JSON.stringify(msg.error)}` })
-        }
-        try {
-          const parsed = JSON.parse(msg.result.content[0].text)
-          resolve({ ok: true, payload: parsed })
-        } catch (e) {
-          resolve({ ok: false, reason: `unparseable tool result: ${e.message}` })
-        }
-      })
-    })
-  })
-}
+// ---- Stdio JSON-RPC client: ./ruflo-bridge-probe.client.mjs (SMI-7349 split) ----
 
 // ---- D4: independent identity + write-free freshness fallback -------------
 //
@@ -275,32 +167,46 @@ function callMemoryBridgeStatus(timeoutMs) {
 // passed in so there is exactly one definition of each.
 
 // ---- main -------------------------------------------------------------
+//
+// SMI-7349 (PR 3377 gate): main()'s body is runProbe(d), with every side effect
+// passed in, so tests drive the real orchestration: the lock wait, the budget,
+// the fingerprint reply reaching embeddingVerdict, the written entry, and the
+// exit code. main() passes the real dependencies (realDeps(), below).
+//
+// Exit codes are this writer's, not the detector's: 0 for every RECORDED verdict
+// (healthy, degraded, degraded-embeddings, reference-stale, vector-invalid,
+// unverified, ...), 2 only when the verdict is `unreadable`. The hook ignores the
+// code by design (header, D1.1); a recorded verdict reaches the reader through the
+// state file and the banner.
 
-async function main() {
-  if (process.env[BRIDGE_PROBE_DISABLE_VAR] === '1') {
-    return 0
-  }
-
-  const key = resolveHostKey()
+export async function runProbe(d) {
+  const { budget, key } = d
   const logLines = []
-  const log = (line) => logLines.push(`${new Date().toISOString()} ${line}`)
+  const log = (line) => logLines.push(`${new Date(d.now()).toISOString()} ${line}`)
 
-  const handle = await acquireBridgeLock()
+  // The lock wait is inside the one deadline: a live holder past it means this
+  // process logs and exits before the hook's SIGTERM, instead of being killed
+  // mid-wait with nothing written (the holder writes the state).
+  const handle = await d.acquireBridgeLock(budget.remaining())
   if (!handle) {
     log('lock not acquired within budget — another probe is live; exiting without probing')
-    flushLog(logLines)
+    d.flushLog(logLines)
     return 0
   }
 
   try {
-    const prior = readState()[key] ?? null
-    if (!shouldProbe(prior, Date.now())) {
+    const prior = d.readState()[key] ?? null
+    if (!d.shouldProbe(prior, d.now())) {
       log(`debounced — prior entry at ${prior?.evaluatedAt} is within the 24h window`)
       return 0
     }
 
-    log('probing memory_bridge_status via the launcher')
-    const first = await callMemoryBridgeStatus(FIRST_CALL_MS)
+    log('probing memory_bridge_status and embeddings_generate via the launcher')
+    const firstMs = budget.slice(NOMINAL.firstCall)
+    const first =
+      firstMs > 0
+        ? await d.callMemoryBridgeStatus(LAUNCHER, firstMs, () => budget.slice(NOMINAL.generate))
+        : { ok: false, reason: 'probe deadline reached before the server was asked (lock wait)' }
     let entry
     let exitCode = 0
 
@@ -311,7 +217,7 @@ async function main() {
       // "could not ask" treatment the counters themselves get.
       const fold = foldLiveness(prior, null, null, null)
       entry = {
-        evaluatedAt: new Date().toISOString(),
+        evaluatedAt: new Date(d.now()).toISOString(),
         verdict: 'unreadable',
         reason: first.reason,
         observedBackend: null,
@@ -327,27 +233,36 @@ async function main() {
       }
       exitCode = UNREADABLE_EXIT
     } else {
-      try {
-        mkdirSync(dirname(resolveBridgePayloadPath()), { recursive: true })
-        writeFileSync(resolveBridgePayloadPath(), `${JSON.stringify(first.payload, null, 2)}\n`)
-      } catch {
-        // side-file write is diagnostic only — never block on it
-      }
-      const verdict = bridgeVerdict(first.payload)
+      d.writePayload(first.payload)
+      // SMI-7349: the label verdict, then the vector against the committed reference.
+      const generate = first.generate
+      if (generate && !generate.ok) log(`fingerprint call failed: ${generate.reason}`)
+      const verdict = embeddingVerdict({
+        status: first.payload,
+        reply: generate?.ok ? generate.reply : null,
+        fingerprint: d.loadFingerprint(),
+        pin: d.readPin(),
+      })
+      log(
+        verdict.vector
+          ? `fingerprint: ${verdict.vector.verdict} maxAbsDiff=${verdict.vector.maxAbsDiff ?? 'n/a'} -- ${verdict.vector.reason}`
+          : `fingerprint: not compared (label verdict ${verdict.verdict})`
+      )
       const { patternsLearned, trajectoriesRecorded } = extractLearningCounters(first.payload)
 
       let finalVerdict = verdict.verdict
-      let finalReason = verdict.reason
+      let finalReason =
+        verdict.verdict === 'vector-invalid' && generate && !generate.ok
+          ? `${verdict.reason}: ${generate.reason}`
+          : verdict.reason
       if (finalVerdict === 'healthy' || finalVerdict === 'degraded') {
-        const second = await callMemoryBridgeStatus(SECOND_CALL_MS)
+        const secondMs = budget.slice(NOMINAL.secondCall)
+        const second =
+          secondMs > 0
+            ? await d.callMemoryBridgeStatus(LAUNCHER, secondMs)
+            : { ok: false, reason: 'probe deadline reached' }
         const secondTotal = second.ok ? second.payload?.agentdb?.totalEntries : undefined
-        const d4 = checkIndependentIdentity(first.payload, secondTotal, log, {
-          execFileSync,
-          readFileSync,
-          CONTAINER_NAME,
-          AGENTDB_DB_PATH,
-          AUTHORITY_FILE,
-        })
+        const d4 = d.checkIdentity(first.payload, secondTotal, log, budget.child(NOMINAL.d4))
         // Three outcomes, never two. 'contradicted' is an active problem and
         // reads as degraded; 'inconclusive' is the could-not-ask case and gets
         // its OWN verdict rather than passing as healthy — collapsing it into
@@ -376,7 +291,7 @@ async function main() {
         producerPresentThisProbe
       )
       entry = {
-        evaluatedAt: new Date().toISOString(),
+        evaluatedAt: new Date(d.now()).toISOString(),
         verdict: finalVerdict,
         reason: finalReason,
         observedBackend: verdict.observed?.['agentdb.embeddingBackend'] ?? null,
@@ -393,14 +308,62 @@ async function main() {
       log(`verdict: ${finalVerdict} -- ${finalReason}`)
     }
 
-    const wrote = writeEntryIfOwned(key, entry, handle)
+    const wrote = d.writeEntryIfOwned(key, entry, handle)
     if (!wrote) {
       log('write refused — this probe no longer owns the lock (a replacement took over)')
     }
     return exitCode
   } finally {
-    releaseBridgeLock(handle)
-    flushLog(logLines)
+    d.releaseBridgeLock(handle)
+    d.flushLog(logLines)
+  }
+}
+
+/**
+ * The real dependencies runProbe() is driven with outside tests. `io` exists so a
+ * test can check this wiring itself (what D4 is handed) without touching docker
+ * or the authority file; production calls realDeps() with no argument.
+ */
+export function realDeps(io = { execFileSync, readFileSync }) {
+  return {
+    budget: createBudget(processStartMs()),
+    key: resolveHostKey(),
+    now: Date.now,
+    acquireBridgeLock: (timeoutMs) => acquireBridgeLock(timeoutMs),
+    releaseBridgeLock,
+    readState,
+    shouldProbe,
+    writeEntryIfOwned,
+    callMemoryBridgeStatus,
+    loadFingerprint: () => loadFingerprint(FINGERPRINT_FILE),
+    readPin: () => readManifestedPin(join(HERE, '..')),
+    writePayload,
+    flushLog,
+    checkIdentity: (payload, secondTotal, log, budget) =>
+      checkIndependentIdentity(payload, secondTotal, log, {
+        execFileSync: io.execFileSync,
+        readFileSync: io.readFileSync,
+        CONTAINER_NAME,
+        AGENTDB_DB_PATH,
+        AUTHORITY_FILE,
+        budget,
+      }),
+  }
+}
+
+async function main() {
+  if (process.env[BRIDGE_PROBE_DISABLE_VAR] === '1') {
+    return 0
+  }
+  return runProbe(realDeps())
+}
+
+function writePayload(payload) {
+  try {
+    mkdirSync(dirname(resolveBridgePayloadPath()), { recursive: true })
+    writeFileSync(resolveBridgePayloadPath(), `${JSON.stringify(payload, null, 2)}\n`)
+  } catch {
+    // side-file write is diagnostic only — never block on it
   }
 }
 
