@@ -110,7 +110,7 @@ ACQ6B=$(awk '$3=="ACQ"{print $1; exit}' "$EV6B")
 # Wait for the child's own end marker: if the guard returned early (no lock),
 # the marker isn't written yet, and a missing value must fail, not compare.
 n6b=0; while [ ! -s "$APP6B/child.end" ] && [ "$n6b" -lt 200 ]; do sleep 0.05; n6b=$((n6b + 1)); done
-END6B=$(cat "$APP6B/child.end" 2>/dev/null)
+END6B=$(cat "$APP6B/child.end" 2>/dev/null || true)
 assert_eq "S6b: guard proceeds once the inheriting child exits" "0" "$rc"
 assert_eq "S6b: guard acquired only after the child exited" "yes" "$([ -n "$ACQ6B" ] && [ -n "$END6B" ] && [ "$ACQ6B" -ge "$END6B" ] && echo yes || echo no)"
 
@@ -141,6 +141,137 @@ assert_eq "S6e: fresh ownerless legacy lock -> respected (exit 1, no install, ke
 # try allowed, the guard still proceeds right after removing it.
 legacy_case dead1 "$DEAD6:0" 0 1
 assert_eq "S6f: stale legacy lock cleared on the only try -> guard proceeds" "0|1|no" "$LC_RC|$(npm_call_count)|$LC_LEFT"
+
+# =========================================================================
+# Transition handshake (owner decision after the PR 3383 gate): the new
+# guard also takes the legacy lock directory in the old protocol, so old
+# guards wait for it. LEGACY_FIXTURE is the old protocol, verbatim from main
+# 0ed5a0bd plus a pause hook (scripts/tests/_lib/legacy-deps-lock.sh).
+# =========================================================================
+LEGACY_FIXTURE="$SELF_DIR/_lib/legacy-deps-lock.sh"
+
+# Events alternate ACQ/REL with each REL from the ACQ's PID, and there are
+# exactly $2 events: the acquire-to-release intervals never overlap.
+intervals_ok() { sort -n "$1" | awk -v want="$2" '
+  NR%2==1 { if ($3!="ACQ") bad=1; p=$2 }
+  NR%2==0 { if ($3!="REL" || $2!=p) bad=1 }
+  END { print (bad || NR!=want) ? "no" : "yes" }'; }
+
+# Barrier for M2/M2b: wait until the NEW guard holds its flock (so it is in
+# its legacy-check loop while the old guard is still paused), then give it a
+# few 0.2 s polls to act before the test resumes the old guard. A fixed
+# sleep raced the guard's own startup and let the old guard resume first.
+await_new_flock() {
+  local n=0
+  while flock -n "$1/node_modules/$LOCKF_NAME" true 2>/dev/null && [ "$n" -lt 200 ]; do
+    sleep 0.05; n=$((n + 1))
+  done
+  sleep 0.6
+}
+
+# S6g: an old guard mid-reclaim (.reclaiming present) over a dead owner is
+# waited on and never cleared: it would remove whatever owner file is there.
+MAIN6G="$TMP_ROOT/main6g"; APP6G="$TMP_ROOT/app6g"
+setup_main_repo "$MAIN6G"; setup_fake_app_dir "$APP6G" stale
+mkdir -p "$APP6G/node_modules/$LEGACY_NAME/.reclaiming"
+printf '%s:0\n' "$DEAD6" > "$APP6G/node_modules/$LEGACY_NAME/owner"
+: > "$NPM_CALL_LOG"
+rc=$(direct_guard "$MAIN6G" "$APP6G" SKILLSMITH_LOCK_MAX_TRIES=2 SKILLSMITH_LOCK_SLEEP_SECS=0)
+assert_eq "S6g: active old reclaimer -> waited on, guard times out, nothing removed" "1|0|yes|yes" \
+  "$rc|$(npm_call_count)|$([ -d "$APP6G/node_modules/$LEGACY_NAME/.reclaiming" ] && echo yes || echo no)|$([ -f "$APP6G/node_modules/$LEGACY_NAME/owner" ] && echo yes || echo no)"
+
+# S6h: while it installs, the new guard holds the legacy directory with its
+# own live owner (old format), and removes it when done.
+MAIN6H="$TMP_ROOT/main6h"; APP6H="$TMP_ROOT/app6h"
+setup_main_repo "$MAIN6H"; setup_fake_app_dir "$APP6H" stale
+: > "$NPM_CALL_LOG"
+direct_guard "$MAIN6H" "$APP6H" FAKE_NPM_DELAY=2 > "$TMP_ROOT/s6h.rc" &
+P6H=$!
+n=0; while [ ! -s "$NPM_CALL_LOG" ] && [ "$n" -lt 100 ]; do sleep 0.1; n=$((n + 1)); done
+TOK6H=$(cat "$APP6H/node_modules/$LEGACY_NAME/owner" 2>/dev/null || true)
+PUB6H=$([ -n "$TOK6H" ] && kill -0 "${TOK6H%%:*}" 2>/dev/null && echo live || echo "none:$TOK6H")
+# The flock itself must be held through the install too: the legacy layer
+# also excludes new guards, so without this a guard that dropped its flock
+# early would pass every race test until the transition code is deleted.
+FL6H=$(flock -n "$APP6H/node_modules/$LOCKF_NAME" true && echo free || echo held)
+wait "$P6H"
+assert_eq "S6h: during install the legacy dir carries a live owner" "live" "$PUB6H"
+assert_eq "S6h: during install the flock is held" "held" "$FL6H"
+assert_eq "S6h: guard succeeded and removed its legacy entry" "0|no" "$(cat "$TMP_ROOT/s6h.rc")|$([ -d "$APP6H/node_modules/$LEGACY_NAME" ] && echo yes || echo no)"
+
+# M2 (the gate's scenario): an OLD guard is paused mid-reclaim of a dead
+# owner, holding .reclaiming; a NEW guard starts; the old one resumes. The
+# acquire-to-release intervals of the two must never overlap.
+MAINM2="$TMP_ROOT/mainm2"; APPM2="$TMP_ROOT/appm2"; EVM2="$TMP_ROOT/m2.ev"; PAUSEM2="$TMP_ROOT/m2.pause"
+setup_main_repo "$MAINM2"; setup_fake_app_dir "$APPM2" stale
+mkdir -p "$APPM2/node_modules/$LEGACY_NAME"
+printf '%s:0\n' "$DEAD6" > "$APPM2/node_modules/$LEGACY_NAME/owner"
+: > "$NPM_CALL_LOG"; : > "$EVM2"; : > "$PAUSEM2"
+( cd "$APPM2" && env SKILLSMITH_LOCK_MAX_TRIES=40 SKILLSMITH_LOCK_SLEEP_SECS=0.2 LEGACY_HOLD_SECS=1 \
+    SKILLSMITH_LOCK_EVENT_LOG="$EVM2" LEGACY_PAUSE_FILE="$PAUSEM2" sh "$LEGACY_FIXTURE"; echo $? > "$TMP_ROOT/m2-old.rc" ) &
+POLD=$!
+n=0; while [ ! -e "$PAUSEM2.in" ] && [ "$n" -lt 100 ]; do sleep 0.05; n=$((n + 1)); done
+assert_eq "M2: old guard reached its reclaim pause" "yes" "$([ -e "$PAUSEM2.in" ] && echo yes || echo no)"
+direct_guard "$MAINM2" "$APPM2" FAKE_NPM_DELAY=1 SKILLSMITH_LOCK_MAX_TRIES=40 SKILLSMITH_LOCK_SLEEP_SECS=0.2 \
+  SKILLSMITH_LOCK_EVENT_LOG="$EVM2" > "$TMP_ROOT/m2-new.rc" &
+PNEW=$!
+await_new_flock "$APPM2"
+rm -f "$PAUSEM2"
+wait "$POLD" "$PNEW"
+assert_eq "M2: old and new guards both finish (0|0)" "0|0" "$(cat "$TMP_ROOT/m2-old.rc")|$(cat "$TMP_ROOT/m2-new.rc")"
+assert_eq "M2: old/new acquire-to-release intervals never overlap ($(sort -n "$EVM2" | awk '{printf "%s:%s ", $3, $2}'))" "yes" "$(intervals_ok "$EVM2" 4)"
+
+# M2b: the hazard the gate named. An OLD guard has confirmed the dead owner
+# and is paused just before removing it (hook 2). If a NEW guard cleared
+# that state and published itself now, the old guard would resume, delete
+# the new owner and its directory, and both would install. The new guard
+# must wait on the active reclaimer instead; intervals must not overlap.
+MAINM2B="$TMP_ROOT/mainm2b"; APPM2B="$TMP_ROOT/appm2b"; EVM2B="$TMP_ROOT/m2b.ev"; PAUSEM2B="$TMP_ROOT/m2b.pause"
+setup_main_repo "$MAINM2B"; setup_fake_app_dir "$APPM2B" stale
+mkdir -p "$APPM2B/node_modules/$LEGACY_NAME"
+printf '%s:0\n' "$DEAD6" > "$APPM2B/node_modules/$LEGACY_NAME/owner"
+: > "$NPM_CALL_LOG"; : > "$EVM2B"; : > "$PAUSEM2B"
+( cd "$APPM2B" && env SKILLSMITH_LOCK_MAX_TRIES=40 SKILLSMITH_LOCK_SLEEP_SECS=0.2 LEGACY_HOLD_SECS=1 \
+    SKILLSMITH_LOCK_EVENT_LOG="$EVM2B" LEGACY_PAUSE2_FILE="$PAUSEM2B" sh "$LEGACY_FIXTURE"; echo $? > "$TMP_ROOT/m2b-old.rc" ) &
+POLDB=$!
+n=0; while [ ! -e "$PAUSEM2B.in" ] && [ "$n" -lt 100 ]; do sleep 0.05; n=$((n + 1)); done
+assert_eq "M2b: old guard paused after confirming the dead owner" "yes" "$([ -e "$PAUSEM2B.in" ] && echo yes || echo no)"
+direct_guard "$MAINM2B" "$APPM2B" FAKE_NPM_DELAY=1 SKILLSMITH_LOCK_MAX_TRIES=40 SKILLSMITH_LOCK_SLEEP_SECS=0.2 \
+  SKILLSMITH_LOCK_EVENT_LOG="$EVM2B" > "$TMP_ROOT/m2b-new.rc" &
+PNEWB=$!
+await_new_flock "$APPM2B"
+rm -f "$PAUSEM2B"
+wait "$POLDB" "$PNEWB"
+assert_eq "M2b: old and new guards both finish (0|0)" "0|0" "$(cat "$TMP_ROOT/m2b-old.rc")|$(cat "$TMP_ROOT/m2b-new.rc")"
+assert_eq "M2b: intervals never overlap ($(sort -n "$EVM2B" | awk '{printf "%s:%s ", $3, $2}'))" "yes" "$(intervals_ok "$EVM2B" 4)"
+
+# M3: a NEW guard is mid-install when an OLD guard arrives; the old one
+# must wait for it (it sees the new guard's live owner).
+MAINM3="$TMP_ROOT/mainm3"; APPM3="$TMP_ROOT/appm3"; EVM3="$TMP_ROOT/m3.ev"
+setup_main_repo "$MAINM3"; setup_fake_app_dir "$APPM3" stale
+: > "$NPM_CALL_LOG"; : > "$EVM3"
+direct_guard "$MAINM3" "$APPM3" FAKE_NPM_DELAY=2 SKILLSMITH_LOCK_EVENT_LOG="$EVM3" > "$TMP_ROOT/m3-new.rc" &
+PNEW3=$!
+n=0; while [ ! -s "$NPM_CALL_LOG" ] && [ "$n" -lt 100 ]; do sleep 0.1; n=$((n + 1)); done
+( cd "$APPM3" && env SKILLSMITH_LOCK_MAX_TRIES=40 SKILLSMITH_LOCK_SLEEP_SECS=0.2 LEGACY_HOLD_SECS=1 \
+    SKILLSMITH_LOCK_EVENT_LOG="$EVM3" sh "$LEGACY_FIXTURE"; echo $? > "$TMP_ROOT/m3-old.rc" ) &
+POLD3=$!
+wait "$PNEW3" "$POLD3"
+assert_eq "M3: new then old both finish (0|0)" "0|0" "$(cat "$TMP_ROOT/m3-new.rc")|$(cat "$TMP_ROOT/m3-old.rc")"
+assert_eq "M3: old guard waited for the new one ($(sort -n "$EVM3" | awk '{printf "%s:%s ", $3, $2}'))" "yes" "$(intervals_ok "$EVM3" 4)"
+
+# =========================================================================
+# S9 (gate finding 2): a lock file that can't be opened (node_modules
+# missing) is reported as LOCK_FILE_ERROR, not as lock contention.
+# =========================================================================
+MAIN9="$TMP_ROOT/main9"; APP9="$TMP_ROOT/app9"
+setup_main_repo "$MAIN9"; setup_fake_app_dir "$APP9" stale
+rm -rf "$APP9/node_modules"
+OUT9=$( cd "$MAIN9" && env FAKE_APP_DIR="$APP9" SKILLSMITH_MOUNT_GATE_APP_ROOT_TEST="$APP9" \
+    SKILLSMITH_MOUNT_GATE_MOUNTINFO_TEST="$(fake_mountinfo_path "$APP9")" FAKE_DOCKER_LOG="$(mktemp)" \
+    SKILLSMITH_NATIVE_CHECK_TEST=ok "$GUARD" </dev/null 2>&1; echo "rc=$?" )
+assert_eq "S9: unopenable lock file -> LOCK_FILE_ERROR, not a lock timeout" "yes|no|rc=1" \
+  "$(case "$OUT9" in *LOCK_FILE_ERROR*) echo yes ;; *) echo no ;; esac)|$(case "$OUT9" in *"Timed out waiting"*) echo yes ;; *) echo no ;; esac)|${OUT9##*$'\n'}"
 
 # =========================================================================
 # S7: barrier race. B starts only once A's fake npm has recorded its call,

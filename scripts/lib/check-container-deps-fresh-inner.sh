@@ -23,14 +23,19 @@
 # what it spawns) keeps the lock until it exits. That is intended: a running
 # install must keep others out. A waiter is bounded by the timeout below.
 #
-# Transition (plan P-1, owner-approved option (c)): guards from older
-# branches still use the mkdir lock directory node_modules/.skillsmith-deps-lock.
-# After taking the flock this guard inspects that directory: a LIVE owner
-# (owner file whose PID is alive), or an ownerless directory younger than a
-# minute (an old guard between its mkdir and its owner write), is waited on
-# and then treated as a timeout; a dead owner, or an ownerless directory
-# older than a minute (the stranding), is removed. This guard never creates
-# that directory. Delete this transition code 14 days after it reaches main.
+# Transition handshake (owner decision 2026-12-16, after the pre-merge gate
+# showed that old guards can't see a flock): guards from older branches
+# still use the mkdir lock directory node_modules/.skillsmith-deps-lock.
+# After taking the flock, this guard ALSO takes that directory in the old
+# protocol (mkdir, then a live "pid:nonce" owner file), so old guards wait
+# for it, and removes it on release. If the directory exists:
+# - a live owner, an ownerless directory under a minute old (an old guard
+#   between its mkdir and its owner write), or an active old reclaimer
+#   (.reclaiming present) is waited on, then treated as a timeout;
+# - a dead owner, or an ownerless directory over a minute old (the
+#   stranding), is cleared with rm + rmdir only (never .reclaiming), and the
+#   guard publishes itself.
+# Delete this transition code 14 days after it reaches main.
 #
 # Paths are relative to cwd, which the caller (`docker exec -w /app`) sets to
 # the container's /app, or which tests set to a fake app directory.
@@ -78,28 +83,49 @@ legacy_state() {
     fi
 }
 
+# Tries to publish this guard in the legacy protocol: mkdir the legacy lock
+# directory and write a live owner in the old "pid:nonce" format, so old
+# guards (which only understand the directory) wait for us. Returns 0 when
+# published, 1 when the directory exists and is not ours to clear yet.
+_legacy_publish() {
+    if mkdir "$LEGACY_DIR" 2>/dev/null; then
+        printf '%s:%s\n' "$$" "smi7362" > "$LEGACY_DIR/owner"
+        LEGACY_PUBLISHED=1
+        return 0
+    fi
+    # Never touch it while an old guard is mid-reclaim (.reclaiming exists):
+    # after its own dead-owner check it removes whatever owner file is there,
+    # which could be ours. It finishes in milliseconds; wait instead.
+    [ -d "$LEGACY_DIR/.reclaiming" ] && return 1
+    if [ "$(legacy_state)" = stale ]; then
+        # Clear with rm + rmdir only, never deleting .reclaiming: if an old
+        # reclaimer slipped in meanwhile, rmdir fails and we simply wait.
+        rm -f "$LEGACY_DIR/owner"
+        rmdir "$LEGACY_DIR" 2>/dev/null || return 1
+        _legacy_publish
+        return $?
+    fi
+    return 1
+}
+
+# Returns 0 holding both locks, 1 on timeout, 2 if the lock file can't be
+# opened (missing or read-only node_modules: not contention, reported apart).
 acquire() {
     _tries="${SKILLSMITH_LOCK_MAX_TRIES:-45}"
     _sleep="${SKILLSMITH_LOCK_SLEEP_SECS:-2}"
     _wait=$(awk -v t="$_tries" -v s="$_sleep" 'BEGIN { print t * s }')
-    exec 9>>"$LOCK_FILE" || return 1
+    # Probe in a subshell: a failed redirection on the special builtin
+    # `exec` would make POSIX sh exit the whole script, skipping this check.
+    if ! ( : >>"$LOCK_FILE" ) 2>/dev/null; then
+        return 2
+    fi
+    exec 9>>"$LOCK_FILE"
     if ! flock -w "$_wait" 9; then
         exec 9>&-
         return 1
     fi
     _n=0
-    while :; do
-        case "$(legacy_state)" in
-            absent) break ;;
-            stale)
-                rm -f "$LEGACY_DIR/owner"
-                rmdir "$LEGACY_DIR/.reclaiming" 2>/dev/null
-                rmdir "$LEGACY_DIR" 2>/dev/null
-                # Cleared: proceed now, without spending a try or a sleep.
-                # Still present (rmdir refused): count and sleep below.
-                [ "$(legacy_state)" = absent ] && break
-                ;;
-        esac
+    while ! _legacy_publish; do
         _n=$((_n + 1))
         if [ "$_n" -ge "$_tries" ]; then
             exec 9>&-
@@ -116,6 +142,17 @@ release() {
     if [ "$LOCK_HELD" = "1" ]; then
         _lock_event REL
         LOCK_HELD=0
+        if [ "${LEGACY_PUBLISHED:-0}" = "1" ]; then
+            rm -f "$LEGACY_DIR/owner"
+            # An old waiter that saw our PID die may briefly hold .reclaiming
+            # inside; retry so we don't leave an ownerless dir behind.
+            _r=0
+            while ! rmdir "$LEGACY_DIR" 2>/dev/null && [ -d "$LEGACY_DIR" ] && [ "$_r" -lt 20 ]; do
+                sleep 0.1
+                _r=$((_r + 1))
+            done
+            LEGACY_PUBLISHED=0
+        fi
         exec 9>&-
     fi
 }
@@ -146,7 +183,12 @@ fi
 
 trap release EXIT INT TERM
 
-if ! acquire; then
+acquire
+_acq_rc=$?
+if [ "$_acq_rc" -eq 2 ]; then
+    echo "LOCK_FILE_ERROR cannot open $(pwd)/$LOCK_FILE for writing (node_modules missing or read-only?)" >&2
+    exit 6
+elif [ "$_acq_rc" -ne 0 ]; then
     echo "LOCK_TIMEOUT" >&2
     exit 3
 fi
