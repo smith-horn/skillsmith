@@ -87,9 +87,16 @@ legacy_state() {
 # directory and write a live owner in the old "pid:nonce" format, so old
 # guards (which only understand the directory) wait for us. Returns 0 when
 # published, 1 when the directory exists and is not ours to clear yet.
+#
+# The owner PID is a LEASE process, not this shell: `flock "$LOCK_FILE" true`
+# started with fd 9 closed, so it blocks behind our flock and stays alive
+# exactly as long as anything holds fd 9 (this guard, npm, npm's children).
+# If this guard is SIGKILLed mid-install, npm keeps the flock, the lease
+# stays alive, and old guards keep waiting; when the last holder exits the
+# lease takes the lock for an instant and exits, and old guards may reclaim.
 _legacy_publish() {
     if mkdir "$LEGACY_DIR" 2>/dev/null; then
-        printf '%s:%s\n' "$$" "smi7362" > "$LEGACY_DIR/owner"
+        printf '%s\n' "$LEGACY_TOKEN" > "$LEGACY_DIR/owner"
         LEGACY_PUBLISHED=1
         return 0
     fi
@@ -97,7 +104,16 @@ _legacy_publish() {
     # after its own dead-owner check it removes whatever owner file is there,
     # which could be ours. It finishes in milliseconds; wait instead.
     [ -d "$LEGACY_DIR/.reclaiming" ] && return 1
-    if [ "$(legacy_state)" = stale ]; then
+    # An entry left by another NEW-protocol session ("<lease>:smi7362") is
+    # stale whenever we hold the flock: that session no longer holds it. Its
+    # lease is alive only because it is queued behind US, so judging it by
+    # PID would deadlock until the timeout.
+    _cur=$(cat "$LEGACY_DIR/owner" 2>/dev/null)
+    case "$_cur" in
+        *:smi7362) _st=stale ;;
+        *) _st=$(legacy_state) ;;
+    esac
+    if [ "$_st" = stale ]; then
         # Clear with rm + rmdir only, never deleting .reclaiming: if an old
         # reclaimer slipped in meanwhile, rmdir fails and we simply wait.
         rm -f "$LEGACY_DIR/owner"
@@ -124,10 +140,25 @@ acquire() {
         exec 9>&-
         return 1
     fi
+    # The lease (see _legacy_publish): fd 9 closed, so it waits on our flock.
+    # When it finally gets the lock (every real holder gone), it removes our
+    # legacy entry if that entry still names it ($PPID of its sh is the
+    # flock process, $!). That matters after a SIGKILL: the orphaned lease
+    # can end up a zombie under a PID 1 that never reaps (the dev container's
+    # is `tail -f /dev/null`), which `kill -0` would report as alive forever.
+    flock "$LOCK_FILE" sh -c '
+        o=$(cat "$1/owner" 2>/dev/null)
+        if [ "$o" = "$PPID:smi7362" ] && mv "$1" "$1.released.$PPID" 2>/dev/null; then
+            rm -rf "$1.released.$PPID"
+        fi
+    ' _ "$LEGACY_DIR" 9>&- </dev/null >/dev/null 2>&1 &
+    LEASE_PID=$!
+    LEGACY_TOKEN="$LEASE_PID:smi7362"
     _n=0
     while ! _legacy_publish; do
         _n=$((_n + 1))
         if [ "$_n" -ge "$_tries" ]; then
+            _reap_lease
             exec 9>&-
             return 1
         fi
@@ -143,17 +174,31 @@ release() {
         _lock_event REL
         LOCK_HELD=0
         if [ "${LEGACY_PUBLISHED:-0}" = "1" ]; then
-            rm -f "$LEGACY_DIR/owner"
-            # An old waiter that saw our PID die may briefly hold .reclaiming
-            # inside; retry so we don't leave an ownerless dir behind.
-            _r=0
-            while ! rmdir "$LEGACY_DIR" 2>/dev/null && [ -d "$LEGACY_DIR" ] && [ "$_r" -lt 20 ]; do
-                sleep 0.1
-                _r=$((_r + 1))
-            done
+            # Move our entry aside atomically, then delete it. `mv` doesn't
+            # need the directory empty, so an old waiter's .reclaiming inside
+            # can't make it fail and strand an ownerless directory (which old
+            # guards never reclaim). Only if the entry is still ours.
+            if [ "$(cat "$LEGACY_DIR/owner" 2>/dev/null)" = "$LEGACY_TOKEN" ] \
+                && mv "$LEGACY_DIR" "$LEGACY_DIR.released.$$" 2>/dev/null; then
+                rm -rf "$LEGACY_DIR.released.$$"
+            fi
             LEGACY_PUBLISHED=0
         fi
+        _reap_lease
+        # Closing fd 9 releases the flock (once npm and any other inheritor
+        # have exited too).
         exec 9>&-
+    fi
+}
+
+# Kill our own lease while it is still blocked on our flock, and reap it, so
+# no orphan is left for a PID 1 that never reaps. Our legacy entry is
+# already gone (or was never published), so the lease has nothing to do.
+_reap_lease() {
+    if [ -n "${LEASE_PID:-}" ]; then
+        kill "$LEASE_PID" 2>/dev/null
+        wait "$LEASE_PID" 2>/dev/null
+        LEASE_PID=""
     fi
 }
 

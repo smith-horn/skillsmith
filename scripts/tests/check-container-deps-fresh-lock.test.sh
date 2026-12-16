@@ -208,7 +208,7 @@ mkdir -p "$APPM2/node_modules/$LEGACY_NAME"
 printf '%s:0\n' "$DEAD6" > "$APPM2/node_modules/$LEGACY_NAME/owner"
 : > "$NPM_CALL_LOG"; : > "$EVM2"; : > "$PAUSEM2"
 ( cd "$APPM2" && env SKILLSMITH_LOCK_MAX_TRIES=40 SKILLSMITH_LOCK_SLEEP_SECS=0.2 LEGACY_HOLD_SECS=1 \
-    SKILLSMITH_LOCK_EVENT_LOG="$EVM2" LEGACY_PAUSE_FILE="$PAUSEM2" sh "$LEGACY_FIXTURE"; echo $? > "$TMP_ROOT/m2-old.rc" ) &
+    SKILLSMITH_LOCK_EVENT_LOG="$EVM2" LEGACY_PAUSE_FILE="$PAUSEM2" sh "$LEGACY_FIXTURE" && echo 0 > "$TMP_ROOT/m2-old.rc" || echo $? > "$TMP_ROOT/m2-old.rc" ) &
 POLD=$!
 n=0; while [ ! -e "$PAUSEM2.in" ] && [ "$n" -lt 100 ]; do sleep 0.05; n=$((n + 1)); done
 assert_eq "M2: old guard reached its reclaim pause" "yes" "$([ -e "$PAUSEM2.in" ] && echo yes || echo no)"
@@ -232,7 +232,7 @@ mkdir -p "$APPM2B/node_modules/$LEGACY_NAME"
 printf '%s:0\n' "$DEAD6" > "$APPM2B/node_modules/$LEGACY_NAME/owner"
 : > "$NPM_CALL_LOG"; : > "$EVM2B"; : > "$PAUSEM2B"
 ( cd "$APPM2B" && env SKILLSMITH_LOCK_MAX_TRIES=40 SKILLSMITH_LOCK_SLEEP_SECS=0.2 LEGACY_HOLD_SECS=1 \
-    SKILLSMITH_LOCK_EVENT_LOG="$EVM2B" LEGACY_PAUSE2_FILE="$PAUSEM2B" sh "$LEGACY_FIXTURE"; echo $? > "$TMP_ROOT/m2b-old.rc" ) &
+    SKILLSMITH_LOCK_EVENT_LOG="$EVM2B" LEGACY_PAUSE2_FILE="$PAUSEM2B" sh "$LEGACY_FIXTURE" && echo 0 > "$TMP_ROOT/m2b-old.rc" || echo $? > "$TMP_ROOT/m2b-old.rc" ) &
 POLDB=$!
 n=0; while [ ! -e "$PAUSEM2B.in" ] && [ "$n" -lt 100 ]; do sleep 0.05; n=$((n + 1)); done
 assert_eq "M2b: old guard paused after confirming the dead owner" "yes" "$([ -e "$PAUSEM2B.in" ] && echo yes || echo no)"
@@ -245,6 +245,63 @@ wait "$POLDB" "$PNEWB"
 assert_eq "M2b: old and new guards both finish (0|0)" "0|0" "$(cat "$TMP_ROOT/m2b-old.rc")|$(cat "$TMP_ROOT/m2b-new.rc")"
 assert_eq "M2b: intervals never overlap ($(sort -n "$EVM2B" | awk '{printf "%s:%s ", $3, $2}'))" "yes" "$(intervals_ok "$EVM2B" 4)"
 
+# K1 (confirmation-round blocker): the NEW guard is SIGKILLed mid-install
+# while npm (which inherited the flock) keeps running. Its old-format owner
+# is the lease, which stays alive while npm holds the lock, so an OLD guard
+# arriving now must not acquire until npm has finished.
+MAINK1="$TMP_ROOT/maink1"; APPK1="$TMP_ROOT/appk1"; EVK1="$TMP_ROOT/k1.ev"; NPMEND="$TMP_ROOT/k1.npmend"
+setup_main_repo "$MAINK1"; setup_fake_app_dir "$APPK1" stale
+: > "$NPM_CALL_LOG"; : > "$EVK1"; rm -f "$NPMEND"
+direct_guard "$MAINK1" "$APPK1" FAKE_NPM_DELAY=3 FAKE_NPM_END_FILE="$NPMEND" SKILLSMITH_LOCK_EVENT_LOG="$EVK1" > /dev/null &
+PK1=$!
+n=0; while [ ! -s "$NPM_CALL_LOG" ] && [ "$n" -lt 100 ]; do sleep 0.1; n=$((n + 1)); done
+GPID=$(awk '$3=="ACQ"{print $2; exit}' "$EVK1")
+kill -9 "$GPID" 2>/dev/null || true
+: > "$EVK1"
+( cd "$APPK1" && env SKILLSMITH_LOCK_MAX_TRIES=60 SKILLSMITH_LOCK_SLEEP_SECS=0.2 LEGACY_HOLD_SECS=0 \
+    SKILLSMITH_LOCK_EVENT_LOG="$EVK1" sh "$LEGACY_FIXTURE" && echo 0 > "$TMP_ROOT/k1-old.rc" || echo $? > "$TMP_ROOT/k1-old.rc" ) &
+POLDK1=$!
+wait "$POLDK1"; wait "$PK1" 2>/dev/null || true
+n=0; while [ ! -s "$NPMEND" ] && [ "$n" -lt 100 ]; do sleep 0.05; n=$((n + 1)); done
+ACQK1=$(awk '$3=="ACQ"{print $1; exit}' "$EVK1")
+ENDK1=$(cat "$NPMEND" 2>/dev/null || true)
+assert_eq "K1: the killed guard was found and killed mid-install" "yes" "$([ -n "$GPID" ] && echo yes || echo no)"
+assert_eq "K1: old guard got the lock (rc 0)" "0" "$(cat "$TMP_ROOT/k1-old.rc")"
+assert_eq "K1: old guard acquired only after the orphaned npm finished" "yes" \
+  "$([ -n "$ACQK1" ] && [ -n "$ENDK1" ] && [ "$ACQK1" -ge "$ENDK1" ] && echo yes || echo "no: acq=$ACQK1 npmend=$ENDK1")"
+
+# K2 (confirmation-round major): an old waiter's .reclaiming sits inside the
+# published directory through release. Release must still leave no legacy
+# directory behind (an ownerless one would block every old guard).
+MAINK2="$TMP_ROOT/maink2"; APPK2="$TMP_ROOT/appk2"
+setup_main_repo "$MAINK2"; setup_fake_app_dir "$APPK2" stale
+: > "$NPM_CALL_LOG"
+direct_guard "$MAINK2" "$APPK2" FAKE_NPM_DELAY=1 > "$TMP_ROOT/k2.rc" &
+PK2=$!
+n=0; while [ ! -s "$NPM_CALL_LOG" ] && [ "$n" -lt 100 ]; do sleep 0.1; n=$((n + 1)); done
+mkdir "$APPK2/node_modules/$LEGACY_NAME/.reclaiming" 2>/dev/null || true
+TOKK2=$(cat "$APPK2/node_modules/$LEGACY_NAME/owner" 2>/dev/null || true)
+wait "$PK2"
+assert_eq "K2: release with a lingering .reclaiming leaves no legacy dir" "0|no" \
+  "$(cat "$TMP_ROOT/k2.rc")|$([ -d "$APPK2/node_modules/$LEGACY_NAME" ] && echo yes || echo no)"
+# The guard reaps its own lease: none is left running or as a zombie (the
+# dev container's PID 1 never reaps, so an orphan would stay "alive").
+assert_eq "K2: the guard's lease was reaped (no process, no zombie)" "gone" \
+  "$([ -n "$TOKK2" ] && ! kill -0 "${TOKK2%%:*}" 2>/dev/null && echo gone || echo "left:$TOKK2")"
+
+# K3: an entry left by another NEW-protocol session ("<pid>:smi7362") is
+# stale whenever this guard holds the flock, even if that PID is alive (a
+# lease queued behind us). It is cleared, not waited on.
+MAINK3="$TMP_ROOT/maink3"; APPK3="$TMP_ROOT/appk3"
+setup_main_repo "$MAINK3"; setup_fake_app_dir "$APPK3" stale
+mkdir -p "$APPK3/node_modules/$LEGACY_NAME"
+printf '%s:smi7362\n' "$$" > "$APPK3/node_modules/$LEGACY_NAME/owner"
+touch -d "-5 minutes" "$APPK3/node_modules/$LEGACY_NAME"
+: > "$NPM_CALL_LOG"
+rc=$(direct_guard "$MAINK3" "$APPK3" SKILLSMITH_LOCK_MAX_TRIES=2 SKILLSMITH_LOCK_SLEEP_SECS=0)
+assert_eq "K3: new-protocol entry with a live PID is cleared, guard proceeds" "0|1|no" \
+  "$rc|$(npm_call_count)|$([ -d "$APPK3/node_modules/$LEGACY_NAME" ] && echo yes || echo no)"
+
 # M3: a NEW guard is mid-install when an OLD guard arrives; the old one
 # must wait for it (it sees the new guard's live owner).
 MAINM3="$TMP_ROOT/mainm3"; APPM3="$TMP_ROOT/appm3"; EVM3="$TMP_ROOT/m3.ev"
@@ -254,7 +311,7 @@ direct_guard "$MAINM3" "$APPM3" FAKE_NPM_DELAY=2 SKILLSMITH_LOCK_EVENT_LOG="$EVM
 PNEW3=$!
 n=0; while [ ! -s "$NPM_CALL_LOG" ] && [ "$n" -lt 100 ]; do sleep 0.1; n=$((n + 1)); done
 ( cd "$APPM3" && env SKILLSMITH_LOCK_MAX_TRIES=40 SKILLSMITH_LOCK_SLEEP_SECS=0.2 LEGACY_HOLD_SECS=1 \
-    SKILLSMITH_LOCK_EVENT_LOG="$EVM3" sh "$LEGACY_FIXTURE"; echo $? > "$TMP_ROOT/m3-old.rc" ) &
+    SKILLSMITH_LOCK_EVENT_LOG="$EVM3" sh "$LEGACY_FIXTURE" && echo 0 > "$TMP_ROOT/m3-old.rc" || echo $? > "$TMP_ROOT/m3-old.rc" ) &
 POLD3=$!
 wait "$PNEW3" "$POLD3"
 assert_eq "M3: new then old both finish (0|0)" "0|0" "$(cat "$TMP_ROOT/m3-new.rc")|$(cat "$TMP_ROOT/m3-old.rc")"
