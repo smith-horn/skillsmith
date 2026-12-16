@@ -244,12 +244,57 @@ describe('smoke-prod/lib.sh — with_retry matches only the status token (SMI-62
   })
 })
 
+describe('smoke-prod/lib.sh — smoke_trunc_bytes (SMI-7363)', () => {
+  // Under a UTF-8 locale, 249 two-byte "é" fill 498 bytes, so "Skillsmith"
+  // straddles byte 500: a byte cut (what `head -c 500` did) drops it, a
+  // character cut keeps it. The caller's locale must survive a direct call.
+  it('cuts at N bytes, not N characters, and leaves the caller locale alone', () => {
+    const script = `
+      set -euo pipefail
+      export LC_ALL=C.UTF-8
+      . "$LIB_SH"
+      e=$(printf '\\303\\251'); s=""
+      for ((i=0;i<249;i++)); do s+="$e"; done
+      s+="Skillsmith"
+      cut=$(smoke_trunc_bytes "$s" 500)
+      smoke_trunc_bytes "$s" 500 > /dev/null
+      printf '%s|%s|%s' "$(printf '%s' "$cut" | LC_ALL=C wc -c | tr -d ' ')" "\${cut: -2}" "$LC_ALL"
+    `
+    const r = spawnSync('bash', ['-c', script], {
+      encoding: 'utf-8',
+      env: { ...process.env, LIB_SH },
+    })
+    expect({ status: r.status, stderr: r.stderr }).toEqual({ status: 0, stderr: '' })
+    expect(r.stdout).toBe('500|Sk|C.UTF-8')
+  })
+
+  it('website.sh truncates the homepage title through smoke_trunc_bytes', () => {
+    const src = readFileSync(join(SMOKE_PROD_DIR, 'website.sh'), 'utf-8')
+    expect(src).toMatch(/title=\$\(smoke_trunc_bytes "\$title" 500\)/)
+  })
+})
+
 describe('smoke-prod scripts never pipe into head (SMI-7363)', () => {
-  const HEAD_PIPE = /\|\s*head\b/
-  it('the pattern catches the shape it guards against', () => {
-    expect(HEAD_PIPE.test(`first=$(printf '%s' "$out" | head -n1)`)).toBe(true)
-    expect(HEAD_PIPE.test(`x=$(printf '%s' "$b" | tr -d '\\n' |head -c 500)`)).toBe(true)
-    expect(HEAD_PIPE.test(`status=\${resp%%$'\\n'*}`)).toBe(false)
+  // Scans the whole source, not line by line: a pipe split across lines
+  // (`... |` then `head -n1` on the next line, or a `\` continuation) is the
+  // same SIGPIPE hazard. Comment-only lines are blanked first, keeping line
+  // numbers for the report.
+  const HEAD_PIPE = /\|(?:\s|\\\n)*head\b/g
+  const findHeadPipes = (src: string): number[] => {
+    const code = src
+      .split('\n')
+      .map((line) => (line.trimStart().startsWith('#') ? '' : line))
+      .join('\n')
+    return [...code.matchAll(HEAD_PIPE)].map((m) => code.slice(0, m.index).split('\n').length)
+  }
+  it('the scanner catches the shapes it guards against', () => {
+    expect(findHeadPipes(`first=$(printf '%s' "$out" | head -n1)`)).toEqual([1])
+    expect(findHeadPipes(`x=$(printf '%s' "$b" | tr -d '\\n' |head -c 500)`)).toEqual([1])
+    expect(findHeadPipes(`a=1\nfirst=$(printf '%s' "$out" |\n  head -n1)`)).toEqual([2])
+    expect(findHeadPipes(`first=$(printf '%s' "$out" \\\n  | head -n1)`)).toEqual([2])
+    expect(findHeadPipes(`first=$(printf '%s' "$out" | \\\n  head -n1)`)).toEqual([1])
+    expect(findHeadPipes(`status=\${resp%%$'\\n'*}`)).toEqual([])
+    expect(findHeadPipes(`  # a comment may say | head -n1`)).toEqual([])
   })
 
   it('finds no `| head` in scripts/smoke-prod.sh or scripts/smoke-prod/*.sh', () => {
@@ -262,13 +307,10 @@ describe('smoke-prod scripts never pipe into head (SMI-7363)', () => {
     // Presence control: lib.sh and website.sh are both in the scanned set.
     expect(files).toContain(LIB_SH)
     expect(files).toContain(join(SMOKE_PROD_DIR, 'website.sh'))
-    const offenders = files.flatMap((f) =>
-      readFileSync(f, 'utf-8')
-        .split('\n')
-        .map((line, i) => ({ f, n: i + 1, line }))
-        .filter(({ line }) => !line.trimStart().startsWith('#') && HEAD_PIPE.test(line))
-        .map(({ f, n, line }) => `${f}:${n}: ${line.trim()}`)
-    )
+    const offenders = files.flatMap((f) => {
+      const lines = readFileSync(f, 'utf-8').split('\n')
+      return findHeadPipes(lines.join('\n')).map((n) => `${f}:${n}: ${lines[n - 1].trim()}`)
+    })
     expect(offenders.join('\n')).toBe('')
   })
 })

@@ -119,10 +119,10 @@ check_website_homepage_renders() {
   # Avoids false-positive matches on "Skillsmith" appearing anywhere in body
   # (e.g. footer copyright) while the title itself is broken/empty.
   local title
-  # Truncate with an expansion, not `| head -c 500`: head exiting early can
-  # kill sed with SIGPIPE, which pipefail turns into exit 141 (SMI-7363).
+  # Truncate to 500 bytes with smoke_trunc_bytes, not `| head -c 500`: head
+  # exiting early can kill sed with SIGPIPE, exit 141 under pipefail (SMI-7363).
   title=$(printf '%s' "$body" | tr -d '\n' | sed -n 's/.*<title[^>]*>\(.*\)<\/title>.*/\1/p')
-  title=${title:0:500}
+  title=$(smoke_trunc_bytes "$title" 500)
   if ! assert_contains "$title" "Skillsmith" "homepage-title-content"; then
     report_fail "website-homepage" "check_website_homepage_renders" "$url" "Skillsmith in <title>" "title='${title}'" "$ms"
     return 1

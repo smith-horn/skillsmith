@@ -104,6 +104,16 @@ with_retry() {
   "$@"
 }
 
+# smoke_trunc_bytes STRING N
+# Prints the first N BYTES of STRING, the way `head -c N` did, with no pipe
+# (SMI-7363: head exiting early can kill its writer with SIGPIPE, exit 141
+# under pipefail). `local LC_ALL=C` makes ${s:0:N} count bytes, not UTF-8
+# characters, and is restored when the function returns.
+smoke_trunc_bytes() {
+  local LC_ALL=C
+  printf '%s' "${1:0:$2}"
+}
+
 # ---- assertions ----------------------------------------------------------
 
 assert_eq() {
