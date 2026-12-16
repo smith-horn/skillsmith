@@ -35,15 +35,14 @@
 # both run `npm install` at once. The entire check -> install ->
 # write-sentinel sequence therefore runs as ONE continuous in-container
 # process (a single `docker exec` invoking check-container-deps-fresh-inner.sh
-# as a file), guarded by a `mkdir`-based lock whose owner token is meaningful
-# for the whole critical section (every `docker exec` into one container
-# shares that container's PID namespace, so `kill -0 <pid>` from a second
-# exec correctly reflects whether the first exec's long-lived process is
-# still running). A naive design that recorded an owner token from a
-# short-lived `mkdir`-only exec would be unsound — that process exits the
-# instant `mkdir` returns, leaving no live PID to check staleness against.
-# See check-container-deps-fresh-inner.sh for the actual lock/reclaim/release
-# implementation and its own unit tests.
+# as a file), serialized by a kernel flock held by that one process for the
+# whole critical section (SMI-7362; it replaced a mkdir/owner-token lock
+# that could strand itself). The kernel frees the flock when the process
+# exits, however it exits, so there is no stale-owner reclaim. A design
+# that took the lock in a short-lived exec would be unsound: the lock would
+# be released the instant that exec returned. See
+# check-container-deps-fresh-inner.sh for the lock and its transition check
+# of the old lock directory, and the -lock test file for its tests.
 #
 # This does NOT create mutual exclusion against a test suite already running
 # in the same container (session A's self-heal can finish and release the
@@ -142,8 +141,7 @@ if [ "${USE_DOCKER:-0}" != "1" ] || [ "${IS_WORKTREE:-0}" != "0" ]; then
 fi
 
 # Single long-lived in-container process: acquire -> re-check -> install ->
-# write-sentinel -> release. $$ inside this one `sh -c` is stable for the
-# entire critical section, so it is a meaningful, checkable lock owner.
+# write-sentinel -> release, holding the flock throughout (SMI-7362).
 # Tunables forwarded into the container via `-e` (never interpolated into
 # the script text itself — keeps the single-quoted script free of escaping
 # hazards). Defaults: ~90s bound (45 * 2s). Tests shrink these via

@@ -5,94 +5,115 @@
 # Split out from check-container-deps-fresh.sh (the host-side dispatcher)
 # so this file can be executed directly via `docker exec ... sh
 # scripts/lib/check-container-deps-fresh-inner.sh` (no shell-quoting/escaping
-# hazard from inlining it as a string) AND sourced by tests to unit-test
-# acquire()/release()/try_reclaim() in isolation, without any docker/npm
-# involved. Runs as ONE continuous process for the whole critical section —
-# $$ is stable for the entire acquire -> check -> install -> write-sentinel
-# -> release sequence, which is what makes the lock's owner token
-# checkable/killable for its full lifetime (see check-container-deps-fresh.sh
-# for why a short-lived per-step `docker exec` would NOT have this property).
+# hazard from inlining it as a string) and sourced by tests. Runs as ONE
+# continuous process for the whole critical section: acquire -> check ->
+# install -> write-sentinel -> release.
 #
-# Paths below are relative to cwd, which the caller (check-container-deps-fresh.sh's
-# `docker exec -w /app`) sets to the container's /app — or, in tests, to
-# whatever FAKE_APP_DIR stands in for it.
+# SMI-7362: the critical section is serialized by a kernel flock(2) on
+# node_modules/.skillsmith-deps.flock, held on descriptor 9 for this
+# process's life. The kernel frees it when the last descriptor on that open
+# file closes, on any exit including SIGKILL, so there is no owner token and
+# no stale-owner reclaim. The mkdir/owner-token/reclaim-mutex lock this
+# replaces could strand itself (a waiter's `.reclaiming` dir made the
+# reclaimer's rmdir of the lock dir fail, leaving an ownerless dir nothing
+# ever freed) and was seen on CI letting two installs run at once. Plan:
+# docs/internal/implementation/smi-7362-kernel-locks-for-hook-races.md.
 #
-# Tunables (SKILLSMITH_LOCK_MAX_TRIES, SKILLSMITH_LOCK_SLEEP_SECS): read from
-# the environment this process inherits — forwarded into the container via
-# `docker exec -e` by the caller, or set directly by a test sourcing this
-# file. Never interpolated into any string here.
+# Invariant (plan P-2): a child that inherited descriptor 9 (npm install and
+# what it spawns) keeps the lock until it exits. That is intended: a running
+# install must keep others out. A waiter is bounded by the timeout below.
 #
-# Test seam: source this file with SKILLSMITH_LOCK_TEST_SOURCE=1 set first —
-# that skips the "main flow" block at the bottom entirely, leaving acquire(),
-# release(), and try_reclaim() defined for the test to call directly against
-# a controlled LOCK_DIR/OWNER_FILE.
+# Transition (plan P-1, owner-approved option (c)): guards from older
+# branches still use the mkdir lock directory node_modules/.skillsmith-deps-lock.
+# After taking the flock this guard inspects that directory: a LIVE owner
+# (owner file whose PID is alive), or an ownerless directory younger than a
+# minute (an old guard between its mkdir and its owner write), is waited on
+# and then treated as a timeout; a dead owner, or an ownerless directory
+# older than a minute (the stranding), is removed. This guard never creates
+# that directory. Delete this transition code 14 days after it reaches main.
+#
+# Paths are relative to cwd, which the caller (`docker exec -w /app`) sets to
+# the container's /app, or which tests set to a fake app directory.
+#
+# Tunables (SKILLSMITH_LOCK_MAX_TRIES, SKILLSMITH_LOCK_SLEEP_SECS) come from
+# the environment (`docker exec -e` from the caller, validated there). The
+# flock wait is their product; the legacy wait polls MAX_TRIES times.
+#
+# Test seams: SKILLSMITH_LOCK_TEST_SOURCE=1 makes sourcing this file skip
+# the main flow. SKILLSMITH_LOCK_EVENT_LOG, if set, names a file that gets
+# one "<epoch-ns> <pid> ACQ|REL" line per acquire/release, so tests can
+# assert that critical sections never overlap. The caller never forwards it
+# into the container, so it is inert in production.
 #
 # POSIX sh — no `local`, no `[[ ]]`, no arrays.
 
-LOCK_DIR="node_modules/.skillsmith-deps-lock"
-OWNER_FILE="$LOCK_DIR/owner"
-RECLAIM_DIR="$LOCK_DIR/.reclaiming"
-MY_TOKEN="$$:$(od -An -N4 -tu4 /dev/urandom 2>/dev/null | tr -d ' ' || echo 0)"
+LOCK_FILE="node_modules/.skillsmith-deps.flock"
+LEGACY_DIR="node_modules/.skillsmith-deps-lock"
+LOCK_HELD=0
 
-# Reclaim a lock whose recorded owner is confirmed dead. Mutexed via
-# RECLAIM_DIR (its own mkdir is atomic) so only ONE waiter at a time ever
-# evaluates + acts on staleness for a given lock — this is what prevents the
-# multi-reclaimer race: without it, two waiters can both read the same dead
-# owner, and while one is removing the stale lock a third process can
-# legitimately acquire a fresh one, which the OTHER waiter (still mid-reclaim
-# on stale information) would then delete out from under it. Re-verifying
-# ownership immediately before deleting, INSIDE the mutex, closes the window
-# where a fresh holder appeared between this waiter's initial staleness read
-# and it winning the reclaim mutex.
-#
-# $1 — the owner token this caller believes is dead (from its own read of
-# OWNER_FILE moments earlier). Only removes the lock if OWNER_FILE still says
-# exactly that token at the moment this process wins the reclaim mutex.
-try_reclaim() {
-    if ! mkdir "$RECLAIM_DIR" 2>/dev/null; then
-        return 1   # someone else is already evaluating/reclaiming this lock
+_lock_event() {
+    if [ -n "${SKILLSMITH_LOCK_EVENT_LOG:-}" ]; then
+        printf '%s %s %s\n' "$(date +%s%N)" "$$" "$1" >> "$SKILLSMITH_LOCK_EVENT_LOG"
     fi
-    cur=$(cat "$OWNER_FILE" 2>/dev/null)
-    if [ "$cur" = "$1" ]; then
-        rm -f "$OWNER_FILE"
-        rmdir "$RECLAIM_DIR" 2>/dev/null
-        rmdir "$LOCK_DIR" 2>/dev/null
+}
+
+# Prints live, stale or absent for the legacy mkdir lock directory.
+legacy_state() {
+    if [ ! -d "$LEGACY_DIR" ]; then
+        echo absent
+        return 0
+    fi
+    _tok=$(cat "$LEGACY_DIR/owner" 2>/dev/null)
+    _pid=${_tok%%:*}
+    if [ -n "$_pid" ]; then
+        if kill -0 "$_pid" 2>/dev/null; then echo live; else echo stale; fi
+        return 0
+    fi
+    # Ownerless: stale only once older than a minute (an old guard writes
+    # its owner file right after its mkdir).
+    if [ -n "$(find "$LEGACY_DIR" -maxdepth 0 -mmin +1 2>/dev/null)" ]; then
+        echo stale
     else
-        rmdir "$RECLAIM_DIR" 2>/dev/null
+        echo live
     fi
-    return 0
 }
 
 acquire() {
-    tries=0
-    while [ "$tries" -lt "${SKILLSMITH_LOCK_MAX_TRIES:-45}" ]; do
-        if mkdir "$LOCK_DIR" 2>/dev/null; then
-            printf "%s\n" "$MY_TOKEN" > "$OWNER_FILE"
-            return 0
+    _tries="${SKILLSMITH_LOCK_MAX_TRIES:-45}"
+    _sleep="${SKILLSMITH_LOCK_SLEEP_SECS:-2}"
+    _wait=$(awk -v t="$_tries" -v s="$_sleep" 'BEGIN { print t * s }')
+    exec 9>>"$LOCK_FILE" || return 1
+    if ! flock -w "$_wait" 9; then
+        exec 9>&-
+        return 1
+    fi
+    _n=0
+    while :; do
+        case "$(legacy_state)" in
+            absent) break ;;
+            stale)
+                rm -f "$LEGACY_DIR/owner"
+                rmdir "$LEGACY_DIR/.reclaiming" 2>/dev/null
+                rmdir "$LEGACY_DIR" 2>/dev/null
+                ;;
+        esac
+        _n=$((_n + 1))
+        if [ "$_n" -ge "$_tries" ]; then
+            exec 9>&-
+            return 1
         fi
-        if [ -f "$OWNER_FILE" ]; then
-            owner_token=$(cat "$OWNER_FILE" 2>/dev/null)
-            owner_pid=${owner_token%%:*}
-            if [ -n "$owner_pid" ] && ! kill -0 "$owner_pid" 2>/dev/null; then
-                try_reclaim "$owner_token"
-            fi
-        fi
-        sleep "${SKILLSMITH_LOCK_SLEEP_SECS:-2}"
-        tries=$((tries + 1))
+        sleep "$_sleep"
     done
-    return 1
+    LOCK_HELD=1
+    _lock_event ACQ
+    return 0
 }
 
-# Ownership check: only ever removes a lock whose owner file still names
-# THIS process's own token — a lock legitimately reclaimed and re-acquired
-# by someone else since is left completely untouched.
 release() {
-    if [ -f "$OWNER_FILE" ]; then
-        cur=$(cat "$OWNER_FILE" 2>/dev/null)
-        if [ "$cur" = "$MY_TOKEN" ]; then
-            rm -f "$OWNER_FILE"
-            rmdir "$LOCK_DIR" 2>/dev/null
-        fi
+    if [ "$LOCK_HELD" = "1" ]; then
+        _lock_event REL
+        LOCK_HELD=0
+        exec 9>&-
     fi
 }
 
