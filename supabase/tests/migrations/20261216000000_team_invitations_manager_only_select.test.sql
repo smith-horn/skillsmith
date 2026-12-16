@@ -6,8 +6,10 @@
 --   (2) the column-level lockdown -- GRANT SELECT on ten columns, `token` omitted (I-2, I-5)
 --   (3) the SSO freshness gate already in has_team_permission() applied through this policy
 --       (I-6 fresh, I-7 stale)
---   (4) the table-level REVOKE ALL from anon/authenticated (I-5)
+--   (4) the table-level REVOKE ALL from anon/authenticated, plus a column-level sweep of every
+--       column for both roles (I-5)
 --   (5) every write path (SECURITY DEFINER functions) stays reachable (I-4, I-8)
+--   (6) service_role is untouched: its DML privileges, and a real read as service_role (I-9)
 --
 -- Runner (a db-only local stack after `npx supabase db reset --no-seed`; `-i` is required, or
 -- stdin never reaches psql and the run prints nothing):
@@ -35,13 +37,18 @@
 -- Expected output on success: a stream of `NOTICE:  <id> PASS` lines followed by
 -- `NOTICE:  All team_invitations manager-only-select tests passed`. Any failure -- including
 -- "this environment cannot verify these assertions" -- raises an exception and aborts the run.
--- So the summary line is now reachable only when all eight legs genuinely ran.
+-- So the summary line is now reachable only when all nine legs genuinely ran.
 --
 -- SMI-6598 VERIFICATION (local db-only stack, full 230-migration replay; each expected failure
 -- declared before the mutation ran; run with ON_ERROR_STOP off so every leg reports):
 --   A. GRANT table-level SELECT back to anon/authenticated -> I-2 and I-5 red, I-1/I-3/I-4
 --      green, summary refused. B. Swap the manager policy back to the old member policy -> I-1
 --      and I-7 red, summary refused. Both reverted, then the unmodified file passed all eight.
+--   Two more, named by the cross-family reviewer as mutations the eight legs above let through
+--   (both measured green on I-1..I-8 before I-9 and the column sweep existed):
+--   C2. REVOKE ALL from service_role -> I-9 red, summary refused, I-1..I-8 green.
+--   D2. GRANT SELECT (token) to anon -> I-5 red, summary refused, everything else green.
+--   Both reverted (service_role's grant set restored byte-for-byte), then all nine passed.
 -- Mutations C-F in SMI-6636 belonged to the Wave 1a schema migration, not this file.
 -- Record: SMI-6653.
 
@@ -400,16 +407,28 @@ BEGIN
     RAISE EXCEPTION 'I-5 FAIL: authenticated can still SELECT token';
   END IF;
 
-  -- anon: no column-level SELECT at all (it never gets the table-wide grant back).
-  IF has_column_privilege('anon', 'public.team_invitations', 'invited_email', 'SELECT')
-     IS NOT FALSE THEN
-    RAISE EXCEPTION 'I-5 FAIL: anon can still SELECT invited_email';
-  END IF;
+  -- Column-level sweep, every column at once. has_any_column_privilege() is true when the
+  -- table-level grant OR any single column grant carries the privilege, so a mutation that
+  -- grants one column (anon SELECT on `token`, say) cannot hide behind a one-column spot check.
+  -- (Cross-family review, 2026-12-16: the previous anon check looked at invited_email only.)
+  FOREACH v_priv IN ARRAY ARRAY['SELECT', 'INSERT', 'UPDATE', 'REFERENCES'] LOOP
+    IF has_any_column_privilege('anon', 'public.team_invitations', v_priv) IS NOT FALSE THEN
+      RAISE EXCEPTION 'I-5 FAIL: anon holds % on at least one team_invitations column', v_priv;
+    END IF;
+  END LOOP;
+  FOREACH v_priv IN ARRAY ARRAY['INSERT', 'UPDATE', 'REFERENCES'] LOOP
+    IF has_any_column_privilege('authenticated', 'public.team_invitations', v_priv)
+       IS NOT FALSE THEN
+      RAISE EXCEPTION 'I-5 FAIL: authenticated holds % on at least one team_invitations column',
+        v_priv;
+    END IF;
+  END LOOP;
 
-  -- listPending() (team-invitations.ts:207..209) selects exactly these six columns -- every
-  -- one must be inside the allowlist above (design §3.7 Tests list, explicit bullet).
+  -- listPending() (team-invitations.ts) selects id, invited_email, role, expires_at,
+  -- created_at and invited_by, and filters on team_id and status. A WHERE clause needs SELECT
+  -- privilege on the column it reads, so all eight must be inside the allowlist.
   FOREACH v_col IN ARRAY ARRAY['id', 'invited_email', 'role', 'expires_at', 'created_at',
-                               'invited_by'] LOOP
+                               'invited_by', 'team_id', 'status'] LOOP
     IF has_column_privilege('authenticated', 'public.team_invitations', v_col, 'SELECT')
        IS NOT TRUE THEN
       RAISE EXCEPTION 'I-5 FAIL: listPending() column % is not in the authenticated allowlist',
@@ -663,6 +682,52 @@ END $$;
 ROLLBACK;
 
 -- =============================================================================
+-- ### I-9: service_role is untouched. The migration names only anon and authenticated, and
+-- edge functions (team-invite-send's role lookup, for one) read this table as service_role.
+-- A mutation that widened the REVOKE to service_role passed I-1..I-8, because I-5 inspects
+-- only the client roles and I-8's cleanup leg runs as superuser (cross-family review,
+-- 2026-12-16). So: assert the privileges service-role callers rely on, then make a real read
+-- AS service_role.
+-- =============================================================================
+BEGIN;
+DO $$
+DECLARE
+  v_priv   TEXT;
+  v_owner  UUID := gen_random_uuid();
+  v_team   TEXT;
+  v_tok    TEXT := 'i9-' || replace(gen_random_uuid()::text, '-', '');
+  v_role   TEXT;
+BEGIN
+  FOREACH v_priv IN ARRAY ARRAY['SELECT', 'INSERT', 'UPDATE', 'DELETE'] LOOP
+    IF has_table_privilege('service_role', 'public.team_invitations', v_priv) IS NOT TRUE THEN
+      RAISE EXCEPTION 'I-9 FAIL: service_role lost table-level % on team_invitations', v_priv;
+    END IF;
+  END LOOP;
+
+  -- The real read needs to assume service_role. Fail closed, like the authenticated gate.
+  IF NOT pg_has_role(current_user, 'service_role', 'MEMBER') THEN
+    RAISE EXCEPTION 'I-9 NOT VERIFIED: % cannot SET ROLE service_role', current_user;
+  END IF;
+
+  INSERT INTO auth.users (id, email, raw_app_meta_data, raw_user_meta_data)
+  VALUES (v_owner, 'i9-owner@example.com', '{"provider":"email"}'::jsonb, '{}'::jsonb);
+  INSERT INTO teams (name, owner_id) VALUES ('I9 Team', v_owner) RETURNING id INTO v_team;
+  INSERT INTO team_invitations (team_id, invited_email, role, token, invited_by, expires_at)
+  VALUES (v_team, 'i9-invitee@example.com', 'member', v_tok, v_owner, now() + interval '1 day');
+
+  SET LOCAL ROLE service_role;
+  SELECT role INTO v_role FROM public.team_invitations WHERE token = v_tok;
+  RESET ROLE;
+
+  IF v_role IS DISTINCT FROM 'member' THEN
+    RAISE EXCEPTION 'I-9 FAIL: service_role read of the fixture invitation returned %', v_role;
+  END IF;
+
+  RAISE NOTICE 'I-9 PASS';
+END $$;
+ROLLBACK;
+
+-- =============================================================================
 -- Summary -- and it ASSERTS before it congratulates.
 --
 -- This block used to be an unconditional `RAISE NOTICE 'All ... passed'`. That is safe only
@@ -698,6 +763,13 @@ BEGIN
                               'invited_email', 'SELECT') THEN
     RAISE EXCEPTION 'SUMMARY REFUSED: authenticated cannot SELECT invited_email, so the column '
                     'allowlist did not land -- the denials above are not evidence of anything';
+  END IF;
+
+  IF has_any_column_privilege('anon', 'public.team_invitations', 'SELECT') THEN
+    RAISE EXCEPTION 'SUMMARY REFUSED: anon can SELECT at least one team_invitations column';
+  END IF;
+  IF NOT has_table_privilege('service_role', 'public.team_invitations', 'SELECT') THEN
+    RAISE EXCEPTION 'SUMMARY REFUSED: service_role lost SELECT on team_invitations';
   END IF;
 
   SELECT count(*) INTO v_cols FROM information_schema.column_privileges
