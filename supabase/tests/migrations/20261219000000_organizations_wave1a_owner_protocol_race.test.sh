@@ -13,9 +13,11 @@
 #   h1  A deletes X under the team lock; B's remove_team_member(X) read X before -> B refused
 #       'member not found' (P0002), and no removal audit row or purge row is written for X (H1)
 #   h2  A holds the team row 5s; B's remove_team_member -> 55P03 lock timeout after 2s; Y stays (H2)
-#   p5  A transfers ownership and holds; B inserts an unrelated invitation for the same team -> B does
-#       NOT wait: the owner-protocol team lock is FOR NO KEY UPDATE (I-14), which does not block the
-#       FK's FOR KEY SHARE. Success here is B finishing while A still holds.
+#   p5a/p5b/p5c  A runs one owner-protocol path (transfer / first acceptance / removal) and holds; B
+#       inserts an unrelated invitation for the same team -> B does NOT wait: each path locks the team
+#       FOR NO KEY UPDATE (I-14), which does not block the FK's FOR KEY SHARE. One pair per path, so
+#       each of the three lock sites is pinned (confirmation round, 2026-12-17). Success here is B
+#       finishing while A still holds.
 #
 # Method (as in 20261218000000_organizations_wave1a_rpcs_race.test.sh): A runs its statement in an
 # open transaction and sleeps; the runner waits until A is in pg_sleep, starts B, and requires
@@ -329,26 +331,37 @@ echo "h2 probe: $(tr '\n' ' ' < "$TMP/h2.probe" 2>/dev/null)"
 echo "h2: A=$A_STATUS B=$B_STATUS waited=$WAIT_PROVEN B_done_while_A_held=$B_BEFORE_A"
 verdict h2 $ok "B fails with a lock timeout while A still holds, having not yet locked Y; Y is still a member"
 
-# p5: an owner-protocol transaction must not block unrelated FK inserts on the team (I-14)
-setup p5 members || UNVERIFIED=1
-read -r T O X Y XM YM _ _ <"$TMP/p5.fx"
-run_pair p5 "SELECT public.org_owner__transfer('$T', '$X');" \
-  "INSERT INTO public.team_invitations (team_id, invited_email, role, token, invited_by, status, expires_at)
-   VALUES ('$T', 'rop-$TAG-p5-new@example.test', 'member', replace(gen_random_uuid()::text, '-', '') || 'p5',
-           '$O', 'pending', now() + interval '1 day');" teams
-echo "p5: A=$A_STATUS B=$B_STATUS B_done_while_A_held=$B_BEFORE_A"
-if [ "$A_STATUS" -eq 99 ]; then
-  UNVERIFIED=1
-elif [ "$A_STATUS" -eq 98 ]; then
-  echo "p5 FAIL: A failed before reaching its hold. A said:"; cat "$TMP/p5.a"; FAILED=1
-elif [ "$A_STATUS" -eq 0 ] && [ "$B_STATUS" -eq 0 ] && [ "$B_BEFORE_A" = "1" ]; then
-  echo "p5 PASS"
-else
-  echo "p5 FAIL: expected the invitation insert to finish while the transfer still held its team lock. B said:"
-  cat "$TMP/p5.b"; FAILED=1
-fi
+# p5a/p5b/p5c: no owner-protocol path may block unrelated FK inserts on the team (I-14)
+p5_pair() {  # $1 scen, $2 transfer|accept|remove
+  if [ "$2" = accept ]; then setup "$1" invites || { UNVERIFIED=1; return; }
+  else setup "$1" members || { UNVERIFIED=1; return; }; fi
+  read -r T O X Y XM YM XT YT <"$TMP/$1.fx"
+  case "$2" in
+    transfer) A_SQL="SELECT public.org_owner__transfer('$T', '$X');" ;;
+    accept)   A_SQL="$(as_user "$X" "SELECT public.accept_team_invitation('$XT');")" ;;
+    remove)   A_SQL="$(as_user "$O" "SELECT public.remove_team_member('$YM');")" ;;
+  esac
+  run_pair "$1" "$A_SQL" \
+    "INSERT INTO public.team_invitations (team_id, invited_email, role, token, invited_by, status, expires_at)
+     VALUES ('$T', 'rop-$TAG-$1-new@example.test', 'member', replace(gen_random_uuid()::text, '-', '') || 'p5',
+             '$O', 'pending', now() + interval '1 day');" teams
+  echo "$1 ($2): A=$A_STATUS B=$B_STATUS B_done_while_A_held=$B_BEFORE_A"
+  if [ "$A_STATUS" -eq 99 ]; then
+    UNVERIFIED=1
+  elif [ "$A_STATUS" -eq 98 ]; then
+    echo "$1 FAIL: A failed before reaching its hold. A said:"; cat "$TMP/$1.a"; FAILED=1
+  elif [ "$A_STATUS" -eq 0 ] && [ "$B_STATUS" -eq 0 ] && [ "$B_BEFORE_A" = "1" ]; then
+    echo "$1 PASS"
+  else
+    echo "$1 FAIL: expected the invitation insert to finish while the $2 still held its team lock. B said:"
+    cat "$TMP/$1.b"; FAILED=1
+  fi
+}
+p5_pair p5a transfer
+p5_pair p5b accept
+p5_pair p5c remove
 
 [ "$FAILED" -ne 0 ] && exit 1
 [ "$UNVERIFIED" -ne 0 ] && exit 2
-echo "RACE PASS: p1a p1b p2a p2b p3a p3b p4a p4b h1 h2 p5"
+echo "RACE PASS: p1a p1b p2a p2b p3a p3b p4a p4b h1 h2 p5a p5b p5c"
 exit 0
