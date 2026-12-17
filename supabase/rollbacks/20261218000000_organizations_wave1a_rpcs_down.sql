@@ -11,10 +11,9 @@
 --
 -- 1. ORDER. Run this BEFORE 20261217000000_organizations_wave1a_schema_down.sql; that file refuses
 --    while these functions exist.
--- 2. REFUSES ONCE THE API HAS BEEN USED. If organization_audit_events has rows, org_api has served
---    calls and something depends on it; removing it then is an outage, not a revert.
--- 3. Credentials issued through org_issue_credential stay in their tables, but nothing can resolve
---    them until this migration is re-applied.
+-- 2. REFUSES WHILE ANY ORGANIZATION STATE EXISTS: a row in any of the seven org tables (including
+--    org_secret's), or an org-provisioned team. Once there is such state the layer is in use, and
+--    removing it would strand that state with nothing able to read or change it.
 
 BEGIN;
 SET LOCAL lock_timeout = '3s';
@@ -22,8 +21,18 @@ SET LOCAL statement_timeout = '30s';
 
 DO $guard$
 BEGIN
-  IF EXISTS (SELECT 1 FROM public.organization_audit_events) THEN
-    RAISE EXCEPTION 'rollback refused: organization_audit_events has rows (org_api has been used)';
+  -- Refuse while ANY organization state exists, not only audit rows (cross-family review,
+  -- 2026-12-17): audit rows are deletable, and org_issue_credential creates credentials without
+  -- one. Removing the functions while such state exists strands it with nothing able to use it.
+  IF EXISTS (SELECT 1 FROM public.organizations)
+     OR EXISTS (SELECT 1 FROM public.organization_members)
+     OR EXISTS (SELECT 1 FROM public.organization_companies)
+     OR EXISTS (SELECT 1 FROM public.organization_credentials)
+     OR EXISTS (SELECT 1 FROM org_secret.organization_credential_secrets)
+     OR EXISTS (SELECT 1 FROM public.organization_audit_events)
+     OR EXISTS (SELECT 1 FROM public.organization_agreements)
+     OR EXISTS (SELECT 1 FROM public.teams WHERE provisioned_by_org_id IS NOT NULL) THEN
+    RAISE EXCEPTION 'rollback refused: organization data exists; the RPC layer is in use';
   END IF;
 END
 $guard$;

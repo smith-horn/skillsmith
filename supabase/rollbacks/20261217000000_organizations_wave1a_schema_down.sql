@@ -12,11 +12,10 @@
 --
 -- 1. ORDER. Run 20261218000000_organizations_wave1a_rpcs_down.sql FIRST if that migration is
 --    applied. Its functions name these tables; dropping the tables first leaves them broken.
--- 2. REFUSES ONCE AN ORG COMPANY EXISTS. An org-provisioned team has a NULL owner_id, so
---    restoring NOT NULL would fail, and dropping the tables would orphan real customer teams. The
---    guard below refuses explicitly; SET NOT NULL is a second guard.
--- 3. DESTRUCTIVE. Every organization, member, credential (and its secret hash), audit event and
---    agreement row is dropped with its table. Take a dump first if any exist.
+-- 2. REFUSES WHILE ANY ORGANIZATION DATA EXISTS: a row in any of the seven tables it drops, or an
+--    org-provisioned team (whose NULL owner_id would also make SET NOT NULL fail). There is no
+--    data-preserving path in this file; removing real organization data needs its own reviewed
+--    export-and-restore procedure.
 
 BEGIN;
 SET LOCAL lock_timeout = '3s';
@@ -24,12 +23,22 @@ SET LOCAL statement_timeout = '60s';
 
 DO $guard$
 BEGIN
-  IF EXISTS (SELECT 1 FROM public.organization_companies)
-     OR EXISTS (SELECT 1 FROM public.teams WHERE provisioned_by_org_id IS NOT NULL) THEN
-    RAISE EXCEPTION 'rollback refused: org companies or org-provisioned teams exist';
+  -- Ordering: refuse while ANY public org_* function or the RPC layer's version row remains, not
+  -- only org_api's exact signature (cross-family review, 2026-12-17).
+  IF EXISTS (SELECT 1 FROM pg_proc WHERE pronamespace = 'public'::regnamespace AND proname ~ '^org_')
+     OR EXISTS (SELECT 1 FROM supabase_migrations.schema_migrations WHERE version = '20261218000000') THEN
+    RAISE EXCEPTION 'rollback refused: 20261218000000 is still applied (org_* functions or its version row remain); run its _down.sql first';
   END IF;
-  IF to_regprocedure('public.org_api(text, text, text, text, jsonb)') IS NOT NULL THEN
-    RAISE EXCEPTION 'rollback refused: 20261218000000 is still applied; run its _down.sql first';
+  -- Data: refuse while ANY row exists in the seven tables this drops, or an org-provisioned team.
+  IF EXISTS (SELECT 1 FROM public.organizations)
+     OR EXISTS (SELECT 1 FROM public.organization_members)
+     OR EXISTS (SELECT 1 FROM public.organization_companies)
+     OR EXISTS (SELECT 1 FROM public.organization_credentials)
+     OR EXISTS (SELECT 1 FROM org_secret.organization_credential_secrets)
+     OR EXISTS (SELECT 1 FROM public.organization_audit_events)
+     OR EXISTS (SELECT 1 FROM public.organization_agreements)
+     OR EXISTS (SELECT 1 FROM public.teams WHERE provisioned_by_org_id IS NOT NULL) THEN
+    RAISE EXCEPTION 'rollback refused: organization data exists';
   END IF;
 END
 $guard$;
