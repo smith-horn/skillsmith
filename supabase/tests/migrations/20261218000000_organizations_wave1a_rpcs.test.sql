@@ -130,10 +130,21 @@ CREATE FUNCTION pg_temp.org_scoped(p_action TEXT) RETURNS BOOLEAN LANGUAGE sql A
   SELECT p_action IN ('provision_company', 'list_companies')
 $$;
 
+-- Actions that need org:provision rather than org:read. The suite's own list, independent of
+-- org_api's scope map, so R-7/R-11's wrong-scope cases test the migration against something it
+-- did not write. 20261219000000 added transfer_company_owner.
+CREATE FUNCTION pg_temp.needs_provision(p_action TEXT) RETURNS BOOLEAN LANGUAGE sql AS $$
+  SELECT p_action IN ('provision_company', 'transfer_company_owner')
+$$;
+
 -- A valid payload for each action (provision needs a fresh external id every call).
 CREATE FUNCTION pg_temp.pl(p_action TEXT) RETURNS JSONB LANGUAGE sql AS $$
   SELECT CASE WHEN p_action = 'provision_company'
               THEN jsonb_build_object('external_company_id', 'ext-' || gen_random_uuid()::text, 'name', 'Co ' || p_action)
+              -- 20261219000000 adds transfer_company_owner: a valid payload names a member of the
+              -- company. user_m1 is a member of teamA1, the company every success control uses.
+              WHEN p_action = 'transfer_company_owner'
+              THEN jsonb_build_object('new_owner_user_id', pg_temp.fxv('user_m1'))
               ELSE '{}'::jsonb END
 $$;
 
@@ -211,7 +222,10 @@ BEGIN
 
   INSERT INTO public.team_members (team_id, user_id, role, joined_at)
   VALUES (v_t1, pg_temp.fxv('user_m1')::uuid, 'member', now()),
-         (v_t1, pg_temp.fxv('user_m2')::uuid, 'admin', now());
+         (v_t1, pg_temp.fxv('user_m2')::uuid, 'admin', now()),
+         -- user_m1 in teamB1 too: org b's success controls run on teamB1, and the
+         -- transfer_company_owner payload (pg_temp.pl) names user_m1 (20261219000000).
+         (v_tb, pg_temp.fxv('user_m1')::uuid, 'member', now());
 
   v_owner := pg_temp.fxv('user_owner_a')::uuid;
   SELECT skill_namespace INTO v_ns FROM public.teams WHERE id = v_t1;
@@ -283,7 +297,7 @@ DECLARE
 BEGIN
   FOR r IN SELECT p.oid, p.oid::regprocedure::text AS sig FROM pg_proc p
             WHERE p.pronamespace = 'public'::regnamespace
-              AND (p.proname ~ '^org_(action|read)__' OR p.proname IN ('org_assert_admin', 'org_scoped_actions'))
+              AND (p.proname ~ '^org_(action|read|owner)__' OR p.proname IN ('org_assert_admin', 'org_scoped_actions'))
   LOOP
     n := n + 1;
     IF pg_temp.has_public_exec(r.oid) THEN
@@ -298,8 +312,8 @@ BEGIN
       RAISE EXCEPTION 'R-2 FAIL (control): owner postgres lacks EXECUTE on %', r.sig;
     END IF;
   END LOOP;
-  IF n <> 13 THEN
-    RAISE EXCEPTION 'R-2 FAIL: swept % internal signatures, expected 13', n;
+  IF n <> 15 THEN
+    RAISE EXCEPTION 'R-2 FAIL: swept % internal signatures, expected 15 (20261219000000 adds org_action__transfer_company_owner and org_owner__transfer)', n;
   END IF;
   -- Instrument controls: the PUBLIC detector must fire on a function that does carry PUBLIC.
   IF NOT pg_temp.has_public_exec('pg_catalog.now()'::regprocedure::oid) THEN
@@ -348,8 +362,8 @@ BEGIN
       RAISE EXCEPTION 'R-3 FAIL: authenticated lacks EXECUTE on %', r.sig;
     END IF;
   END LOOP;
-  IF n <> 6 THEN
-    RAISE EXCEPTION 'R-3 FAIL: swept % org_admin_ signatures, expected 6', n;
+  IF n <> 7 THEN
+    RAISE EXCEPTION 'R-3 FAIL: swept % org_admin_ signatures, expected 7 (20261219000000 adds org_admin_transfer_company_owner)', n;
   END IF;
   INSERT INTO pg_temp.res VALUES ('R-3');
   RAISE NOTICE 'R-3 PASS (% functions)', n;
@@ -570,7 +584,7 @@ BEGIN
     PERFORM pg_temp.api(v_full, v_org, v_team, a, pg_temp.pl(a));
 
     -- missing scope
-    v_wrong := CASE WHEN a = 'provision_company' THEN pg_temp.fxv('credA_read') ELSE pg_temp.fxv('credA_prov') END;
+    v_wrong := CASE WHEN pg_temp.needs_provision(a) THEN pg_temp.fxv('credA_read') ELSE pg_temp.fxv('credA_prov') END;
     PERFORM pg_temp.refusal(v_id || ' scope', pg_temp.apisql(v_wrong, v_org, v_team, a, pg_temp.pl(a)), '42501', 'org_access_denied');
     v_cases := v_cases + 1;
 
@@ -803,7 +817,7 @@ BEGIN
     END IF;
 
     -- refused: no row
-    v_wrong := CASE WHEN a = 'provision_company' THEN pg_temp.fxv('credA_read') ELSE pg_temp.fxv('credA_prov') END;
+    v_wrong := CASE WHEN pg_temp.needs_provision(a) THEN pg_temp.fxv('credA_read') ELSE pg_temp.fxv('credA_prov') END;
     SELECT count(*) INTO v_c0 FROM public.organization_audit_events WHERE org_id = v_org;
     PERFORM pg_temp.refusal('R-11 ' || a || ' refused', pg_temp.apisql(v_wrong, v_org, v_team, a, pg_temp.pl(a)), '42501', 'org_access_denied');
     SELECT count(*) INTO v_c1 FROM public.organization_audit_events WHERE org_id = v_org;
