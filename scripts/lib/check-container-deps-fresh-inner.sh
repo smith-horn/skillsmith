@@ -185,8 +185,11 @@ release() {
             LEGACY_PUBLISHED=0
         fi
         _reap_lease
-        # Closing fd 9 releases the flock (once npm and any other inheritor
-        # have exited too).
+        # Closing fd 9 releases the flock once npm and any other inheritor
+        # have exited too. Accepted residual (owner, 2026-12-16, transition
+        # only): our legacy entry is already gone here, so if npm left a
+        # detached child still holding fd 9, an OLD-protocol guard could
+        # install alongside it; new guards still wait on the flock.
         exec 9>&-
     fi
 }
