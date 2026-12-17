@@ -34,9 +34,11 @@
 #   E. Concurrency: (E1) lock active -> two racing resolutions land on
 #      disjoint buckets; (E2) SKILLSMITH_WORKTREE_PORT_LOCK_DISABLE=1 negative
 #      control -> the SAME race DOES collide, proving the harness has real
-#      discriminating power; (E3) SKILLSMITH_WORKTREE_PORT_FORCE_MKDIR_LOCK=1
-#      -> same disjoint-buckets assertion as E1, so the macOS mkdir-lock
-#      fallback gets exercised even on a flock-equipped Linux CI host.
+#      discriminating power; (E3) SKILLSMITH_WORKTREE_PORT_FORCE_PERL_LOCK=1
+#      -> the same race on the Perl flock fallback (SMI-7362), checked to run
+#      in perl mode; (E5) a SIGKILLed holder frees the lock on both paths;
+#      (E6) an inheriting child holds it until it exits; (E7) with no lock
+#      tool the run warns and the race collides (documented best-effort).
 
 # No `-e`: the concurrency section (E) intentionally inspects `wait`'s exit
 # status and deliberately provokes a FAILING (colliding) negative-control run
@@ -333,7 +335,7 @@ run_race() {
 # --- E1: lock active (flock if available, else the mkdir fallback -- both
 # are the real production path depending on host; see file header).
 SKILLSMITH_WORKTREE_PORT_LOCK_HOME=$(new_lock_home)
-unset SKILLSMITH_WORKTREE_PORT_LOCK_DISABLE SKILLSMITH_WORKTREE_PORT_FORCE_MKDIR_LOCK 2>/dev/null || true
+unset SKILLSMITH_WORKTREE_PORT_LOCK_DISABLE SKILLSMITH_WORKTREE_PORT_FORCE_PERL_LOCK SKILLSMITH_WORKTREE_PORT_FORCE_NO_LOCK_TOOL 2>/dev/null || true
 RESULT_E1="$(run_race)"
 P1_E1="$(printf '%s' "$RESULT_E1" | cut -d'|' -f1)"
 P2_E1="$(printf '%s' "$RESULT_E1" | cut -d'|' -f2)"
@@ -367,25 +369,120 @@ else
   fail=$((fail + 1))
 fi
 
-# --- E3: force the mkdir lock fallback even on a flock-equipped host (e.g.
-# Linux CI), so that path gets real coverage everywhere, not just on stock
-# macOS.
+# --- E3 (SMI-7362): the Perl flock fallback (stock macOS has no flock(1);
+# forced here so Linux CI covers it). Same two-subshell race as E1, so the
+# racers share $$; a kernel lock must exclude them anyway. E3b checks the
+# lock really ran in perl mode, so E3 cannot pass on the flock(1) path.
 SKILLSMITH_WORKTREE_PORT_LOCK_HOME=$(new_lock_home)
-export SKILLSMITH_WORKTREE_PORT_FORCE_MKDIR_LOCK=1
+export SKILLSMITH_WORKTREE_PORT_FORCE_PERL_LOCK=1
 RESULT_E3="$(run_race)"
-unset SKILLSMITH_WORKTREE_PORT_FORCE_MKDIR_LOCK
+MODE_E3="$( acquire_worktree_port_lock "$ROOT_E" >/dev/null 2>&1; printf '%s' "$WORKTREE_PORT_LOCK_MODE" )"
+unset SKILLSMITH_WORKTREE_PORT_FORCE_PERL_LOCK
 P1_E3="$(printf '%s' "$RESULT_E3" | cut -d'|' -f1)"
 P2_E3="$(printf '%s' "$RESULT_E3" | cut -d'|' -f2)"
 RC1_E3="$(printf '%s' "$RESULT_E3" | cut -d'|' -f3)"
 RC2_E3="$(printf '%s' "$RESULT_E3" | cut -d'|' -f4)"
-assert_eq "groupE3 (forced mkdir lock): worktree 1 succeeded" "0" "$RC1_E3"
-assert_eq "groupE3 (forced mkdir lock): worktree 2 succeeded" "0" "$RC2_E3"
+assert_eq "groupE3 (forced perl lock): worktree 1 succeeded" "0" "$RC1_E3"
+assert_eq "groupE3 (forced perl lock): worktree 2 succeeded" "0" "$RC2_E3"
+assert_eq "groupE3b (forced perl lock): the lock ran in perl mode" "perl" "$MODE_E3"
 if ports_overlap "$P1_E3" "$P2_E3"; then
-  echo "FAIL groupE3 (forced mkdir lock): concurrent resolutions collided (ports1='$P1_E3' ports2='$P2_E3')"
+  echo "FAIL groupE3 (forced perl lock): concurrent resolutions collided (ports1='$P1_E3' ports2='$P2_E3')"
   fail=$((fail + 1))
 else
-  echo "PASS groupE3 (forced mkdir lock): concurrent resolutions landed on disjoint buckets"
+  echo "PASS groupE3 (forced perl lock): concurrent resolutions landed on disjoint buckets"
   pass=$((pass + 1))
+fi
+
+# Background holder of the port lock in the current mode; its own `sleep`
+# closes fd 8, so only the holder shell holds the lock unless $2 = child,
+# in which case a 3 s child spawned under the lock inherits fd 8.
+start_port_holder() { # $1 ready-file, $2 none|child
+  (
+    acquire_worktree_port_lock "$ROOT_E" >/dev/null 2>&1
+    [ "$2" = child ] && ( sleep 3; : > "$1.child-done" ) &
+    : > "$1"
+    sleep 30 8>&-
+  ) >/dev/null 2>&1 &
+  echo $!
+}
+wait_file() { local n=0; while [ ! -e "$1" ] && [ "$n" -lt 200 ]; do sleep 0.05; n=$((n + 1)); done; }
+try_port_lock() { # prints the acquire rc with a 1 s wait
+  # shellcheck disable=SC2034  # read by acquire_worktree_port_lock (sourced _lib.sh)
+  ( WORKTREE_PORT_LOCK_WAIT=1
+    acquire_worktree_port_lock "$ROOT_E" >/dev/null 2>&1; echo $? )
+}
+
+# --- E5 (SMI-7362): on both lock paths, a live holder excludes, and a
+# SIGKILLed holder frees the lock at once (no stale-owner reclaim needed).
+for mode in flock perl; do
+  SKILLSMITH_WORKTREE_PORT_LOCK_HOME=$(new_lock_home)
+  [ "$mode" = perl ] && export SKILLSMITH_WORKTREE_PORT_FORCE_PERL_LOCK=1
+  RDY="$SKILLSMITH_WORKTREE_PORT_LOCK_HOME/ready"
+  H=$(start_port_holder "$RDY" none); wait_file "$RDY"
+  HELD=$(try_port_lock)
+  kill -9 "$H" 2>/dev/null; wait "$H" 2>/dev/null
+  FREED=$(try_port_lock)
+  unset SKILLSMITH_WORKTREE_PORT_FORCE_PERL_LOCK
+  assert_eq "groupE5 ($mode): live holder excludes (acquire times out)" "1" "$HELD"
+  assert_eq "groupE5 ($mode): SIGKILLed holder frees the lock" "0" "$FREED"
+done
+
+# --- E6 (SMI-7362 plan P-2): a child that inherited fd 8 keeps the lock
+# after its parent is SIGKILLed, until the child exits.
+SKILLSMITH_WORKTREE_PORT_LOCK_HOME=$(new_lock_home)
+export SKILLSMITH_WORKTREE_PORT_FORCE_PERL_LOCK=1
+RDY6="$SKILLSMITH_WORKTREE_PORT_LOCK_HOME/ready"
+H6=$(start_port_holder "$RDY6" child); wait_file "$RDY6"
+kill -9 "$H6" 2>/dev/null; wait "$H6" 2>/dev/null
+WHILE_CHILD=$(try_port_lock)
+wait_file "$RDY6.child-done"; sleep 0.2
+AFTER_CHILD=$(try_port_lock)
+unset SKILLSMITH_WORKTREE_PORT_FORCE_PERL_LOCK
+assert_eq "groupE6: inheriting child still holds the lock after parent SIGKILL" "1" "$WHILE_CHILD"
+assert_eq "groupE6: lock free once the inheriting child exits" "0" "$AFTER_CHILD"
+
+# --- E8 (SMI-7362 Wave 2 gate): an explicit release_worktree_port_lock in a
+# shell that stays alive must free the lock at once. Every other holder above
+# releases by exiting; a release that left fd 8 open would pass them all
+# while a long-lived caller (create-worktree.sh) kept the lock.
+for mode in flock perl; do
+  SKILLSMITH_WORKTREE_PORT_LOCK_HOME=$(new_lock_home)
+  [ "$mode" = perl ] && export SKILLSMITH_WORKTREE_PORT_FORCE_PERL_LOCK=1
+  RDY8="$SKILLSMITH_WORKTREE_PORT_LOCK_HOME/ready"
+  (
+    acquire_worktree_port_lock "$ROOT_E" >/dev/null 2>&1
+    release_worktree_port_lock
+    : > "$RDY8"
+    sleep 30
+  ) >/dev/null 2>&1 &
+  H8=$!
+  wait_file "$RDY8"
+  AFTER_RELEASE=$(try_port_lock)
+  kill "$H8" 2>/dev/null; wait "$H8" 2>/dev/null
+  unset SKILLSMITH_WORKTREE_PORT_FORCE_PERL_LOCK
+  assert_eq "groupE8 ($mode): explicit release frees the lock while the caller lives" "0" "$AFTER_RELEASE"
+done
+
+# --- E7 (SMI-7362 plan P-5): with no lock tool at all (no flock(1), no
+# perl), the documented best-effort path warns and runs UNLOCKED, and the
+# discriminating race really collides, so the fallback can't look safe.
+SKILLSMITH_WORKTREE_PORT_LOCK_HOME=$(new_lock_home)
+export SKILLSMITH_WORKTREE_PORT_FORCE_NO_LOCK_TOOL=1
+WARN_E7="$( acquire_worktree_port_lock "$ROOT_E" 2>&1 >/dev/null; printf ' rc=%s' "$?" )"
+RESULT_E7="$(run_race)"
+unset SKILLSMITH_WORKTREE_PORT_FORCE_NO_LOCK_TOOL
+P1_E7="$(printf '%s' "$RESULT_E7" | cut -d'|' -f1)"
+P2_E7="$(printf '%s' "$RESULT_E7" | cut -d'|' -f2)"
+# [[ ]], not `case` inside $(...) (bash 3.2 misparses the `)` there) and not
+# `| grep -q` (an early-exiting reader under pipefail, the SMI-7363 trap).
+if [[ "$WARN_E7" == *"no flock"*"rc=1" ]]; then E7_OK=yes; else E7_OK="no: $WARN_E7"; fi
+assert_eq "groupE7 (no lock tool): acquire warns and returns 1" "yes" "$E7_OK"
+if ports_overlap "$P1_E7" "$P2_E7"; then
+  echo "PASS groupE7 (no lock tool): the unlocked race collides, as documented"
+  pass=$((pass + 1))
+else
+  echo "FAIL groupE7 (no lock tool): race did NOT collide -- was a lock taken anyway? (ports1='$P1_E7' ports2='$P2_E7')"
+  fail=$((fail + 1))
 fi
 
 # -----------------------------------------------------------------------
