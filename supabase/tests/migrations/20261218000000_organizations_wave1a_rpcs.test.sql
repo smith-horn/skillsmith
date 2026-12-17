@@ -678,6 +678,8 @@ BEGIN
     pg_temp.apisql(v_full, v_org, NULL, 'provision_company', '{"name":"x"}'::jsonb), '22023', 'invalid_payload%');
   PERFORM pg_temp.refusal('R-8 provision blank name',
     pg_temp.apisql(v_full, v_org, NULL, 'provision_company', '{"external_company_id":"r8","name":"  "}'::jsonb), '22023', 'invalid_payload%');
+  PERFORM pg_temp.refusal('R-8 provision workspace name over 100',
+    pg_temp.apisql(v_full, v_org, NULL, 'provision_company', jsonb_build_object('external_company_id', 'r8', 'name', 'n', 'default_workspaces', jsonb_build_array(repeat('w', 101)))), '22023', 'invalid_payload: default_workspaces');
   PERFORM pg_temp.refusal('R-8 provision workspaces not array',
     pg_temp.apisql(v_full, v_org, NULL, 'provision_company', '{"external_company_id":"r8","name":"n","default_workspaces":"A"}'::jsonb), '22023', 'invalid_payload%');
   PERFORM pg_temp.api(v_full, v_org, NULL, 'provision_company', '{"external_company_id":"r8","name":"n"}'::jsonb);
