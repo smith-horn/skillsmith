@@ -23,11 +23,37 @@ SET LOCAL statement_timeout = '60s';
 
 DO $guard$
 BEGIN
-  -- Ordering: refuse while ANY public org_* function or the RPC layer's version row remains, not
-  -- only org_api's exact signature (cross-family review, 2026-12-17).
-  IF EXISTS (SELECT 1 FROM pg_proc WHERE pronamespace = 'public'::regnamespace AND proname ~ '^org_')
+  -- Ordering: refuse while ANY of the RPC layer's 25 functions (by name, any signature) or its
+  -- version row remains. Named exactly, so an unrelated later public org_* function does not block
+  -- this rollback (cross-family review and its confirmation round, 2026-12-17).
+  IF EXISTS (SELECT 1 FROM pg_proc WHERE pronamespace = 'public'::regnamespace
+              AND proname = ANY (ARRAY['org_action__count_pending_submissions',
+                       'org_action__list_companies',
+                       'org_action__list_company_members',
+                       'org_action__list_company_workspaces',
+                       'org_action__list_skill_metadata',
+                       'org_action__provision_company',
+                       'org_admin_count_pending_submissions',
+                       'org_admin_list_audit_events',
+                       'org_admin_list_companies',
+                       'org_admin_list_company_members',
+                       'org_admin_list_company_workspaces',
+                       'org_admin_list_skill_metadata',
+                       'org_api',
+                       'org_api_known_actions',
+                       'org_assert_access',
+                       'org_assert_admin',
+                       'org_issue_credential',
+                       'org_read__companies',
+                       'org_read__company_members',
+                       'org_read__company_workspaces',
+                       'org_read__pending_submissions',
+                       'org_read__skill_metadata',
+                       'org_resolve_credential',
+                       'org_revoke_credential',
+                       'org_scoped_actions']))
      OR EXISTS (SELECT 1 FROM supabase_migrations.schema_migrations WHERE version = '20261218000000') THEN
-    RAISE EXCEPTION 'rollback refused: 20261218000000 is still applied (org_* functions or its version row remain); run its _down.sql first';
+    RAISE EXCEPTION 'rollback refused: 20261218000000 is still applied (its functions or its version row remain); run its _down.sql first';
   END IF;
   -- Data: refuse while ANY row exists in the seven tables this drops, or an org-provisioned team.
   IF EXISTS (SELECT 1 FROM public.organizations)

@@ -24,6 +24,11 @@
 BEGIN;
 SET LOCAL lock_timeout = '3s';
 SET LOCAL statement_timeout = '30s';
+-- pg_get_expr renders names relative to the session search_path: under a hardened session
+-- (search_path = pg_catalog) the policy expression reads `public.has_team_permission(...)` and the
+-- lineage guard below would refuse the exact state the migration left (confirmation round,
+-- 2026-12-17). Pinning it here makes the rendering, and so the guard, session-independent.
+SET LOCAL search_path = public, pg_catalog;
 
 DO $guard$
 DECLARE
