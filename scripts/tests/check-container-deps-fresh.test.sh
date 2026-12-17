@@ -103,7 +103,10 @@ assert_eq "S4: npm install failure exits non-zero" "1" "$rc"
 assert_eq "S4: npm install was attempted exactly once" "1" "$(npm_call_count)"
 POST_HASH=$(cat "$APP4/node_modules/.skillsmith-deps-hash")
 assert_eq "S4: sentinel NOT rewritten after install failure" "0000000000000000000000000000000000000000000000000000000000000000" "$POST_HASH"
-assert_eq "S4: lock released after install failure (not wedged)" "no" "$([ -d "$APP4/node_modules/.skillsmith-deps-lock" ] && echo yes || echo no)"
+# SMI-7362: the lock is a kernel flock now; "released" means a non-blocking
+# flock on the lock file succeeds right after the failed run.
+assert_eq "S4: lock released after install failure (not wedged)" "free" "$(flock -n "$APP4/node_modules/.skillsmith-deps.flock" true && echo free || echo held)"
+assert_eq "S4: the failed run did take the new lock (lock file exists)" "yes" "$([ -f "$APP4/node_modules/.skillsmith-deps.flock" ] && echo yes || echo no)"
 
 # =========================================================================
 # Scenario 10 (SMI-6437): self-heal succeeds, but native bindings are

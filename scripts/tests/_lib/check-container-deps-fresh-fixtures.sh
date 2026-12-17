@@ -171,6 +171,9 @@ set -eu
 if [ "\${1:-}" = "install" ]; then
   echo "call" >> "$NPM_CALL_LOG"
   sleep "\${FAKE_NPM_DELAY:-0}"
+  # SMI-7362: optional end-time marker, so a test can order an install's end
+  # against another guard's lock acquisition.
+  [ -n "\${FAKE_NPM_END_FILE:-}" ] && date +%s%N > "\$FAKE_NPM_END_FILE"
   if [ "\${FAKE_NPM_FAIL:-0}" = "1" ]; then
     echo "npm ERR! simulated failure" >&2
     exit 1

@@ -5,94 +5,203 @@
 # Split out from check-container-deps-fresh.sh (the host-side dispatcher)
 # so this file can be executed directly via `docker exec ... sh
 # scripts/lib/check-container-deps-fresh-inner.sh` (no shell-quoting/escaping
-# hazard from inlining it as a string) AND sourced by tests to unit-test
-# acquire()/release()/try_reclaim() in isolation, without any docker/npm
-# involved. Runs as ONE continuous process for the whole critical section —
-# $$ is stable for the entire acquire -> check -> install -> write-sentinel
-# -> release sequence, which is what makes the lock's owner token
-# checkable/killable for its full lifetime (see check-container-deps-fresh.sh
-# for why a short-lived per-step `docker exec` would NOT have this property).
+# hazard from inlining it as a string) and sourced by tests. Runs as ONE
+# continuous process for the whole critical section: acquire -> check ->
+# install -> write-sentinel -> release.
 #
-# Paths below are relative to cwd, which the caller (check-container-deps-fresh.sh's
-# `docker exec -w /app`) sets to the container's /app — or, in tests, to
-# whatever FAKE_APP_DIR stands in for it.
+# SMI-7362: the critical section is serialized by a kernel flock(2) on
+# node_modules/.skillsmith-deps.flock, held on descriptor 9 for this
+# process's life. The kernel frees it when the last descriptor on that open
+# file closes, on any exit including SIGKILL, so there is no owner token and
+# no stale-owner reclaim. The mkdir/owner-token/reclaim-mutex lock this
+# replaces could strand itself (a waiter's `.reclaiming` dir made the
+# reclaimer's rmdir of the lock dir fail, leaving an ownerless dir nothing
+# ever freed) and was seen on CI letting two installs run at once. Plan:
+# docs/internal/implementation/smi-7362-kernel-locks-for-hook-races.md.
 #
-# Tunables (SKILLSMITH_LOCK_MAX_TRIES, SKILLSMITH_LOCK_SLEEP_SECS): read from
-# the environment this process inherits — forwarded into the container via
-# `docker exec -e` by the caller, or set directly by a test sourcing this
-# file. Never interpolated into any string here.
+# Invariant (plan P-2): a child that inherited descriptor 9 (npm install and
+# what it spawns) keeps the lock until it exits. That is intended: a running
+# install must keep others out. A waiter is bounded by the timeout below.
 #
-# Test seam: source this file with SKILLSMITH_LOCK_TEST_SOURCE=1 set first —
-# that skips the "main flow" block at the bottom entirely, leaving acquire(),
-# release(), and try_reclaim() defined for the test to call directly against
-# a controlled LOCK_DIR/OWNER_FILE.
+# Transition handshake (owner decision 2026-12-16, after the pre-merge gate
+# showed that old guards can't see a flock): guards from older branches
+# still use the mkdir lock directory node_modules/.skillsmith-deps-lock.
+# After taking the flock, this guard ALSO takes that directory in the old
+# protocol (mkdir, then a live "pid:nonce" owner file), so old guards wait
+# for it, and removes it on release. If the directory exists:
+# - a live owner, an ownerless directory under a minute old (an old guard
+#   between its mkdir and its owner write), or an active old reclaimer
+#   (.reclaiming present) is waited on, then treated as a timeout;
+# - a dead owner, or an ownerless directory over a minute old (the
+#   stranding), is cleared with rm + rmdir only (never .reclaiming), and the
+#   guard publishes itself.
+# Delete this transition code 14 days after it reaches main.
+#
+# Paths are relative to cwd, which the caller (`docker exec -w /app`) sets to
+# the container's /app, or which tests set to a fake app directory.
+#
+# Tunables (SKILLSMITH_LOCK_MAX_TRIES, SKILLSMITH_LOCK_SLEEP_SECS) come from
+# the environment (`docker exec -e` from the caller, validated there). The
+# flock wait is their product; the legacy wait polls MAX_TRIES times.
+#
+# Test seams: SKILLSMITH_LOCK_TEST_SOURCE=1 makes sourcing this file skip
+# the main flow. SKILLSMITH_LOCK_EVENT_LOG, if set, names a file that gets
+# one "<epoch-ns> <pid> ACQ|REL" line per acquire/release, so tests can
+# assert that critical sections never overlap. The caller never forwards it
+# into the container, so it is inert in production.
 #
 # POSIX sh — no `local`, no `[[ ]]`, no arrays.
 
-LOCK_DIR="node_modules/.skillsmith-deps-lock"
-OWNER_FILE="$LOCK_DIR/owner"
-RECLAIM_DIR="$LOCK_DIR/.reclaiming"
-MY_TOKEN="$$:$(od -An -N4 -tu4 /dev/urandom 2>/dev/null | tr -d ' ' || echo 0)"
+LOCK_FILE="node_modules/.skillsmith-deps.flock"
+LEGACY_DIR="node_modules/.skillsmith-deps-lock"
+LOCK_HELD=0
 
-# Reclaim a lock whose recorded owner is confirmed dead. Mutexed via
-# RECLAIM_DIR (its own mkdir is atomic) so only ONE waiter at a time ever
-# evaluates + acts on staleness for a given lock — this is what prevents the
-# multi-reclaimer race: without it, two waiters can both read the same dead
-# owner, and while one is removing the stale lock a third process can
-# legitimately acquire a fresh one, which the OTHER waiter (still mid-reclaim
-# on stale information) would then delete out from under it. Re-verifying
-# ownership immediately before deleting, INSIDE the mutex, closes the window
-# where a fresh holder appeared between this waiter's initial staleness read
-# and it winning the reclaim mutex.
-#
-# $1 — the owner token this caller believes is dead (from its own read of
-# OWNER_FILE moments earlier). Only removes the lock if OWNER_FILE still says
-# exactly that token at the moment this process wins the reclaim mutex.
-try_reclaim() {
-    if ! mkdir "$RECLAIM_DIR" 2>/dev/null; then
-        return 1   # someone else is already evaluating/reclaiming this lock
+_lock_event() {
+    if [ -n "${SKILLSMITH_LOCK_EVENT_LOG:-}" ]; then
+        printf '%s %s %s\n' "$(date +%s%N)" "$$" "$1" >> "$SKILLSMITH_LOCK_EVENT_LOG"
     fi
-    cur=$(cat "$OWNER_FILE" 2>/dev/null)
-    if [ "$cur" = "$1" ]; then
-        rm -f "$OWNER_FILE"
-        rmdir "$RECLAIM_DIR" 2>/dev/null
-        rmdir "$LOCK_DIR" 2>/dev/null
-    else
-        rmdir "$RECLAIM_DIR" 2>/dev/null
-    fi
-    return 0
 }
 
-acquire() {
-    tries=0
-    while [ "$tries" -lt "${SKILLSMITH_LOCK_MAX_TRIES:-45}" ]; do
-        if mkdir "$LOCK_DIR" 2>/dev/null; then
-            printf "%s\n" "$MY_TOKEN" > "$OWNER_FILE"
-            return 0
-        fi
-        if [ -f "$OWNER_FILE" ]; then
-            owner_token=$(cat "$OWNER_FILE" 2>/dev/null)
-            owner_pid=${owner_token%%:*}
-            if [ -n "$owner_pid" ] && ! kill -0 "$owner_pid" 2>/dev/null; then
-                try_reclaim "$owner_token"
-            fi
-        fi
-        sleep "${SKILLSMITH_LOCK_SLEEP_SECS:-2}"
-        tries=$((tries + 1))
-    done
+# Prints live, stale or absent for the legacy mkdir lock directory.
+legacy_state() {
+    if [ ! -d "$LEGACY_DIR" ]; then
+        echo absent
+        return 0
+    fi
+    _tok=$(cat "$LEGACY_DIR/owner" 2>/dev/null)
+    _pid=${_tok%%:*}
+    if [ -n "$_pid" ]; then
+        if kill -0 "$_pid" 2>/dev/null; then echo live; else echo stale; fi
+        return 0
+    fi
+    # Ownerless: stale only once older than a minute (an old guard writes
+    # its owner file right after its mkdir).
+    if [ -n "$(find "$LEGACY_DIR" -maxdepth 0 -mmin +1 2>/dev/null)" ]; then
+        echo stale
+    else
+        echo live
+    fi
+}
+
+# Tries to publish this guard in the legacy protocol: mkdir the legacy lock
+# directory and write a live owner in the old "pid:nonce" format, so old
+# guards (which only understand the directory) wait for us. Returns 0 when
+# published, 1 when the directory exists and is not ours to clear yet.
+#
+# The owner PID is a LEASE process, not this shell: `flock "$LOCK_FILE" true`
+# started with fd 9 closed, so it blocks behind our flock and stays alive
+# exactly as long as anything holds fd 9 (this guard, npm, npm's children).
+# If this guard is SIGKILLed mid-install, npm keeps the flock, the lease
+# stays alive, and old guards keep waiting; when the last holder exits the
+# lease takes the lock for an instant and exits, and old guards may reclaim.
+_legacy_publish() {
+    if mkdir "$LEGACY_DIR" 2>/dev/null; then
+        printf '%s\n' "$LEGACY_TOKEN" > "$LEGACY_DIR/owner"
+        LEGACY_PUBLISHED=1
+        return 0
+    fi
+    # Never touch it while an old guard is mid-reclaim (.reclaiming exists):
+    # after its own dead-owner check it removes whatever owner file is there,
+    # which could be ours. It finishes in milliseconds; wait instead.
+    [ -d "$LEGACY_DIR/.reclaiming" ] && return 1
+    # An entry left by another NEW-protocol session ("<lease>:smi7362") is
+    # stale whenever we hold the flock: that session no longer holds it. Its
+    # lease is alive only because it is queued behind US, so judging it by
+    # PID would deadlock until the timeout.
+    _cur=$(cat "$LEGACY_DIR/owner" 2>/dev/null)
+    case "$_cur" in
+        *:smi7362) _st=stale ;;
+        *) _st=$(legacy_state) ;;
+    esac
+    if [ "$_st" = stale ]; then
+        # Clear with rm + rmdir only, never deleting .reclaiming: if an old
+        # reclaimer slipped in meanwhile, rmdir fails and we simply wait.
+        rm -f "$LEGACY_DIR/owner"
+        rmdir "$LEGACY_DIR" 2>/dev/null || return 1
+        _legacy_publish
+        return $?
+    fi
     return 1
 }
 
-# Ownership check: only ever removes a lock whose owner file still names
-# THIS process's own token — a lock legitimately reclaimed and re-acquired
-# by someone else since is left completely untouched.
-release() {
-    if [ -f "$OWNER_FILE" ]; then
-        cur=$(cat "$OWNER_FILE" 2>/dev/null)
-        if [ "$cur" = "$MY_TOKEN" ]; then
-            rm -f "$OWNER_FILE"
-            rmdir "$LOCK_DIR" 2>/dev/null
+# Returns 0 holding both locks, 1 on timeout, 2 if the lock file can't be
+# opened (missing or read-only node_modules: not contention, reported apart).
+acquire() {
+    _tries="${SKILLSMITH_LOCK_MAX_TRIES:-45}"
+    _sleep="${SKILLSMITH_LOCK_SLEEP_SECS:-2}"
+    _wait=$(awk -v t="$_tries" -v s="$_sleep" 'BEGIN { print t * s }')
+    # Probe in a subshell: a failed redirection on the special builtin
+    # `exec` would make POSIX sh exit the whole script, skipping this check.
+    if ! ( : >>"$LOCK_FILE" ) 2>/dev/null; then
+        return 2
+    fi
+    exec 9>>"$LOCK_FILE"
+    if ! flock -w "$_wait" 9; then
+        exec 9>&-
+        return 1
+    fi
+    # The lease (see _legacy_publish): fd 9 closed, so it waits on our flock.
+    # When it finally gets the lock (every real holder gone), it removes our
+    # legacy entry if that entry still names it ($PPID of its sh is the
+    # flock process, $!). That matters after a SIGKILL: the orphaned lease
+    # can end up a zombie under a PID 1 that never reaps (the dev container's
+    # is `tail -f /dev/null`), which `kill -0` would report as alive forever.
+    flock "$LOCK_FILE" sh -c '
+        o=$(cat "$1/owner" 2>/dev/null)
+        if [ "$o" = "$PPID:smi7362" ] && mv "$1" "$1.released.$PPID" 2>/dev/null; then
+            rm -rf "$1.released.$PPID"
         fi
+    ' _ "$LEGACY_DIR" 9>&- </dev/null >/dev/null 2>&1 &
+    LEASE_PID=$!
+    LEGACY_TOKEN="$LEASE_PID:smi7362"
+    _n=0
+    while ! _legacy_publish; do
+        _n=$((_n + 1))
+        if [ "$_n" -ge "$_tries" ]; then
+            _reap_lease
+            exec 9>&-
+            return 1
+        fi
+        sleep "$_sleep"
+    done
+    LOCK_HELD=1
+    _lock_event ACQ
+    return 0
+}
+
+release() {
+    if [ "$LOCK_HELD" = "1" ]; then
+        _lock_event REL
+        LOCK_HELD=0
+        if [ "${LEGACY_PUBLISHED:-0}" = "1" ]; then
+            # Move our entry aside atomically, then delete it. `mv` doesn't
+            # need the directory empty, so an old waiter's .reclaiming inside
+            # can't make it fail and strand an ownerless directory (which old
+            # guards never reclaim). Only if the entry is still ours.
+            if [ "$(cat "$LEGACY_DIR/owner" 2>/dev/null)" = "$LEGACY_TOKEN" ] \
+                && mv "$LEGACY_DIR" "$LEGACY_DIR.released.$$" 2>/dev/null; then
+                rm -rf "$LEGACY_DIR.released.$$"
+            fi
+            LEGACY_PUBLISHED=0
+        fi
+        _reap_lease
+        # Closing fd 9 releases the flock once npm and any other inheritor
+        # have exited too. Accepted residual (owner, 2026-12-16, transition
+        # only): our legacy entry is already gone here, so if npm left a
+        # detached child still holding fd 9, an OLD-protocol guard could
+        # install alongside it; new guards still wait on the flock.
+        exec 9>&-
+    fi
+}
+
+# Kill our own lease while it is still blocked on our flock, and reap it, so
+# no orphan is left for a PID 1 that never reaps. Our legacy entry is
+# already gone (or was never published), so the lease has nothing to do.
+_reap_lease() {
+    if [ -n "${LEASE_PID:-}" ]; then
+        kill "$LEASE_PID" 2>/dev/null
+        wait "$LEASE_PID" 2>/dev/null
+        LEASE_PID=""
     fi
 }
 
@@ -122,7 +231,12 @@ fi
 
 trap release EXIT INT TERM
 
-if ! acquire; then
+acquire
+_acq_rc=$?
+if [ "$_acq_rc" -eq 2 ]; then
+    echo "LOCK_FILE_ERROR cannot open $(pwd)/$LOCK_FILE for writing (node_modules missing or read-only?)" >&2
+    exit 6
+elif [ "$_acq_rc" -ne 0 ]; then
     echo "LOCK_TIMEOUT" >&2
     exit 3
 fi
