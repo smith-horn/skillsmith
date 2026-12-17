@@ -441,6 +441,28 @@ unset SKILLSMITH_WORKTREE_PORT_FORCE_PERL_LOCK
 assert_eq "groupE6: inheriting child still holds the lock after parent SIGKILL" "1" "$WHILE_CHILD"
 assert_eq "groupE6: lock free once the inheriting child exits" "0" "$AFTER_CHILD"
 
+# --- E8 (SMI-7362 Wave 2 gate): an explicit release_worktree_port_lock in a
+# shell that stays alive must free the lock at once. Every other holder above
+# releases by exiting; a release that left fd 8 open would pass them all
+# while a long-lived caller (create-worktree.sh) kept the lock.
+for mode in flock perl; do
+  SKILLSMITH_WORKTREE_PORT_LOCK_HOME=$(new_lock_home)
+  [ "$mode" = perl ] && export SKILLSMITH_WORKTREE_PORT_FORCE_PERL_LOCK=1
+  RDY8="$SKILLSMITH_WORKTREE_PORT_LOCK_HOME/ready"
+  (
+    acquire_worktree_port_lock "$ROOT_E" >/dev/null 2>&1
+    release_worktree_port_lock
+    : > "$RDY8"
+    sleep 30
+  ) >/dev/null 2>&1 &
+  H8=$!
+  wait_file "$RDY8"
+  AFTER_RELEASE=$(try_port_lock)
+  kill "$H8" 2>/dev/null; wait "$H8" 2>/dev/null
+  unset SKILLSMITH_WORKTREE_PORT_FORCE_PERL_LOCK
+  assert_eq "groupE8 ($mode): explicit release frees the lock while the caller lives" "0" "$AFTER_RELEASE"
+done
+
 # --- E7 (SMI-7362 plan P-5): with no lock tool at all (no flock(1), no
 # perl), the documented best-effort path warns and runs UNLOCKED, and the
 # discriminating race really collides, so the fallback can't look safe.
