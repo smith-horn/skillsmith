@@ -76,7 +76,7 @@ check_events_skill_invoke_accepted() {
     -d "$payload") || true
   t1=$(now_ms)
   ms=$((t1 - t0))
-  status=$(printf '%s' "$resp" | head -n1)
+  status=${resp%%$'\n'*}
   body=$(printf '%s' "$resp" | tail -n +2)
 
   case "$status" in

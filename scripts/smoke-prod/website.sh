@@ -51,7 +51,7 @@ check_device_page_renders() {
   resp=$(with_retry http_body GET "$url") || true
   t1=$(now_ms)
   ms=$((t1 - t0))
-  status=$(printf '%s' "$resp" | head -n1)
+  status=${resp%%$'\n'*}
   body=$(printf '%s' "$resp" | tail -n +2)
 
   if [ "$status" != "200" ]; then
@@ -104,7 +104,7 @@ check_website_homepage_renders() {
   resp=$(with_retry http_body GET "$url") || true
   t1=$(now_ms)
   ms=$((t1 - t0))
-  status=$(printf '%s' "$resp" | head -n1)
+  status=${resp%%$'\n'*}
   body=$(printf '%s' "$resp" | tail -n +2)
 
   if [ "$status" != "200" ]; then
@@ -119,7 +119,10 @@ check_website_homepage_renders() {
   # Avoids false-positive matches on "Skillsmith" appearing anywhere in body
   # (e.g. footer copyright) while the title itself is broken/empty.
   local title
-  title=$(printf '%s' "$body" | tr -d '\n' | sed -n 's/.*<title[^>]*>\(.*\)<\/title>.*/\1/p' | head -c 500)
+  # Truncate to 500 bytes with smoke_trunc_bytes, not `| head -c 500`: head
+  # exiting early can kill sed with SIGPIPE, exit 141 under pipefail (SMI-7363).
+  title=$(printf '%s' "$body" | tr -d '\n' | sed -n 's/.*<title[^>]*>\(.*\)<\/title>.*/\1/p')
+  title=$(smoke_trunc_bytes "$title" 500)
   if ! assert_contains "$title" "Skillsmith" "homepage-title-content"; then
     report_fail "website-homepage" "check_website_homepage_renders" "$url" "Skillsmith in <title>" "title='${title}'" "$ms"
     return 1
@@ -171,7 +174,7 @@ check_website_docs_inventory_renders() {
   resp=$(with_retry http_body GET "$url") || true
   t1=$(now_ms)
   ms=$((t1 - t0))
-  status=$(printf '%s' "$resp" | head -n1)
+  status=${resp%%$'\n'*}
   body=$(printf '%s' "$resp" | tail -n +2)
   if [ "$status" != "200" ]; then
     report_fail "website-docs-inventory" "check_website_docs_inventory_renders" "$url" "200" "$status" "$ms"
@@ -195,7 +198,7 @@ check_website_sitemap_index() {
   resp=$(with_retry http_body GET "$url") || true
   t1=$(now_ms)
   ms=$((t1 - t0))
-  status=$(printf '%s' "$resp" | head -n1)
+  status=${resp%%$'\n'*}
   body=$(printf '%s' "$resp" | tail -n +2)
 
   if [ "$status" != "200" ]; then
@@ -271,7 +274,7 @@ check_blog_local_db_renders() {
   resp=$(with_retry http_body GET "$url") || true
   t1=$(now_ms)
   ms=$((t1 - t0))
-  status=$(printf '%s' "$resp" | head -n1)
+  status=${resp%%$'\n'*}
   body=$(printf '%s' "$resp" | tail -n +2)
 
   if [ "$status" != "200" ]; then
@@ -556,7 +559,7 @@ check_product_page_renders() {
   resp=$(with_retry http_body GET "$url") || true
   t1=$(now_ms)
   ms=$((t1 - t0))
-  status=$(printf '%s' "$resp" | head -n1)
+  status=${resp%%$'\n'*}
   body=$(printf '%s' "$resp" | tail -n +2)
 
   if [ "$status" != "200" ]; then
@@ -587,7 +590,7 @@ check_website_docs_tutorials_index_renders() {
   resp=$(with_retry http_body GET "$url") || true
   t1=$(now_ms)
   ms=$((t1 - t0))
-  status=$(printf '%s' "$resp" | head -n1)
+  status=${resp%%$'\n'*}
   body=$(printf '%s' "$resp" | tail -n +2)
   if [ "$status" != "200" ]; then
     report_fail "website-docs-tutorials" "check_website_docs_tutorials_index_renders" "$url" "200" "$status" "$ms"
@@ -608,7 +611,7 @@ check_website_docs_tutorials_discover_renders() {
   resp=$(with_retry http_body GET "$url") || true
   t1=$(now_ms)
   ms=$((t1 - t0))
-  status=$(printf '%s' "$resp" | head -n1)
+  status=${resp%%$'\n'*}
   body=$(printf '%s' "$resp" | tail -n +2)
   if [ "$status" != "200" ]; then
     report_fail "website-docs-tutorials" "check_website_docs_tutorials_discover_renders" "$url" "200" "$status" "$ms"
@@ -629,7 +632,7 @@ check_website_docs_tutorials_evaluate_renders() {
   resp=$(with_retry http_body GET "$url") || true
   t1=$(now_ms)
   ms=$((t1 - t0))
-  status=$(printf '%s' "$resp" | head -n1)
+  status=${resp%%$'\n'*}
   body=$(printf '%s' "$resp" | tail -n +2)
   if [ "$status" != "200" ]; then
     report_fail "website-docs-tutorials" "check_website_docs_tutorials_evaluate_renders" "$url" "200" "$status" "$ms"
@@ -650,7 +653,7 @@ check_website_docs_tutorials_install_and_use_renders() {
   resp=$(with_retry http_body GET "$url") || true
   t1=$(now_ms)
   ms=$((t1 - t0))
-  status=$(printf '%s' "$resp" | head -n1)
+  status=${resp%%$'\n'*}
   body=$(printf '%s' "$resp" | tail -n +2)
   if [ "$status" != "200" ]; then
     report_fail "website-docs-tutorials" "check_website_docs_tutorials_install_and_use_renders" "$url" "200" "$status" "$ms"
@@ -671,7 +674,7 @@ check_website_docs_tutorials_maintain_renders() {
   resp=$(with_retry http_body GET "$url") || true
   t1=$(now_ms)
   ms=$((t1 - t0))
-  status=$(printf '%s' "$resp" | head -n1)
+  status=${resp%%$'\n'*}
   body=$(printf '%s' "$resp" | tail -n +2)
   if [ "$status" != "200" ]; then
     report_fail "website-docs-tutorials" "check_website_docs_tutorials_maintain_renders" "$url" "200" "$status" "$ms"
@@ -692,7 +695,7 @@ check_website_docs_tutorials_author_renders() {
   resp=$(with_retry http_body GET "$url") || true
   t1=$(now_ms)
   ms=$((t1 - t0))
-  status=$(printf '%s' "$resp" | head -n1)
+  status=${resp%%$'\n'*}
   body=$(printf '%s' "$resp" | tail -n +2)
   if [ "$status" != "200" ]; then
     report_fail "website-docs-tutorials" "check_website_docs_tutorials_author_renders" "$url" "200" "$status" "$ms"
@@ -713,7 +716,7 @@ check_website_docs_tutorials_govern_renders() {
   resp=$(with_retry http_body GET "$url") || true
   t1=$(now_ms)
   ms=$((t1 - t0))
-  status=$(printf '%s' "$resp" | head -n1)
+  status=${resp%%$'\n'*}
   body=$(printf '%s' "$resp" | tail -n +2)
   if [ "$status" != "200" ]; then
     report_fail "website-docs-tutorials" "check_website_docs_tutorials_govern_renders" "$url" "200" "$status" "$ms"
@@ -734,7 +737,7 @@ check_website_docs_tutorials_uninstall_renders() {
   resp=$(with_retry http_body GET "$url") || true
   t1=$(now_ms)
   ms=$((t1 - t0))
-  status=$(printf '%s' "$resp" | head -n1)
+  status=${resp%%$'\n'*}
   body=$(printf '%s' "$resp" | tail -n +2)
   if [ "$status" != "200" ]; then
     report_fail "website-docs-tutorials" "check_website_docs_tutorials_uninstall_renders" "$url" "200" "$status" "$ms"
@@ -755,7 +758,7 @@ check_website_docs_vscode_extension_renders() {
   resp=$(with_retry http_body GET "$url") || true
   t1=$(now_ms)
   ms=$((t1 - t0))
-  status=$(printf '%s' "$resp" | head -n1)
+  status=${resp%%$'\n'*}
   body=$(printf '%s' "$resp" | tail -n +2)
   if [ "$status" != "200" ]; then
     report_fail "website-docs-tutorials" "check_website_docs_vscode_extension_renders" "$url" "200" "$status" "$ms"
@@ -800,7 +803,7 @@ check_skills_page_renders() {
   resp=$(with_retry http_body GET "$url") || true
   t1=$(now_ms)
   ms=$((t1 - t0))
-  status=$(printf '%s' "$resp" | head -n1)
+  status=${resp%%$'\n'*}
   body=$(printf '%s' "$resp" | tail -n +2)
 
   if [ "$status" != "200" ]; then
@@ -849,7 +852,7 @@ check_skills_search_edge_fn() {
   resp=$(with_retry http_body GET "$url") || true
   t1=$(now_ms)
   ms=$((t1 - t0))
-  status=$(printf '%s' "$resp" | head -n1)
+  status=${resp%%$'\n'*}
   body=$(printf '%s' "$resp" | tail -n +2)
 
   case "$status" in
@@ -902,7 +905,7 @@ check_license_status_edge_fn() {
   resp=$(with_retry http_body GET "$url") || true
   t1=$(now_ms)
   ms=$((t1 - t0))
-  status=$(printf '%s' "$resp" | head -n1)
+  status=${resp%%$'\n'*}
   body=$(printf '%s' "$resp" | tail -n +2)
 
   if [ "$status" != "200" ]; then
@@ -936,7 +939,7 @@ check_status_public_healthy() {
   resp=$(with_retry http_body GET "$url") || true
   t1=$(now_ms)
   ms=$((t1 - t0))
-  status=$(printf '%s' "$resp" | head -n1)
+  status=${resp%%$'\n'*}
   body=$(printf '%s' "$resp" | tail -n +2)
 
   if [ "$status" != "200" ]; then
@@ -980,7 +983,7 @@ check_status_page_renders() {
   resp=$(with_retry http_body GET "$url") || true
   t1=$(now_ms)
   ms=$((t1 - t0))
-  status=$(printf '%s' "$resp" | head -n1)
+  status=${resp%%$'\n'*}
   body=$(printf '%s' "$resp" | tail -n +2)
 
   if [ "$status" != "200" ]; then
@@ -1011,7 +1014,7 @@ check_status_rss_feed_well_formed() {
   resp=$(with_retry http_body GET "$url") || true
   t1=$(now_ms)
   ms=$((t1 - t0))
-  status=$(printf '%s' "$resp" | head -n1)
+  status=${resp%%$'\n'*}
   body=$(printf '%s' "$resp" | tail -n +2)
 
   if [ "$status" != "200" ]; then
@@ -1081,7 +1084,7 @@ check_audit_unsubscribe_invalid_token_rejected() {
   resp=$(with_retry http_body GET "$url") || true
   t1=$(now_ms)
   ms=$((t1 - t0))
-  status=$(printf '%s' "$resp" | head -n1)
+  status=${resp%%$'\n'*}
   body=$(printf '%s' "$resp" | tail -n +2)
 
   if [ "$status" != "400" ]; then
@@ -1119,7 +1122,7 @@ check_telemetry_consent_edge_fn() {
     -d "{\"installId\":\"${install_id}\"}") || true
   t1=$(now_ms)
   ms=$((t1 - t0))
-  status=$(printf '%s' "$resp" | head -n1)
+  status=${resp%%$'\n'*}
   body=$(printf '%s' "$resp" | tail -n +2)
 
   if [ "$status" = "429" ]; then

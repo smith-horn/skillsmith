@@ -290,7 +290,7 @@ _anon_budget_layer2_shadow() {
 
   seed_count=$((ANON_BUDGET_SHADOW_TARGET_USED - 1))
   resp=$(_anon_budget_seed "$ip_hash" "$seed_count") || true
-  seed_status=$(printf '%s' "$resp" | head -n1)
+  seed_status=${resp%%$'\n'*}
   case "$seed_status" in
     2??) ;;
     *)
@@ -405,7 +405,7 @@ _anon_budget_layer2_enforce() {
   local seed_count resp seed_status
   seed_count=$((budget + 1))
   resp=$(_anon_budget_seed "$ip_hash" "$seed_count") || true
-  seed_status=$(printf '%s' "$resp" | head -n1)
+  seed_status=${resp%%$'\n'*}
   case "$seed_status" in
     2??) ;;
     *)
