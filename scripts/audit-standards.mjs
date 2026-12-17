@@ -6047,6 +6047,10 @@ console.log(
       'same host-only script, SMI-4780 fallback probe',
     'scripts/repair-host-native-deps.sh:rm -rf node_modules/better-sqlite3':
       'same host-only script, root binding reset',
+    'scripts/lib/check-container-deps-fresh-inner.sh:if [ ! -d "$LEGACY_DIR" ]; then':
+      'SMI-7362: this file runs ONLY inside the dev container (its sole caller, check-container-deps-fresh.sh, invokes it via `docker exec -w /app ... sh scripts/lib/check-container-deps-fresh-inner.sh`), so the container-side node_modules it tests is the correct side — the transition check of the old self-heal lock directory',
+    'scripts/lib/check-container-deps-fresh-inner.sh:[ -d "$LEGACY_DIR/.reclaiming" ] && return 1':
+      'SMI-7362: same container-only script as above — waits while an old-protocol guard holds .reclaiming inside the old lock directory',
   }
 
   const composePath = 'docker-compose.yml'
