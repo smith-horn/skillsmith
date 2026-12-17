@@ -6,6 +6,12 @@
 # session B, and requires Postgres to report B waiting on a lock with A in pg_blocking_pids(B).
 # Elapsed time is reported, never trusted (the method of 20261217000000_organizations_wave1a_race).
 #
+# "Blocked by A" alone does not say WHICH lock (cross-family review, 2026-12-17): if A and B shared
+# a credential and the gate took it FOR UPDATE, B would wait on that row, see A's commit and pass
+# P1/P2 with the provisioning lock removed. So in P1 and P2, A and B use DIFFERENT credentials of
+# the same org, and B must be seen waiting on an ADVISORY lock in pg_locks. P3 necessarily shares
+# one credential: revoking it while A holds it is the property under test.
+#
 #   P1 same company, twice. Both sessions must SUCCEED and exactly one reports created=true. Without
 #      the provisioning lock, B would block on the UNIQUE (org_id, external_company_id) index instead
 #      and then fail with 23505 -- one company, but a visible error. So "one company" alone proves
@@ -125,18 +131,20 @@ if [ "$(printf '%s\n' "$SETUP_OUT" | tail -1)" != "3" ]; then
 fi
 
 for n in 1 2 3; do
-  psql_as rrpc_setup -v ON_ERROR_STOP=1 -c "SELECT o.id || ' ' || c.token
-      FROM public.organizations o,
-           LATERAL public.org_issue_credential(o.id, ARRAY['org:read','org:provision'], NULL, NULL) c
-     WHERE o.slug = 'rrpc-$TAG-p$n'" >"$TMP/p$n.cred" 2>"$TMP/p$n.err"
-  if ! grep -Eq '^[^ ]+ sk_org_[A-Za-z0-9_-]{43}$' "$TMP/p$n.cred"; then
-    echo "NOT VERIFIED: credential issue for p$n failed:"
-    cat "$TMP/p$n.err"
-    exit 2
-  fi
+  for who in a b; do
+    psql_as rrpc_setup -v ON_ERROR_STOP=1 -c "SELECT o.id || ' ' || c.token
+        FROM public.organizations o,
+             LATERAL public.org_issue_credential(o.id, ARRAY['org:read','org:provision'], NULL, NULL) c
+       WHERE o.slug = 'rrpc-$TAG-p$n'" >"$TMP/p$n$who.cred" 2>"$TMP/p$n$who.err"
+    if ! grep -Eq '^[^ ]+ sk_org_[A-Za-z0-9_-]{43}$' "$TMP/p$n$who.cred"; then
+      echo "NOT VERIFIED: credential issue for p$n$who failed:"
+      cat "$TMP/p$n$who.err"
+      exit 2
+    fi
+  done
 done
 
-api_sql() {  # $1 = pair number, $2 = action, $3 = JSON payload
+api_sql() {  # $1 = pair number + credential (e.g. 1a), $2 = action, $3 = JSON payload
   read -r org tok <"$TMP/p$1.cred"
   printf "SELECT public.org_api(public.org_resolve_credential('%s'), '%s', NULL, '%s', '%s'::jsonb);\n" \
     "$tok" "$org" "$2" "$3"
@@ -147,21 +155,21 @@ UNVERIFIED=0
 
 # Run A (statement $2, then hold 8s) and B (statement $3) with the two-step handshake.
 # Sets A_STATUS, B_STATUS, WAIT_PROVEN; outputs land in $TMP/$1.a and $TMP/$1.b.
-run_pair() {  # $1 = pair label, $2 = A's SQL, $3 = B's SQL
-  { echo "BEGIN;"; printf '%s' "$2"; echo "SELECT pg_sleep(8);"; echo "COMMIT;"; } |
+run_pair() {  # $1 = pair label, $2 = A's SQL, $3 = B's SQL, $4 = lock B must wait on (advisory|any)
+  { echo "BEGIN;"; printf '%s' "$2"; echo "SELECT pg_sleep(15);"; echo "COMMIT;"; } |
     psql_as "$APP_A" -v ON_ERROR_STOP=1 >"$TMP/$1.a" 2>&1 &
   A_PID=$!
 
   A_BACKEND=""
   i=0
-  while [ $i -lt 50 ] && [ -z "$A_BACKEND" ]; do
+  while [ $i -lt 200 ] && [ -z "$A_BACKEND" ]; do
     A_BACKEND="$(psql_as rrpc_probe -c "SELECT pid FROM pg_stat_activity
       WHERE application_name = '$APP_A' AND state = 'active' AND query LIKE '%pg_sleep%' LIMIT 1")"
     [ -z "$A_BACKEND" ] && sleep 0.1
     i=$((i + 1))
   done
   if [ -z "$A_BACKEND" ]; then
-    echo "$1 NOT VERIFIED: session A never reached its hold within 5s"
+    echo "$1 NOT VERIFIED: session A never reached its hold within 20s"
     cat "$TMP/$1.a"
     wait "$A_PID"; A_PID=""
     A_STATUS=99; B_STATUS=99; WAIT_PROVEN=0
@@ -171,12 +179,18 @@ run_pair() {  # $1 = pair label, $2 = A's SQL, $3 = B's SQL
   printf '%s' "$3" | psql_as "$APP_B" -v ON_ERROR_STOP=1 >"$TMP/$1.b" 2>&1 &
   B_PID=$!
 
+  if [ "$4" = advisory ]; then
+    LOCK_PRED="AND EXISTS (SELECT 1 FROM pg_locks l WHERE l.pid = a.pid AND NOT l.granted
+                             AND l.locktype = 'advisory')"
+  else
+    LOCK_PRED=""
+  fi
   WAIT_PROVEN=0
   i=0
-  while [ $i -lt 50 ] && [ $WAIT_PROVEN -eq 0 ]; do
-    r="$(psql_as rrpc_probe -c "SELECT count(*) FROM pg_stat_activity
-      WHERE application_name = '$APP_B' AND wait_event_type = 'Lock'
-        AND $A_BACKEND = ANY (pg_blocking_pids(pid))")"
+  while [ $i -lt 120 ] && [ $WAIT_PROVEN -eq 0 ]; do
+    r="$(psql_as rrpc_probe -c "SELECT count(*) FROM pg_stat_activity a
+      WHERE a.application_name = '$APP_B' AND a.wait_event_type = 'Lock'
+        AND $A_BACKEND = ANY (pg_blocking_pids(a.pid)) $LOCK_PRED")"
     if [ "$r" = "1" ]; then
       WAIT_PROVEN=1
     elif ! kill -0 "$B_PID" 2>/dev/null; then
@@ -204,9 +218,9 @@ companies() {  # $1 = pair number
 
 # ---------------------------------------------------------------- P1: same company, twice
 P1_PAYLOAD='{"external_company_id":"same-co","name":"Same Co"}'
-run_pair p1 "$(api_sql 1 provision_company "$P1_PAYLOAD")" "$(api_sql 1 provision_company "$P1_PAYLOAD")"
+run_pair p1 "$(api_sql 1a provision_company "$P1_PAYLOAD")" "$(api_sql 1b provision_company "$P1_PAYLOAD")" advisory
 N="$(companies 1)"
-echo "P1: A exit=$A_STATUS, B exit=$B_STATUS, B seen blocked by A=$WAIT_PROVEN, companies=$N"
+echo "P1: A exit=$A_STATUS, B exit=$B_STATUS, B seen blocked by A (required lock)=$WAIT_PROVEN, companies=$N"
 if [ "$A_STATUS" -eq 99 ]; then
   UNVERIFIED=1
 elif [ "$B_BEFORE_A" -eq 1 ]; then
@@ -226,10 +240,10 @@ else
 fi
 
 # ---------------------------------------------------------------- P2: two companies, ceiling 1
-run_pair p2 "$(api_sql 2 provision_company '{"external_company_id":"co-a","name":"Co A"}')" \
-  "$(api_sql 2 provision_company '{"external_company_id":"co-b","name":"Co B"}')"
+run_pair p2 "$(api_sql 2a provision_company '{"external_company_id":"co-a","name":"Co A"}')" \
+  "$(api_sql 2b provision_company '{"external_company_id":"co-b","name":"Co B"}')" advisory
 N="$(companies 2)"
-echo "P2: A exit=$A_STATUS, B exit=$B_STATUS, B seen blocked by A=$WAIT_PROVEN, companies=$N"
+echo "P2: A exit=$A_STATUS, B exit=$B_STATUS, B seen blocked by A (required lock)=$WAIT_PROVEN, companies=$N"
 if [ "$A_STATUS" -eq 99 ]; then
   UNVERIFIED=1
 elif [ "$B_BEFORE_A" -eq 1 ]; then
@@ -249,7 +263,7 @@ else
 fi
 
 # ---------------------------------------------------------------- P3: revoke vs in-flight call
-read -r P3_ORG P3_TOK <"$TMP/p3.cred"
+read -r P3_ORG P3_TOK <"$TMP/p3a.cred"
 P3_CRED="$(psql_as rrpc_probe -c "SELECT public.org_resolve_credential('$P3_TOK')")"
 # A holds the GATE itself, not a full org_api call. org_api's audit insert has an FK to the credential,
 # and that FK check takes FOR KEY SHARE on the credential row, which also blocks a revoke's FOR UPDATE.
@@ -257,12 +271,12 @@ P3_CRED="$(psql_as rrpc_probe -c "SELECT public.org_resolve_credential('$P3_TOK'
 # not see the lock it exists to test (measured: that mutation passed P3 when A called org_api).
 run_pair p3 "SELECT public.org_assert_access('$P3_CRED', '$P3_ORG', NULL, 'org:read', 'list_companies');
 " "SELECT public.org_revoke_credential('$P3_CRED');
-"
+" any
 psql_as rrpc_probe -v ON_ERROR_STOP=1 >"$TMP/p3.after" 2>&1 <<SQL
-$(api_sql 3 list_companies '{}')
+$(api_sql 3a list_companies '{}')
 SQL
 AFTER_STATUS=$?
-echo "P3: A exit=$A_STATUS, B exit=$B_STATUS, B seen blocked by A=$WAIT_PROVEN, after-revoke exit=$AFTER_STATUS"
+echo "P3: A exit=$A_STATUS, B exit=$B_STATUS, B seen blocked by A (required lock)=$WAIT_PROVEN, after-revoke exit=$AFTER_STATUS"
 if [ "$A_STATUS" -eq 99 ]; then
   UNVERIFIED=1
 elif [ "$B_BEFORE_A" -eq 1 ]; then

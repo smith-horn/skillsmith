@@ -473,7 +473,7 @@ DECLARE
 BEGIN
   v_r := pg_temp.api(v_cred, v_org, NULL, 'provision_company',
     jsonb_build_object('external_company_id', 'six-1', 'name', 'Six One', 'label', 'SixLabel',
-                       'default_workspaces', jsonb_build_array('A', 'A', ' ', 'B')));
+                       'default_workspaces', jsonb_build_array('A', ' A ', 'B')));
   v_team := v_r ->> 'team_id';
   IF (v_r ->> 'created')::boolean IS NOT TRUE OR v_team IS NULL THEN
     RAISE EXCEPTION 'R-6 FAIL: first provision did not report created=true with a team id: %', v_r;
@@ -496,7 +496,7 @@ BEGIN
   END IF;
   SELECT array_agg(w.name ORDER BY w.name) INTO v_names FROM public.team_workspaces w WHERE w.team_id = v_team;
   IF v_names IS DISTINCT FROM ARRAY['A', 'B'] THEN
-    RAISE EXCEPTION 'R-6 FAIL: workspaces for [A,A, ,B] are %, expected {A,B}', v_names;
+    RAISE EXCEPTION 'R-6 FAIL: workspaces for [A, A ,B] are %, expected {A,B}', v_names;
   END IF;
 
   -- replay
@@ -678,6 +678,14 @@ BEGIN
     pg_temp.apisql(v_full, v_org, NULL, 'provision_company', '{"name":"x"}'::jsonb), '22023', 'invalid_payload%');
   PERFORM pg_temp.refusal('R-8 provision blank name',
     pg_temp.apisql(v_full, v_org, NULL, 'provision_company', '{"external_company_id":"r8","name":"  "}'::jsonb), '22023', 'invalid_payload%');
+  -- Every non-string JSON element and every blank name is refused, never converted or dropped.
+  FOREACH v_p IN ARRAY ARRAY['{"k":"v"}', '[]', '7', 'true', 'null', '" "', '""'] LOOP
+    PERFORM pg_temp.refusal('R-8 provision workspace element ' || v_p,
+      pg_temp.apisql(v_full, v_org, NULL, 'provision_company',
+        jsonb_build_object('external_company_id', 'r8', 'name', 'n',
+                           'default_workspaces', jsonb_build_array('ok', v_p::jsonb))),
+      '22023', 'invalid_payload: default_workspaces');
+  END LOOP;
   PERFORM pg_temp.refusal('R-8 provision workspace name over 100',
     pg_temp.apisql(v_full, v_org, NULL, 'provision_company', jsonb_build_object('external_company_id', 'r8', 'name', 'n', 'default_workspaces', jsonb_build_array(repeat('w', 101)))), '22023', 'invalid_payload: default_workspaces');
   PERFORM pg_temp.refusal('R-8 provision workspaces not array',
