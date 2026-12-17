@@ -104,8 +104,9 @@ DELETE FROM auth.users WHERE $FIXTURE_USER AND created_at < now() - interval '15
 SQL
 
 # Setup in ONE transaction (trigger_org_requires_owner refuses an ownerless org at commit).
-# P2's agreement carries company_ceiling = 1; P1 and P3 have none. Each org gets one credential;
-# tokens go to files in $TMP and are never printed.
+# P2's agreement carries company_ceiling = 1; P1 and P3 have none. Each org gets two credentials
+# (a, b): P1 and P2 give one to each session, P3 uses only the first. Tokens go to files in $TMP
+# and are never printed.
 SETUP_OUT="$(psql_as rrpc_setup -v ON_ERROR_STOP=1 2>&1 <<SQL
 BEGIN;
 INSERT INTO auth.users (id, email, aud, role, raw_app_meta_data, raw_user_meta_data)
@@ -153,9 +154,11 @@ api_sql() {  # $1 = pair number + credential (e.g. 1a), $2 = action, $3 = JSON p
 FAILED=0
 UNVERIFIED=0
 
-# Run A (statement $2, then hold 8s) and B (statement $3) with the two-step handshake.
+# Run A (statement $2, then hold 15s) and B (statement $3) with the two-step handshake.
 # Sets A_STATUS, B_STATUS, WAIT_PROVEN; outputs land in $TMP/$1.a and $TMP/$1.b.
-run_pair() {  # $1 = pair label, $2 = A's SQL, $3 = B's SQL, $4 = lock B must wait on (advisory|any)
+# $4 = the lock B must be seen waiting on: "advisory" (then $5 = the org id whose provisioning
+# lock it must be) or "any".
+run_pair() {
   { echo "BEGIN;"; printf '%s' "$2"; echo "SELECT pg_sleep(15);"; echo "COMMIT;"; } |
     psql_as "$APP_A" -v ON_ERROR_STOP=1 >"$TMP/$1.a" 2>&1 &
   A_PID=$!
@@ -180,14 +183,26 @@ run_pair() {  # $1 = pair label, $2 = A's SQL, $3 = B's SQL, $4 = lock B must wa
   B_PID=$!
 
   if [ "$4" = advisory ]; then
-    LOCK_PRED="AND EXISTS (SELECT 1 FROM pg_locks l WHERE l.pid = a.pid AND NOT l.granted
-                             AND l.locktype = 'advisory')"
+    # The exact provisioning key, not any advisory lock: a bigint advisory lock shows in pg_locks
+    # as classid = its high 32 bits, objid = its low 32 bits, objsubid = 1. So an unrelated (say,
+    # global) advisory lock cannot stand in for the per-org one (confirmation round, 2026-12-17).
+    LOCK_PRED="AND EXISTS (SELECT 1 FROM pg_locks l,
+                 (SELECT hashtextextended('provision:' || '$5', 0) AS k) x
+               WHERE l.pid = a.pid AND NOT l.granted AND l.locktype = 'advisory'
+                 AND l.objsubid = 1
+                 AND l.classid = ((x.k >> 32) & 4294967295)::oid
+                 AND l.objid = (x.k & 4294967295)::oid)"
   else
     LOCK_PRED=""
   fi
+  # Watch for as long as A still holds (it is in pg_sleep), not for a fixed count: a fixed window
+  # shorter than the hold could end before a slow-starting B reaches the lock. The cap is a backstop.
   WAIT_PROVEN=0
   i=0
-  while [ $i -lt 120 ] && [ $WAIT_PROVEN -eq 0 ]; do
+  while [ $i -lt 400 ] && [ $WAIT_PROVEN -eq 0 ]; do
+    a_holds="$(psql_as rrpc_probe -c "SELECT count(*) FROM pg_stat_activity
+      WHERE pid = $A_BACKEND AND state = 'active' AND query LIKE '%pg_sleep%'")"
+    [ "$a_holds" = "1" ] || break
     r="$(psql_as rrpc_probe -c "SELECT count(*) FROM pg_stat_activity a
       WHERE a.application_name = '$APP_B' AND a.wait_event_type = 'Lock'
         AND $A_BACKEND = ANY (pg_blocking_pids(a.pid)) $LOCK_PRED")"
@@ -218,7 +233,9 @@ companies() {  # $1 = pair number
 
 # ---------------------------------------------------------------- P1: same company, twice
 P1_PAYLOAD='{"external_company_id":"same-co","name":"Same Co"}'
-run_pair p1 "$(api_sql 1a provision_company "$P1_PAYLOAD")" "$(api_sql 1b provision_company "$P1_PAYLOAD")" advisory
+read -r P1_ORG _ <"$TMP/p1a.cred"
+run_pair p1 "$(api_sql 1a provision_company "$P1_PAYLOAD")" "$(api_sql 1b provision_company "$P1_PAYLOAD")" \
+  advisory "$P1_ORG"
 N="$(companies 1)"
 echo "P1: A exit=$A_STATUS, B exit=$B_STATUS, B seen blocked by A (required lock)=$WAIT_PROVEN, companies=$N"
 if [ "$A_STATUS" -eq 99 ]; then
@@ -240,8 +257,9 @@ else
 fi
 
 # ---------------------------------------------------------------- P2: two companies, ceiling 1
+read -r P2_ORG _ <"$TMP/p2a.cred"
 run_pair p2 "$(api_sql 2a provision_company '{"external_company_id":"co-a","name":"Co A"}')" \
-  "$(api_sql 2b provision_company '{"external_company_id":"co-b","name":"Co B"}')" advisory
+  "$(api_sql 2b provision_company '{"external_company_id":"co-b","name":"Co B"}')" advisory "$P2_ORG"
 N="$(companies 2)"
 echo "P2: A exit=$A_STATUS, B exit=$B_STATUS, B seen blocked by A (required lock)=$WAIT_PROVEN, companies=$N"
 if [ "$A_STATUS" -eq 99 ]; then
