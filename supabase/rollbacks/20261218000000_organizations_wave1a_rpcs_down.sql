@@ -9,8 +9,9 @@
 -- WARNING -- READ BEFORE RUNNING
 -- ============================================================================
 --
--- 1. ORDER. Run this BEFORE 20261217000000_organizations_wave1a_schema_down.sql; that file refuses
---    while these functions exist.
+-- 1. ORDER. Run 20261219000000_organizations_wave1a_owner_protocol_down.sql FIRST if that migration
+--    is applied (the guard refuses otherwise), and run this BEFORE
+--    20261217000000_organizations_wave1a_schema_down.sql, which refuses while these functions exist.
 -- 2. REFUSES WHILE ANY ORGANIZATION STATE EXISTS: a row in any of the seven org tables (including
 --    org_secret's), or an org-provisioned team. Once there is such state the layer is in use, and
 --    removing it would strand that state with nothing able to read or change it.
@@ -21,6 +22,14 @@ SET LOCAL statement_timeout = '30s';
 
 DO $guard$
 BEGIN
+  -- Ordering: 20261219000000 (owner protocol) redefines org_api and adds three functions that call
+  -- into this layer. Dropping org_api under it would strand them. Run its _down.sql first.
+  IF EXISTS (SELECT 1 FROM pg_proc WHERE pronamespace = 'public'::regnamespace
+              AND proname = ANY (ARRAY['org_owner__transfer', 'org_action__transfer_company_owner',
+                                       'org_admin_transfer_company_owner']))
+     OR EXISTS (SELECT 1 FROM supabase_migrations.schema_migrations WHERE version = '20261219000000') THEN
+    RAISE EXCEPTION 'rollback refused: 20261219000000 is still applied; run 20261219000000_organizations_wave1a_owner_protocol_down.sql first';
+  END IF;
   -- Refuse while ANY organization state exists, not only audit rows (cross-family review,
   -- 2026-12-17): audit rows are deletable, and org_issue_credential creates credentials without
   -- one. Removing the functions while such state exists strands it with nothing able to use it.
