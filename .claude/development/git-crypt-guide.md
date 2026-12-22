@@ -26,7 +26,7 @@ After the git-crypt remediation, encryption is limited to secrets and sensitive 
 
 ## Setup
 
-Set `GIT_CRYPT_KEY_PATH` in your `.env` file (see `.env.example`). Key path is managed via Varlock.
+Set `GIT_CRYPT_KEY_PATH` in your `.env` file (see `.env.schema`). Key path is managed via Varlock.
 
 ## Check Status
 
