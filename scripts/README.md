@@ -19,7 +19,7 @@ export LINEAR_PROJECT_TEAM="..."     # Team project UUID
 export GITHUB_TOKEN="ghp_..."        # GitHub token (for CI)
 ```
 
-**Important:** Copy `.env.example` to `.env` and fill in your values. Never commit `.env` to version control.
+**Important:** Copy `.env.example` to `.env` for Docker Compose onboarding, and refer to `.env.schema` for the full variable reference (including Linear script variables). Never commit `.env` to version control.
 
 ## Linear Integration Scripts
 
