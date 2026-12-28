@@ -149,6 +149,18 @@
       "checks": ["check_skills_search_usage_counter"]
     },
     {
+      "id": "edge-fn-org-credential",
+      "owner": "edge-functions",
+      "trigger_globs": [
+        "supabase/functions/_shared/org-credential.ts",
+        "supabase/functions/_shared/auth-middleware.ts",
+        "supabase/functions/_shared/api-key-auth.ts",
+        "scripts/smoke-prod/org-credential.sh"
+      ],
+      "script": "scripts/smoke-prod/org-credential.sh",
+      "checks": ["check_public_endpoint_rejects_org_credential"]
+    },
+    {
       "id": "edge-fn-skills-get",
       "owner": "edge-functions",
       "trigger_globs": [

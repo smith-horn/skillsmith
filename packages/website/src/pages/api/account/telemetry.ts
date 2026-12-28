@@ -51,11 +51,30 @@ function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), { status, headers: JSON_HEADERS })
 }
 
+// SMI-7372 (D2): local copy of the org-credential predicate and strict Bearer
+// parser until PR 1b replaces it with the @skillsmith/core import. Pinned to the
+// same case table as supabase/functions/_shared/org-credential.ts.
+const ORG_CREDENTIAL_REASON = 'org_credential_not_accepted'
+
+function carriesOrgCredential(value: unknown): boolean {
+  return typeof value === 'string' && /(?:^|[\s,])sk_org_/i.test(value)
+}
+
+function parseBearer(header: string | null | undefined): string | null {
+  if (header == null) return null
+  const match = /^Bearer[ \t]+(\S+)[ \t]*$/i.exec(header)
+  return match ? match[1] : null
+}
+
+function presentedOrgCredential(request: Request): boolean {
+  return (
+    carriesOrgCredential(request.headers.get('Authorization')) ||
+    carriesOrgCredential(request.headers.get('X-API-Key'))
+  )
+}
+
 function extractBearerToken(request: Request): string | null {
-  const header = request.headers.get('Authorization') ?? request.headers.get('authorization')
-  if (!header) return null
-  const match = /^Bearer\s+(.+)$/i.exec(header.trim())
-  return match?.[1]?.trim() || null
+  return parseBearer(request.headers.get('Authorization'))
 }
 
 /**
@@ -118,6 +137,7 @@ function sanitizeAnonymousId(value: unknown): string | null {
 }
 
 export const GET: APIRoute = async ({ request }) => {
+  if (presentedOrgCredential(request)) return jsonResponse({ error: ORG_CREDENTIAL_REASON }, 401)
   const token = extractBearerToken(request)
   if (!token) return jsonResponse({ error: 'unauthorized' }, 401)
 
@@ -142,6 +162,7 @@ export const GET: APIRoute = async ({ request }) => {
 }
 
 export const PUT: APIRoute = async ({ request }) => {
+  if (presentedOrgCredential(request)) return jsonResponse({ error: ORG_CREDENTIAL_REASON }, 401)
   const token = extractBearerToken(request)
   if (!token) return jsonResponse({ error: 'unauthorized' }, 401)
 
