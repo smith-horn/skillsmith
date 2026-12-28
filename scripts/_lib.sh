@@ -2461,8 +2461,6 @@ _resolve_worktree_port_offset() {
 # Test seam: SKILLSMITH_KERNEL_LOCK_FORCE_TOOL=none|lockf (with
 # SKILLSMITH_KERNEL_LOCK_TEST=1), read by the helper.
 #######################################
-# shellcheck source=./lib/kernel-lock.sh
-source "$_LIB_SH_DIR/lib/kernel-lock.sh"
 WORKTREE_PORT_LOCK_MODE=""
 _WORKTREE_PORT_LOCK_FD=8
 _WORKTREE_PORT_LOCK_FILE=""
@@ -2477,9 +2475,27 @@ WORKTREE_PORT_LOCK_WAIT="${SKILLSMITH_WORKTREE_PORT_LOCK_WAIT:-10}"
 #   0 if the lock was acquired (or locking is disabled); 1 if it timed out or
 #   no lock tool works (caller proceeds unlocked; a warning was printed)
 #######################################
+#######################################
+# Load the shared kernel-lock helper on first use. Loaded here, not at the top
+# of this file, so the many scripts and test fixtures that source _lib.sh
+# without the port lock don't depend on scripts/lib/kernel-lock.sh existing
+# beside it (SMI-7368). Returns 1 if the helper is missing or unreadable.
+#######################################
+_worktree_port_lock_load_helper() {
+    declare -F kernel_lock_acquire >/dev/null 2>&1 && return 0
+    [ -r "$_LIB_SH_DIR/lib/kernel-lock.sh" ] || return 1
+    # shellcheck source=./lib/kernel-lock.sh
+    . "$_LIB_SH_DIR/lib/kernel-lock.sh" || return 1
+    declare -F kernel_lock_acquire >/dev/null 2>&1
+}
+
 acquire_worktree_port_lock() {
     local repo_root="$1"
     [ "${SKILLSMITH_WORKTREE_PORT_LOCK_DISABLE:-}" = "1" ] && { WORKTREE_PORT_LOCK_MODE="disabled"; return 0; }
+    if ! _worktree_port_lock_load_helper; then
+        warn "  Worktree port lock helper scripts/lib/kernel-lock.sh not found beside _lib.sh — proceeding best-effort (SMI-5661/SMI-7368)"
+        return 1
+    fi
 
     local home key state_dir rc=0
     home="${SKILLSMITH_WORKTREE_PORT_LOCK_HOME:-$HOME}"

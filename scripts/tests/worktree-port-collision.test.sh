@@ -533,6 +533,22 @@ assert_eq "groupE9 control: untouched lock file, no warning" "rc=0" "$E9_CTL"
 if [[ "$E9_LOST" == *"lock-lost"*"rc=1" ]]; then E9_OK=yes; else E9_OK="no: $E9_LOST"; fi
 assert_eq "groupE9: replaced lock file warns lock-lost and returns 1" "yes" "$E9_OK"
 
+# --- E10 (SMI-7368): _lib.sh copied alone, without scripts/lib/kernel-lock.sh
+# beside it (as several test fixtures do), still sources cleanly; the port lock
+# then warns and returns 1 (best-effort). Control: the real tree acquires.
+E10_DIR=$(mktemp -d)
+mkdir -p "$E10_DIR/scripts"
+cp "$SCRIPT_DIR/_lib.sh" "$E10_DIR/scripts/_lib.sh"
+E10_OUT="$( SKILLSMITH_WORKTREE_PORT_LOCK_HOME="$E10_DIR/home" bash -c '
+  . "$1/scripts/_lib.sh" || { echo "source-failed"; exit 0; }
+  acquire_worktree_port_lock /tmp/e10-repo 2>&1 >/dev/null; echo " rc=$?"' _ "$E10_DIR" 2>&1 )"
+E10_CTL="$( SKILLSMITH_WORKTREE_PORT_LOCK_HOME="$E10_DIR/home-ctl" bash -c '
+  . "$1/_lib.sh"; acquire_worktree_port_lock /tmp/e10-repo >/dev/null 2>&1; echo "rc=$?"' _ "$SCRIPT_DIR" 2>&1 )"
+rm -rf "$E10_DIR"
+if [[ "$E10_OUT" == *"kernel-lock.sh not found"*"rc=1" ]]; then E10_OK=yes; else E10_OK="no: $E10_OUT"; fi
+assert_eq "groupE10: _lib.sh without the helper sources, warns and returns 1" "yes" "$E10_OK"
+assert_eq "groupE10 control: the real tree acquires" "rc=0" "$E10_CTL"
+
 # -----------------------------------------------------------------------
 # Summary
 # -----------------------------------------------------------------------
