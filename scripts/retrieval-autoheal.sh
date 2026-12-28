@@ -4,7 +4,7 @@
 # retrieval-autoheal.sh (SMI-5426) — out-of-band, autonomous host native-binding
 # auto-heal. Wraps repair-host-native-deps.sh (SMI-4549) with the guardrails an
 # UNATTENDED loop needs: a disable opt-out, a Docker no-op, a real-time
-# concurrent-install detector, a macOS-safe NON-evicting lock, an atomic
+# concurrent-install detector, a kernel file lock (SMI-7368), an atomic
 # cooldown/attempt-cap state, and a banner that cannot go silent.
 #
 # Launched detached from .husky/post-merge ON lockfile change (SMI-6614,
@@ -27,6 +27,8 @@ set -uo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=./lib/running-script-pids.sh
 source "$SCRIPT_DIR/lib/running-script-pids.sh"
+# shellcheck source=./lib/kernel-lock.sh
+source "$SCRIPT_DIR/lib/kernel-lock.sh"
 
 # --- Resolve the main repo (state key + probe cwd + repair target) -----------
 # Identical derivation to autoheal-state.ts resolveMainRepoKey(): the first
@@ -46,19 +48,13 @@ fi
 # production → the real $HOME.
 STATE_DIR="${SKILLSMITH_AUTOHEAL_HOME:-$HOME}/.skillsmith"
 STATE_FILE="$STATE_DIR/retrieval-autoheal.state"
-LOCK_DIR="$STATE_DIR/retrieval-autoheal.lock"
-LOCK_PID_FILE="$LOCK_DIR/pid"
 FLOCK_FILE="$STATE_DIR/retrieval-autoheal.flock"
 LOG_DIR="$STATE_DIR/logs"
 LOG_FILE="$LOG_DIR/retrieval-autoheal-$(date +%Y-%m-%d).log"
 STATE_CLI="$SCRIPT_DIR/retrieval-autoheal-state.ts"
 REPAIR_SCRIPT="$SCRIPT_DIR/repair-host-native-deps.sh"
 
-T_MAX=1800         # lock-staleness backstop (s): hung-holder / PID-reuse ONLY (30min ≫ any real rebuild, so a holder past it is genuinely hung, not slow); release is ownership-checked so a T_MAX reclaim can't cascade
-T_GRACE_MS=2000    # mkdir-then-write-PID TOCTOU grace before treating a pidless lock as crashed
-LOCK_FLOCK_WAIT=5  # flock -w timeout (s) — defer (never evict) if a live heal holds it
-
-LOCK_MODE=""
+LOCK_FLOCK_WAIT=5  # kernel-lock wait (s) — defer (never evict) if a live heal holds it
 
 # --- Logging (fail-soft) -----------------------------------------------------
 log() {
@@ -142,96 +138,45 @@ foreign_install_running() {
   pgrep -f 'npm (install|ci)|build-release' >/dev/null 2>&1
 }
 
-# --- Lock (D3): flock when present, else non-evicting atomic mkdir lock -------
-release_lock() {
-  # flock auto-releases when the held fd closes on exit; only mkdir needs cleanup.
-  # OWNERSHIP CHECK (audit M1): remove a lock ONLY if THIS process still owns it.
-  # If a holder ran past T_MAX and was reclaimed by another heal, that holder's
-  # EXIT trap must not delete the reclaimer's live lock (no eviction cascade).
-  if [ "$LOCK_MODE" = "mkdir" ]; then
-    local owner
-    owner="$(awk '{print $1}' "$LOCK_PID_FILE" 2>/dev/null)"
-    [ "$owner" = "$$" ] && rm -rf "$LOCK_DIR" 2>/dev/null || true
+# --- Lock (D3): the shared kernel lock (SMI-7368, scripts/lib/kernel-lock.sh) ---
+# A kernel file lock on fd 9, held for the script's life. The kernel frees it on
+# ANY exit (incl. SIGKILL), so there is no owner PID file and no stale-holder
+# reclaim. A legacy retrieval-autoheal.lock directory from older versions is
+# ignored, never touched. No working tool (flock(1) or lockf fd form) -> defer:
+# the heal never runs unlocked.
+
+# Test-only marker: one "acquire <pid>" / "release <pid>" line per heal that
+# held the lock, so a test can assert two heals never overlap.
+lock_evlog() {
+  if [ "$AUTOHEAL_TEST" = "1" ] && [ -n "${SKILLSMITH_AUTOHEAL_LOCK_EVLOG:-}" ]; then
+    printf '%s %s\n' "$1" "$$" >> "$SKILLSMITH_AUTOHEAL_LOCK_EVLOG" 2>/dev/null || true
   fi
 }
 
 acquire_lock() {
   mkdir -p "$STATE_DIR" 2>/dev/null || true
-
-  # FORCE_MKDIR_LOCK test seam: exercise the macOS mkdir-lock path (incl. the
-  # no-live-eviction reclaim logic) even on a flock-equipped CI host, so that
-  # critical path gets real CI coverage rather than host-only coverage.
-  local force_mkdir=""
-  [ "$AUTOHEAL_TEST" = "1" ] && [ "${SKILLSMITH_AUTOHEAL_FORCE_MKDIR_LOCK:-}" = "1" ] && force_mkdir="1"
-
-  if [ -z "$force_mkdir" ] && command -v flock >/dev/null 2>&1; then
-    # fd 9 is held for the script's life; the kernel releases it on ANY exit
-    # (incl. crash), so a flock holder is never "held past death".
-    if exec 9>"$FLOCK_FILE"; then
-      if flock -w "$LOCK_FLOCK_WAIT" 9; then
-        LOCK_MODE="flock"
-        return 0
-      fi
-      log "defer: flock held by another heal (waited ${LOCK_FLOCK_WAIT}s)"
-      return 1
-    fi
-    log "warn: could not open flock file; falling back to mkdir lock"
-  fi
-
-  # mkdir fallback (stock macOS has no flock). mkdir is atomic; reclaim ONLY a
-  # provably-dead/hung holder so a live 30–60s rebuild is never evicted.
-  for _ in 1 2; do
-    if mkdir "$LOCK_DIR" 2>/dev/null; then
-      printf '%s %s\n' "$$" "$(date +%s)" > "$LOCK_PID_FILE" 2>/dev/null || true
-      # M2 (audit): re-verify ownership. If a racer reclaimed our dir during the
-      # mkdir→write-pid gap and took it, the pid file is no longer ours → defer.
-      # (Closes the common reclaim race; a pathological multi-second preemption
-      # mid-statement remains a documented, astronomically-rare residual.)
-      if [ "$(awk '{print $1}' "$LOCK_PID_FILE" 2>/dev/null)" != "$$" ]; then
-        log "defer: lost mkdir-lock race just after acquire"
-        return 1
-      fi
-      # Release on every exit. INT/TERM MUST exit after releasing — a bare trap
-      # would let the script continue running UNLOCKED (audit L4).
-      trap 'release_lock' EXIT
-      trap 'release_lock; exit 130' INT
-      trap 'release_lock; exit 143' TERM
-      LOCK_MODE="mkdir"
+  kernel_lock_acquire 9 "$FLOCK_FILE" "$LOCK_FLOCK_WAIT"
+  local rc=$?
+  case "$rc" in
+    0)
+      lock_evlog acquire
+      trap 'lock_evlog release' EXIT
       return 0
-    fi
-    # Held — assess the holder. TOCTOU grace: a lock dir whose pid file is not
-    # written yet is freshly-acquired, not stale.
-    local waited=0
-    while [ ! -s "$LOCK_PID_FILE" ] && [ "$waited" -lt "$T_GRACE_MS" ]; do
-      sleep 0.2
-      waited=$((waited + 200))
-    done
-    if [ ! -s "$LOCK_PID_FILE" ]; then
-      log "lock: reclaiming (pid file absent after ${T_GRACE_MS}ms grace — holder crashed before write)"
-      rm -rf "$LOCK_DIR" 2>/dev/null || true
-      continue
-    fi
-    local holder_pid holder_started age
-    holder_pid="$(awk '{print $1}' "$LOCK_PID_FILE" 2>/dev/null)"
-    holder_started="$(awk '{print $2}' "$LOCK_PID_FILE" 2>/dev/null)"
-    if [ -z "${holder_pid:-}" ] || ! kill -0 "$holder_pid" 2>/dev/null; then
-      log "lock: reclaiming (holder pid ${holder_pid:-?} not alive)"
-      rm -rf "$LOCK_DIR" 2>/dev/null || true
-      continue
-    fi
-    age=0
-    [ -n "${holder_started:-}" ] && age=$(( $(date +%s) - holder_started ))
-    if [ "$age" -gt "$T_MAX" ]; then
-      log "lock: reclaiming (holder pid $holder_pid age ${age}s > T_MAX=${T_MAX}s — hung or pid-reused)"
-      rm -rf "$LOCK_DIR" 2>/dev/null || true
-      continue
-    fi
-    # Live, young holder → another heal is actively running. Do NOT evict; no-op.
-    log "defer: lock held by live pid $holder_pid (age ${age}s)"
-    return 1
-  done
-  log "warn: could not acquire mkdir lock after reclaim attempts"
+      ;;
+    1) log "defer: kernel lock held by another heal (waited ${LOCK_FLOCK_WAIT}s)" ;;
+    2) log "defer: no kernel lock tool (flock or lockf fd form)${KERNEL_LOCK_DETAIL:+ — $KERNEL_LOCK_DETAIL}" ;;
+    3) log "defer: could not open the lock file $FLOCK_FILE" ;;
+    *) log "defer: kernel lock tool failed (status $rc)" ;;
+  esac
   return 1
+}
+
+# Revalidate the lock immediately before a protected step: if the lock file was
+# replaced while we held it, another heal could hold the file now at the path.
+require_lock() {
+  kernel_lock_still_held 9 "$FLOCK_FILE" && return 0
+  log "defer: lock-lost (the lock file was replaced while held)"
+  exit 0
 }
 
 # --- ANSI strip — portable across BSD (macOS) + GNU sed --------------------
@@ -317,6 +262,7 @@ fi
 # 7. Double-checked locking: another heal may have healed the shared tree while
 #    we waited. Re-probe under the lock; if healthy now, record + skip the rebuild.
 if probe_binding; then
+  require_lock
   log "double-check: binding already healed by another instance — recording ok, skipping rebuild"
   run_state_cli record --cwd "$SCRIPT_DIR" --result ok --module better-sqlite3 || true
   exit 0
@@ -351,6 +297,7 @@ esac
 #    install-side exclusion is out of scope for W0.1. Partial mitigation: the
 #    post-rebuild re-probe below catches a tree a foreign install corrupted and
 #    records a failure → backoff, so the heal self-corrects on the next trigger.
+require_lock
 log "heal: binding broken — invoking repair-host-native-deps.sh"
 if [ "$AUTOHEAL_TEST" = "1" ] && [ -n "${SKILLSMITH_AUTOHEAL_REPAIR_CMD:-}" ]; then
   REPAIR_OUT="$(sh -c "$SKILLSMITH_AUTOHEAL_REPAIR_CMD" 2>&1)"
@@ -360,6 +307,7 @@ else
   REPAIR_RC=$?
 fi
 
+require_lock
 if probe_binding; then
   log "heal: success (repair rc=$REPAIR_RC) — binding loads"
   run_state_cli record --cwd "$SCRIPT_DIR" --result ok --module better-sqlite3 || true
