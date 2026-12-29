@@ -36,6 +36,8 @@ interface MockUser {
 // imports by Vitest) can close over mutable state without a
 // "Cannot access before initialization" error.
 const state = vi.hoisted(() => ({
+  getUserCalls: [] as string[],
+  createClientCalls: 0,
   getUserResult: {
     data: { user: null as MockUser | null },
     error: null as { message: string } | null,
@@ -56,31 +58,38 @@ const state = vi.hoisted(() => ({
 const upsertCalls: Array<Record<string, unknown>> = []
 
 vi.mock('@supabase/supabase-js', () => ({
-  createClient: vi.fn(() => ({
-    auth: {
-      getUser: vi.fn(async (_token: string) => state.getUserResult),
-    },
-    from: vi.fn((_table: string) => ({
-      select: vi.fn((_columns: string) => ({
-        eq: vi.fn((_column: string, _value: string) => ({
-          maybeSingle: vi.fn(async () => state.selectResult),
-        })),
-      })),
-      upsert: vi.fn((row: Record<string, unknown>, _options: unknown) => {
-        upsertCalls.push(row)
-        return {
-          select: vi.fn((_columns: string) => ({
-            single: vi.fn(async () => state.upsertResult),
+  createClient: vi.fn(() => {
+    state.createClientCalls++
+    return {
+      auth: {
+        getUser: vi.fn(async (token: string) => {
+          state.getUserCalls.push(token)
+          return state.getUserResult
+        }),
+      },
+      from: vi.fn((_table: string) => ({
+        select: vi.fn((_columns: string) => ({
+          eq: vi.fn((_column: string, _value: string) => ({
+            maybeSingle: vi.fn(async () => state.selectResult),
           })),
-        }
-      }),
-    })),
-  })),
+        })),
+        upsert: vi.fn((row: Record<string, unknown>, _options: unknown) => {
+          upsertCalls.push(row)
+          return {
+            select: vi.fn((_columns: string) => ({
+              single: vi.fn(async () => state.upsertResult),
+            })),
+          }
+        }),
+      })),
+    }
+  }),
 }))
 
 const TEST_USER_ID = 'user-123'
 
 let PUT: APIRoute
+let GET: APIRoute
 
 beforeAll(async () => {
   vi.stubEnv('PUBLIC_SUPABASE_URL', 'https://test-project.supabase.co')
@@ -90,10 +99,13 @@ beforeAll(async () => {
   // module-scope consts at load time, so the stub must land first.
   const routeModule = await import('../../../src/pages/api/account/telemetry')
   PUT = routeModule.PUT
+  GET = routeModule.GET
 })
 
 afterEach(() => {
   vi.clearAllMocks()
+  state.getUserCalls.length = 0
+  state.createClientCalls = 0
   upsertCalls.length = 0
 })
 
@@ -279,5 +291,69 @@ describe('PUT /api/account/telemetry — read-before-write failure fails closed 
     // (or any other field) must not be written from a guessed "no existing
     // row" state.
     expect(upsertCalls).toHaveLength(0)
+  })
+})
+
+// SMI-7372 (D2/D4): an org credential is never forwarded to Supabase Auth.
+describe('GET/PUT /api/account/telemetry — org credential rejection (SMI-7372)', () => {
+  const ORG = 'sk_org_' + 'Ab3_-xY9' + 'q'.repeat(35)
+  const orgHeaders: Array<[string, Record<string, string>]> = [
+    ['Bearer', { Authorization: `Bearer ${ORG}` }],
+    ['bearer lower', { Authorization: `bearer ${ORG}` }],
+    ['schemeless', { Authorization: ORG }],
+    ['Token scheme', { Authorization: `Token ${ORG}` }],
+    ['trailing junk', { Authorization: `Bearer ${ORG} junk` }],
+    ['combined headers', { Authorization: `Bearer eyJhbG.x.y, Bearer ${ORG}` }],
+    ['x-api-key raw', { 'X-API-Key': ORG }],
+    ['x-api-key Bearer', { 'X-API-Key': `Bearer ${ORG}` }],
+    ['Bearer glued x', { Authorization: `Bearer x${ORG}` }],
+    ['x-api-key glued x', { 'X-API-Key': `x${ORG}` }],
+  ]
+
+  it.each(orgHeaders)(
+    'GET rejects %s with the typed reason and never calls getUser',
+    async (_n, headers) => {
+      const res = await GET({
+        request: new Request('https://example.test/api/account/telemetry', { headers }),
+      } as unknown as Parameters<APIRoute>[0])
+      expect(res.status).toBe(401)
+      expect((await res.json()).error).toBe('org_credential_not_accepted')
+      expect(state.getUserCalls).toHaveLength(0)
+      expect(state.createClientCalls).toBe(0)
+    }
+  )
+
+  it('PUT rejects an org credential and never calls getUser', async () => {
+    const res = await PUT({
+      request: new Request('https://example.test/api/account/telemetry', {
+        method: 'PUT',
+        headers: { Authorization: `Bearer ${ORG}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled: true }),
+      }),
+    } as unknown as Parameters<APIRoute>[0])
+    expect(res.status).toBe(401)
+    expect((await res.json()).error).toBe('org_credential_not_accepted')
+    expect(state.getUserCalls).toHaveLength(0)
+  })
+
+  it('a parseBearer-null shape (trailing junk on a JWT) is 401 unauthorized without getUser', async () => {
+    const res = await GET({
+      request: new Request('https://example.test/api/account/telemetry', {
+        headers: { Authorization: 'Bearer eyJ.a.b junk' },
+      }),
+    } as unknown as Parameters<APIRoute>[0])
+    expect(res.status).toBe(401)
+    expect((await res.json()).error).toBe('unauthorized')
+    expect(state.getUserCalls).toHaveLength(0)
+  })
+
+  it('a normal Bearer JWT still reaches getUser (control)', async () => {
+    setUser(null)
+    await GET({
+      request: new Request('https://example.test/api/account/telemetry', {
+        headers: { Authorization: 'Bearer eyJ.a.b' },
+      }),
+    } as unknown as Parameters<APIRoute>[0])
+    expect(state.getUserCalls).toEqual(['eyJ.a.b'])
   })
 })

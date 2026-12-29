@@ -22,6 +22,7 @@ import {
   parseAuditEmailEnabled,
   buildTelemetryUpsertRow,
 } from '../../../lib/telemetry-body'
+import { headerCarriesOrgCredential, parseBearer } from '../../../lib/org-credential'
 
 interface TelemetryPreferenceRow {
   user_id: string
@@ -51,11 +52,21 @@ function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), { status, headers: JSON_HEADERS })
 }
 
+// SMI-7372 (D2): the predicate and strict Bearer parser live in lib/org-credential.ts,
+// a local copy until PR 1b replaces it with the @skillsmith/core import. The parity
+// test (scripts/tests/org-credential-parity.test.ts) runs one case table through that
+// module and supabase/functions/_shared/org-credential.ts.
+const ORG_CREDENTIAL_REASON = 'org_credential_not_accepted'
+
+function presentedOrgCredential(request: Request): boolean {
+  return (
+    headerCarriesOrgCredential(request.headers.get('Authorization')) ||
+    headerCarriesOrgCredential(request.headers.get('X-API-Key'))
+  )
+}
+
 function extractBearerToken(request: Request): string | null {
-  const header = request.headers.get('Authorization') ?? request.headers.get('authorization')
-  if (!header) return null
-  const match = /^Bearer\s+(.+)$/i.exec(header.trim())
-  return match?.[1]?.trim() || null
+  return parseBearer(request.headers.get('Authorization'))
 }
 
 /**
@@ -118,6 +129,7 @@ function sanitizeAnonymousId(value: unknown): string | null {
 }
 
 export const GET: APIRoute = async ({ request }) => {
+  if (presentedOrgCredential(request)) return jsonResponse({ error: ORG_CREDENTIAL_REASON }, 401)
   const token = extractBearerToken(request)
   if (!token) return jsonResponse({ error: 'unauthorized' }, 401)
 
@@ -142,6 +154,7 @@ export const GET: APIRoute = async ({ request }) => {
 }
 
 export const PUT: APIRoute = async ({ request }) => {
+  if (presentedOrgCredential(request)) return jsonResponse({ error: ORG_CREDENTIAL_REASON }, 401)
   const token = extractBearerToken(request)
   if (!token) return jsonResponse({ error: 'unauthorized' }, 401)
 
