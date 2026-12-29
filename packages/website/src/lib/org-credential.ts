@@ -3,7 +3,7 @@
  * (SMI-7372, D1/D2). Local copy until PR 1b replaces it with the
  * @skillsmith/core import. Kept in lock-step with
  * supabase/functions/_shared/org-credential.ts by
- * tests/lib/org-credential-parity.test.ts, which runs one case table through
+ * scripts/tests/org-credential-parity.test.ts, which runs one case table through
  * both modules.
  */
 

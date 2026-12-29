@@ -8,18 +8,16 @@
 
 import { describe, it, expect } from 'vitest'
 import { fileURLToPath } from 'node:url'
-import { importDecrypted } from '../../../../scripts/tests/lib/git-crypt-lock.ts'
-import * as web from '../../src/lib/org-credential'
+import { importDecrypted } from './lib/git-crypt-lock.ts'
+import * as web from '../../packages/website/src/lib/org-credential.ts'
 
 // SMI-7298 / audit Check 80: the edge copy lives under git-crypt-encrypted supabase/functions, so it
 // is loaded through importDecrypted, never a static import (a locked lane must skip, not fail).
 const SUITE = 'org-credential twin parity (web vs edge)'
 const edge = await importDecrypted(
-  fileURLToPath(
-    new URL('../../../../supabase/functions/_shared/org-credential.ts', import.meta.url)
-  ),
+  fileURLToPath(new URL('../../supabase/functions/_shared/org-credential.ts', import.meta.url)),
   SUITE,
-  () => import('../../../../supabase/functions/_shared/org-credential.ts')
+  () => import('../../supabase/functions/_shared/org-credential.ts')
 )
 
 const BODY = 'Ab3_-xY9' + 'q'.repeat(35)

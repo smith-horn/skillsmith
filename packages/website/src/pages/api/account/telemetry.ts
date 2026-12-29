@@ -54,7 +54,7 @@ function jsonResponse(body: unknown, status = 200): Response {
 
 // SMI-7372 (D2): the predicate and strict Bearer parser live in lib/org-credential.ts,
 // a local copy until PR 1b replaces it with the @skillsmith/core import. The parity
-// test (tests/lib/org-credential-parity.test.ts) runs one case table through that
+// test (scripts/tests/org-credential-parity.test.ts) runs one case table through that
 // module and supabase/functions/_shared/org-credential.ts.
 const ORG_CREDENTIAL_REASON = 'org_credential_not_accepted'
 
