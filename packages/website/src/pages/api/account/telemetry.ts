@@ -22,6 +22,7 @@ import {
   parseAuditEmailEnabled,
   buildTelemetryUpsertRow,
 } from '../../../lib/telemetry-body'
+import { carriesOrgCredential, parseBearer } from '../../../lib/org-credential'
 
 interface TelemetryPreferenceRow {
   user_id: string
@@ -51,20 +52,11 @@ function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), { status, headers: JSON_HEADERS })
 }
 
-// SMI-7372 (D2): local copy of the org-credential predicate and strict Bearer
-// parser until PR 1b replaces it with the @skillsmith/core import. Pinned to the
-// same case table as supabase/functions/_shared/org-credential.ts.
+// SMI-7372 (D2): the predicate and strict Bearer parser live in lib/org-credential.ts,
+// a local copy until PR 1b replaces it with the @skillsmith/core import. The parity
+// test (tests/lib/org-credential-parity.test.ts) runs one case table through that
+// module and supabase/functions/_shared/org-credential.ts.
 const ORG_CREDENTIAL_REASON = 'org_credential_not_accepted'
-
-function carriesOrgCredential(value: unknown): boolean {
-  return typeof value === 'string' && /(?:^|[\s,])sk_org_/i.test(value)
-}
-
-function parseBearer(header: string | null | undefined): string | null {
-  if (header == null) return null
-  const match = /^Bearer[ \t]+(\S+)[ \t]*$/i.exec(header)
-  return match ? match[1] : null
-}
 
 function presentedOrgCredential(request: Request): boolean {
   return (
