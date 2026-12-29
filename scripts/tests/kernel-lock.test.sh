@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# SMI-7368 Wave 1: tests for scripts/lib/kernel-lock.sh (H1-H19, H17b).
+# SMI-7368 Wave 1: tests for scripts/lib/kernel-lock.sh (H1-H22, H17b, H20b, H20c).
 #
 # Run on Linux (CI, the dev container: the flock(1) path) and on a macOS host
 # (the lockf fd-form path). Under bash 3.2 and bash 5 alike; H8 also drives dash.
@@ -17,6 +17,11 @@
 #   H16 kernel_lock_still_held              H17 hung tool and hung grandchild: bounded, reaped
 #   H17b holder dies after marking ready: inconclusive, not cached
 #   H18 an inconclusive probe is not cached H19 a slow holder does not reject a working tool
+#   H20 a caller's POSIX-mode `set -e` does not reject a working tool
+#   H20b ...nor turn a timed-out probe into a cached result or leave a survivor
+#   H20c a caller's `set -f` does not stop cleanup reaping a hung tool's children
+#   H21 a caller IFS without a space neither hangs nor breaks the probe
+#   H22 an unset IFS under `set -u` does not abort detection
 #
 # No `-e`: cases inspect non-zero statuses on purpose.
 set -uo pipefail
@@ -368,12 +373,39 @@ fakes_for "$d/bin" 'exec sleep "$FAKE_MARK"'
 # Output goes to a file, not a pipe: without the fix the aborted cleanup leaves
 # the hung tool alive, and an inherited pipe would hang this suite instead of
 # failing it. timeout(1) bounds the shell itself.
-PATH="$d/bin:$ORIG_PATH" TMPDIR="$d/tmp" FAKE_MARK="${MARK}3" timeout 20 sh -c 'set -e; . "$LIB"; rc=0; kernel_lock_acquire 9 "$1/l" 1 2>/dev/null || rc=$?; printf "%s" "rc=$rc done=${_KL_TOOL_DONE:-}"' _ "$d" > "$d/out" 2>&1
-h20b_rc=$?
-out="$(cat "$d/out") exit=$h20b_rc"
-assert_eq "H20b (sh, set -e) a timed-out probe stays inconclusive: rc=2, nothing cached, no hang" "rc=2 done= exit=0" "$out"
-assert_eq "H20b ...and no descendant of the hung tool survives" "0" "$(survivors "sleep ${MARK}3")"
-kill_survivors "sleep ${MARK}3"
+if command -v timeout >/dev/null 2>&1; then
+  PATH="$d/bin:$ORIG_PATH" TMPDIR="$d/tmp" FAKE_MARK="${MARK}3" timeout 20 sh -c 'set -e; . "$LIB"; rc=0; kernel_lock_acquire 9 "$1/l" 1 2>/dev/null || rc=$?; printf "%s" "rc=$rc done=${_KL_TOOL_DONE:-}"' _ "$d" > "$d/out" 2>&1
+  h20b_rc=$?
+  out="$(cat "$d/out") exit=$h20b_rc"
+  assert_eq "H20b (sh, set -e) a timed-out probe stays inconclusive: rc=2, nothing cached, no hang" "rc=2 done= exit=0" "$out"
+  assert_eq "H20b ...and no descendant of the hung tool survives" "0" "$(survivors "sleep ${MARK}3")"
+  kill_survivors "sleep ${MARK}3"
+else
+  skip "H20b timeout(1) is not installed"
+fi
+
+# H20c: a caller's `set -f` must not stop the probe's cleanup finding a hung
+# tool's children. The tool forks its sleep (H17's grandchild shape), so only
+# the child walk reaches it. That walk globs /proc, so this constrains the
+# Linux path; on macOS the walk reads ps and passes either way.
+d=$(newdir); mkdir "$d/tmp"
+fakes_for "$d/bin" 'sleep "$FAKE_MARK" & wait'
+if command -v timeout >/dev/null 2>&1; then
+  PATH="$d/bin:$ORIG_PATH" TMPDIR="$d/tmp" FAKE_MARK="${MARK}4" timeout 20 "${BASH:-bash}" -c 'set -f; . "$LIB"; kernel_lock_acquire 9 "$1/l" 1 2>/dev/null; printf "%s" "rc=$?"' _ "$d" > "$d/out" 2>&1
+  h20c_rc=$?
+  assert_eq "H20c (set -f) a hung tool still degrades: rc=2, no hang" "rc=2 exit=0" "$(cat "$d/out") exit=$h20c_rc"
+  assert_eq "H20c ...and its forked child does not survive cleanup" "0" "$(survivors "sleep ${MARK}4")"
+  kill_survivors "sleep ${MARK}4"
+else
+  skip "H20c timeout(1) is not installed"
+fi
+
+# H22: an unset IFS under `set -u` must not abort detection (sh and bash)
+d=$(newdir)
+for sh_cmd in sh "${BASH:-bash}"; do
+  out=$("$sh_cmd" -c 'set -u; unset IFS; . "$LIB"; rc=0; kernel_lock_acquire 9 "$1/l" 1 2>/dev/null || rc=$?; echo "rc=$rc ifs=${IFS-unset}"' _ "$d" 2>&1)
+  assert_eq "H22 ($sh_cmd, set -u, IFS unset) acquire succeeds and IFS stays unset" "rc=0 ifs=unset" "$out"
+done
 
 # H21: a caller IFS without a space must not hang or break the probe
 d=$(newdir)

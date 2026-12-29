@@ -185,9 +185,11 @@ _kl_wait_file() {
 # _kl_probe_one TOOL
 _kl_probe_one() {
   (
-    # A caller's `set -e` / IFS must not change the probe: in a POSIX-mode shell
-    # `set -e` reaches into $(...) and the EXIT trap and turns a pass into a reject.
-    set +e
+    # A caller's `set -e` / `set -f` / IFS must not change the probe: in a
+    # POSIX-mode shell `set -e` reaches into $(...) and the EXIT trap and turns a
+    # pass into a reject; `set -f` stops the /proc glob, so cleanup cannot find
+    # a hung tool's children.
+    set +e +f
     IFS=$_kl_std_ifs
     _kl_tool=$1
     _kl_budget=50
@@ -288,7 +290,7 @@ _kl_detect() {
   _KL_TOOL=""
   # Word-split the candidates under a known IFS, then give the caller's back.
   _kl_ifs_was_set=${IFS+x}
-  _kl_ifs_old=$IFS
+  _kl_ifs_old=${IFS-}
   IFS=$_kl_std_ifs
   _kl_try_cands && _kl_drc=0 || _kl_drc=$?
   if [ -n "$_kl_ifs_was_set" ]; then IFS=$_kl_ifs_old; else unset IFS; fi
