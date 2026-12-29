@@ -8,7 +8,17 @@
  */
 
 /**
- * True when `sk_org_` appears at the start of the value or after any character
+ * Header values only: true when `sk_org_` appears ANYWHERE in the value,
+ * unanchored and case-insensitive. A header value never legitimately contains
+ * `sk_org_`, so a glued key (`Bearer xsk_org_...`) is still detected. Body and
+ * free-text values use the boundary-anchored `carriesOrgCredential`.
+ */
+export function headerCarriesOrgCredential(value: unknown): boolean {
+  return typeof value === 'string' && /sk_org_/i.test(value)
+}
+
+/**
+ * Body and free-text values only: true when `sk_org_` appears at the start of the value or after any character
  * that cannot be part of a word or key body (anything outside `A-Za-z0-9_-`).
  */
 export function carriesOrgCredential(value: unknown): boolean {

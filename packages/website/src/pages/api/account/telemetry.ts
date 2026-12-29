@@ -22,7 +22,7 @@ import {
   parseAuditEmailEnabled,
   buildTelemetryUpsertRow,
 } from '../../../lib/telemetry-body'
-import { carriesOrgCredential, parseBearer } from '../../../lib/org-credential'
+import { headerCarriesOrgCredential, parseBearer } from '../../../lib/org-credential'
 
 interface TelemetryPreferenceRow {
   user_id: string
@@ -60,8 +60,8 @@ const ORG_CREDENTIAL_REASON = 'org_credential_not_accepted'
 
 function presentedOrgCredential(request: Request): boolean {
   return (
-    carriesOrgCredential(request.headers.get('Authorization')) ||
-    carriesOrgCredential(request.headers.get('X-API-Key'))
+    headerCarriesOrgCredential(request.headers.get('Authorization')) ||
+    headerCarriesOrgCredential(request.headers.get('X-API-Key'))
   )
 }
 
