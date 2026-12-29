@@ -30,6 +30,10 @@ _KL_TOOL_KEY=""
 _KL_TOOL_DONE=""
 _KL_OS=""
 KERNEL_LOCK_DETAIL=""
+_kl_nl='
+'
+_kl_tab=$(printf '\t')
+_kl_std_ifs=" $_kl_tab$_kl_nl"
 
 # --- tool invocation -----------------------------------------------------------
 
@@ -96,9 +100,11 @@ _kl_children() {
       echo "${_kl_pp%%/*}"
     done
   else
+    # if/fi, not `[ ] && echo`: a failing last test must not be this loop's status
+    # (under `set -e` in a POSIX-mode shell that status aborts the caller).
     ps -A -o pid= -o ppid= 2>/dev/null | while read -r _kl_cp _kl_pp; do
-      [ "$_kl_pp" = "$_kl_target" ] && echo "$_kl_cp"
-    done
+      if [ "$_kl_pp" = "$_kl_target" ]; then echo "$_kl_cp"; fi
+    done || true
   fi
   return 0
 }
@@ -112,8 +118,11 @@ _kl_kill_tree() {
     for _kl_p in $_kl_front; do
       _kl_next="$_kl_next $(_kl_children "$_kl_p")"
     done
-    set -- $_kl_next
-    [ $# -gt 0 ] || break
+    # stop when no PID was found (an all-blank list must not loop forever)
+    case "$_kl_next" in
+      *[0-9]*) ;;
+      *) break ;;
+    esac
     _kl_all="$_kl_all $_kl_next"
     _kl_front="$_kl_next"
   done
@@ -144,10 +153,17 @@ _kl_alive() {
 # Runs in a subshell so every exit path hits one cleanup trap. Exit status:
 # 0 accepted, 1 rejected, 2 inconclusive (timeout, I/O error, holder died early).
 
+# _kl_pids holds PID:MARKER entries. A child whose marker exists has finished its
+# work and is exiting: only wait for it. Killing it by PID could hit an unrelated
+# process that recycled the PID.
 _kl_probe_cleanup() {
   for _kl_pc in ${_kl_pids:-}; do
-    _kl_kill_tree "$_kl_pc"
-    { wait "$_kl_pc"; } 2>/dev/null || true
+    _kl_pcp=${_kl_pc%%:*}
+    _kl_pcm=${_kl_pc#*:}
+    if [ -z "${_kl_d:-}" ] || [ ! -e "$_kl_d/$_kl_pcm" ]; then
+      _kl_kill_tree "$_kl_pcp"
+    fi
+    { wait "$_kl_pcp"; } 2>/dev/null || true
   done
   [ -n "${_kl_d:-}" ] && rm -rf "$_kl_d" 2>/dev/null
   return 0
@@ -169,11 +185,16 @@ _kl_wait_file() {
 # _kl_probe_one TOOL
 _kl_probe_one() {
   (
+    # A caller's `set -e` / IFS must not change the probe: in a POSIX-mode shell
+    # `set -e` reaches into $(...) and the EXIT trap and turns a pass into a reject.
+    set +e
+    IFS=$_kl_std_ifs
     _kl_tool=$1
     _kl_budget=50
     _kl_pids=""
     _kl_d=""
-    trap '_kl_probe_cleanup' EXIT
+    # shellcheck disable=SC2154  # _kl_rc is assigned inside the trap string
+    trap '_kl_rc=$?;_kl_probe_cleanup; exit "$_kl_rc"' EXIT
     trap 'exit 143' TERM
     trap 'exit 130' INT
     _kl_d=$(mktemp -d 2>/dev/null) || { echo "kernel-lock: probe: cannot create a temp dir" >&2; exit 2; }
@@ -185,7 +206,7 @@ _kl_probe_one() {
       exec 7>>"$_kl_d/lock"
       _kl_tool_run "$_kl_tool" 7 2 >/dev/null 2>&1 && _kl_hrc=0 || _kl_hrc=$?
       printf '%s\n' "$_kl_hrc" > "$_kl_d/h.acq.tmp" && mv "$_kl_d/h.acq.tmp" "$_kl_d/h.acq"
-      [ "$_kl_hrc" -eq 0 ] || exit 0
+      [ "$_kl_hrc" -eq 0 ] || { : > "$_kl_d/h.exit"; exit 0; }
       _kl_n=0
       while [ ! -e "$_kl_d/done" ] && [ "$_kl_n" -lt 40 ]; do
         sleep 0.1 7>&-
@@ -195,7 +216,7 @@ _kl_probe_one() {
       exit 0
     ) >/dev/null 2>&1 &
     _kl_hp=$!
-    _kl_pids="$_kl_hp"
+    _kl_pids="$_kl_hp:h.exit"
 
     _kl_wait_file "$_kl_d/h.acq" 20 || { echo "kernel-lock: probe: holder never locked (timeout)" >&2; exit 2; }
     read -r _kl_hrc < "$_kl_d/h.acq"
@@ -209,7 +230,7 @@ _kl_probe_one() {
       printf '%s\n' "$_kl_crc" > "$_kl_d/c1.tmp" && mv "$_kl_d/c1.tmp" "$_kl_d/c1"
       exit 0
     ) >/dev/null 2>&1 &
-    _kl_pids="$_kl_pids $!"
+    _kl_pids="$_kl_pids $!:c1"
     _kl_wait_file "$_kl_d/c1" 20 || { echo "kernel-lock: probe: contender never returned (timeout)" >&2; exit 2; }
     read -r _kl_crc < "$_kl_d/c1"
     if [ "$_kl_crc" -eq 64 ]; then echo "kernel-lock: probe: $_kl_tool rejected the fd form (usage error)" >&2; exit 1; fi
@@ -233,7 +254,7 @@ _kl_probe_one() {
       printf '%s\n' "$_kl_crc" > "$_kl_d/c2.tmp" && mv "$_kl_d/c2.tmp" "$_kl_d/c2"
       exit 0
     ) >/dev/null 2>&1 &
-    _kl_pids="$_kl_pids $!"
+    _kl_pids="$_kl_pids $!:c2"
     _kl_wait_file "$_kl_d/c2" 25 || { echo "kernel-lock: probe: second contender never returned (timeout)" >&2; exit 2; }
     read -r _kl_crc < "$_kl_d/c2"
     [ "$_kl_crc" -eq 0 ] && exit 0
@@ -265,11 +286,25 @@ _kl_detect() {
   if [ "$_kl_force" != lockf ] && command -v flock >/dev/null 2>&1; then _kl_cands="flock"; fi
   if command -v lockf >/dev/null 2>&1; then _kl_cands="$_kl_cands lockf"; fi
   _KL_TOOL=""
+  # Word-split the candidates under a known IFS, then give the caller's back.
+  _kl_ifs_was_set=${IFS+x}
+  _kl_ifs_old=$IFS
+  IFS=$_kl_std_ifs
+  _kl_try_cands && _kl_drc=0 || _kl_drc=$?
+  if [ -n "$_kl_ifs_was_set" ]; then IFS=$_kl_ifs_old; else unset IFS; fi
+  [ "$_kl_drc" -eq 0 ] || return "$_kl_drc"
+  _KL_TOOL_DONE=1
+  _KL_TOOL_KEY="$_kl_key"
+  return 0
+}
+
+# _kl_try_cands: probe each candidate in order (run with the standard IFS).
+_kl_try_cands() {
   for _kl_c in $_kl_cands; do
     _kl_probe_one "$_kl_c" && _kl_prc=0 || _kl_prc=$?
     if [ "$_kl_prc" -eq 0 ]; then
       _KL_TOOL="$_kl_c"
-      break
+      return 0
     fi
     if [ "$_kl_prc" -ne 1 ]; then
       _KL_TOOL=""
@@ -278,8 +313,6 @@ _kl_detect() {
       return 2
     fi
   done
-  _KL_TOOL_DONE=1
-  _KL_TOOL_KEY="$_kl_key"
   return 0
 }
 

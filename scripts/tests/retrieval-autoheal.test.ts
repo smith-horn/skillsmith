@@ -678,6 +678,38 @@ describe('kernel lock', () => {
     expect(existsSync(statePath(home))).toBe(false)
   })
 
+  it('A5b: a lock file replaced during the rebuild is lock-lost: no success, no state write', () => {
+    const home = makeHome()
+    const fixed = join(home, 'binding-fixed')
+    // The probe stays broken until the repair has run. The repair replaces the
+    // lock file, then fixes the binding, so only the check after the rebuild
+    // (not the one before it) can stop the state write.
+    const { log } = runHeal(home, {
+      SKILLSMITH_AUTOHEAL_PROBE_CMD: `test -f ${fixed}`,
+      SKILLSMITH_AUTOHEAL_REPAIR_CMD: `rm -f ${flockPath(home)}; : > ${flockPath(home)}; touch ${fixed}`,
+    })
+    expect(existsSync(fixed)).toBe(true) // control: the repair ran to completion
+    expect(log).toContain('heal: binding broken')
+    expect(log).toContain('defer: lock-lost')
+    expect(log).not.toContain('heal: success')
+    expect(existsSync(statePath(home))).toBe(false)
+  })
+
+  it('A5c: a lock file replaced before the double-check records nothing', () => {
+    const home = makeHome()
+    const marker = join(home, 'probe-called')
+    // Probe 1 (pre-lock) reports broken. Probe 2 (the double-check) swaps the
+    // lock file and reports healthy, which would record ok without the check.
+    const probe =
+      `if [ ! -e ${marker} ]; then : > ${marker}; exit 1; fi; ` +
+      `rm -f ${flockPath(home)}; : > ${flockPath(home)}; exit 0`
+    const { log } = runHeal(home, { SKILLSMITH_AUTOHEAL_PROBE_CMD: probe })
+    expect(existsSync(marker)).toBe(true) // control: the probe ran twice
+    expect(log).toContain('defer: lock-lost')
+    expect(log).not.toContain('double-check')
+    expect(existsSync(statePath(home))).toBe(false)
+  })
+
   it('busy: a live holder makes the heal defer without a rebuild', async () => {
     const home = makeHome()
     const ran = join(home, 'RAN')

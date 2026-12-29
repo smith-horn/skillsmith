@@ -2467,15 +2467,6 @@ _WORKTREE_PORT_LOCK_FILE=""
 WORKTREE_PORT_LOCK_WAIT="${SKILLSMITH_WORKTREE_PORT_LOCK_WAIT:-10}"
 
 #######################################
-# Acquire the worktree port-bucket lock. See the block comment above.
-#
-# Arguments:
-#   $1 - repo_root   Main repository root (used to derive the lock key)
-# Returns:
-#   0 if the lock was acquired (or locking is disabled); 1 if it timed out or
-#   no lock tool works (caller proceeds unlocked; a warning was printed)
-#######################################
-#######################################
 # Load the shared kernel-lock helper on first use. Loaded here, not at the top
 # of this file, so the many scripts and test fixtures that source _lib.sh
 # without the port lock don't depend on scripts/lib/kernel-lock.sh existing
@@ -2489,6 +2480,15 @@ _worktree_port_lock_load_helper() {
     declare -F kernel_lock_acquire >/dev/null 2>&1
 }
 
+#######################################
+# Acquire the worktree port-bucket lock. See the block comment above.
+#
+# Arguments:
+#   $1 - repo_root   Main repository root (used to derive the lock key)
+# Returns:
+#   0 if the lock was acquired (or locking is disabled); 1 if it timed out or
+#   no lock tool works (caller proceeds unlocked; a warning was printed)
+#######################################
 acquire_worktree_port_lock() {
     local repo_root="$1"
     [ "${SKILLSMITH_WORKTREE_PORT_LOCK_DISABLE:-}" = "1" ] && { WORKTREE_PORT_LOCK_MODE="disabled"; return 0; }

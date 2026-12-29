@@ -549,6 +549,48 @@ if [[ "$E10_OUT" == *"kernel-lock.sh not found"*"rc=1" ]]; then E10_OK=yes; else
 assert_eq "groupE10: _lib.sh without the helper sources, warns and returns 1" "yes" "$E10_OK"
 assert_eq "groupE10 control: the real tree acquires" "rc=0" "$E10_CTL"
 
+# --- E11/E12 (SMI-7368 gate F9): the two call sites of worktree_port_lock_check_held
+# (generate_docker_override, and the repair regen loop) really call it. E9 calls the
+# check directly, so deleting either call would leave E9 green. The seam replaces
+# the lock file right after the real acquire, so only a check made at the call
+# site can notice. Each case has a control with no replacement (no warning).
+eval "$(declare -f acquire_worktree_port_lock | sed '1s/^acquire_worktree_port_lock/_e11_real_acquire/')"
+E11_SWAP=""
+acquire_worktree_port_lock() {
+  _e11_real_acquire "$@"; local rc=$?
+  if [ -n "$E11_SWAP" ]; then rm -f "$_WORKTREE_PORT_LOCK_FILE"; : > "$_WORKTREE_PORT_LOCK_FILE"; fi
+  return $rc
+}
+ROOT_E11=$(new_fixture_repo)
+WT_E11=$(add_worktree "$ROOT_E11" "smi-7368-e11")
+SKILLSMITH_WORKTREE_PORT_LOCK_HOME=$(new_lock_home)
+E11_SWAP=""
+E11_CTL="$( generate_docker_override "$WT_E11" "smi-7368-e11" "$ROOT_E11" 2>&1; echo "rc=$?" )"
+E11_SWAP=1
+E11_LOST="$( generate_docker_override "$WT_E11" "smi-7368-e11" "$ROOT_E11" 2>&1; echo "rc=$?" )"
+assert_not_contains "groupE11 control: no replacement, no lock-lost warning" "lock-lost" "$E11_CTL"
+assert_contains "groupE11: generate_docker_override warns lock-lost when the lock file was replaced" "lock-lost" "$E11_LOST"
+assert_contains "groupE11: ...and still writes (best-effort, R7)" "rc=0" "$E11_LOST"
+assert_eq "groupE11: ...the override file exists" "yes" "$([ -s "$WT_E11/docker-compose.override.yml" ] && echo yes || echo no)"
+
+if [[ "$(uname)" = "Darwin" ]]; then
+  ROOT_E12=$(new_fixture_repo)
+  WT_E12=$(add_worktree "$ROOT_E12" "smi-7368-e12")
+  : > "$WT_E12/docker-compose.yml"
+  SKILLSMITH_WORKTREE_PORT_LOCK_HOME=$(new_lock_home)
+  E11_SWAP=""
+  E12_CTL="$( repair_worktrees_compose_override "$ROOT_E12" 2>&1; echo "rc=$?" )"
+  rm -f "$WT_E12/docker-compose.override.yml"
+  E11_SWAP=1
+  E12_LOST="$( repair_worktrees_compose_override "$ROOT_E12" 2>&1; echo "rc=$?" )"
+  assert_eq "groupE12 control: the loop wrote an override (the call site is reached)" "yes" "$([ -s "$WT_E12/docker-compose.override.yml" ] && echo yes || echo no)"
+  assert_not_contains "groupE12 control: no replacement, no lock-lost warning" "lock-lost" "$E12_CTL"
+  assert_contains "groupE12: the repair loop warns lock-lost when the lock file was replaced" "lock-lost" "$E12_LOST"
+else
+  echo "SKIP groupE12 (the repair regen loop is macOS-only)"
+fi
+E11_SWAP=""
+
 # -----------------------------------------------------------------------
 # Summary
 # -----------------------------------------------------------------------

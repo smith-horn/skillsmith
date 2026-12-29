@@ -223,9 +223,14 @@ out=$( PATH="$d/bin:$ORIG_PATH" FAKE_MODE=none kernel_lock_acquire 8 "$d/l" 2 2>
 assert_eq "H14 control: the same shims with no failure mode acquire" "rc=0" "$out"
 
 # H15: no repo script deletes a lock file (with a positive control for the grep)
-scan_rm() { grep -rEin '(^|[^[:alnum:]_])rm[[:space:]].*(flock|FLOCK_FILE|flock_file)' "$@" --exclude-dir=tests --exclude-dir=node_modules 2>/dev/null; }
-d=$(newdir); mkdir "$d/planted"; printf 'rm -f "$FLOCK_FILE"\n' > "$d/planted/x.sh"
-assert_eq "H15 control: the scan finds a planted rm of a lock file" "yes" "$([ -n "$(scan_rm "$d/planted")" ] && echo yes || echo no)"
+scan_rm() { grep -rEin '(^|[^[:alnum:]_])rm[[:space:]].*(flock|_lock_file|\.skillsmith|state_dir|lock_home|\.flock)' "$@" --exclude-dir=tests --exclude-dir=node_modules 2>/dev/null; }
+d=$(newdir); mkdir "$d/planted"
+planted_n=0
+for planted in 'rm -f "$FLOCK_FILE"' 'rm -f "$_WORKTREE_PORT_LOCK_FILE"' 'rm -rf "$STATE_DIR"' 'rm -rf ~/.skillsmith'; do
+  planted_n=$((planted_n + 1))
+  printf '%s\n' "$planted" > "$d/planted/x$planted_n.sh"
+  assert_eq "H15 control: the scan finds a planted '$planted'" "yes" "$([ -n "$(scan_rm "$d/planted/x$planted_n.sh")" ] && echo yes || echo no)"
+done
 hits=$(scan_rm "$SCRIPT_DIR" "$SCRIPT_DIR/../.husky")
 assert_eq "H15 no script or hook removes a lock file" "" "$hits"
 
@@ -260,6 +265,23 @@ survivors() {
     done < <(ps -A -o stat= -o command= 2>/dev/null)
   fi
   echo "$count"
+}
+# Kill every process whose command line contains $1, so a failed assertion
+# cannot leave a long fake-tool sleep running after the suite ends.
+kill_survivors() {
+  local c p cmd line
+  if [ -r /proc/1/stat ]; then
+    for c in /proc/[0-9]*/cmdline; do
+      p=${c%/cmdline}; p=${p#/proc/}
+      cmd=$(tr '\0' ' ' < "$c" 2>/dev/null)
+      [[ "$cmd" == *"$1"* ]] && kill -9 "$p" 2>/dev/null
+    done
+  else
+    while read -r p line; do
+      [[ "$line" == *"$1"* ]] && kill -9 "$p" 2>/dev/null
+    done < <(ps -A -o pid= -o command= 2>/dev/null)
+  fi
+  return 0
 }
 MARK="5983.$$"
 sleep "${MARK}0" & CTL=$!
@@ -323,6 +345,44 @@ assert_eq "H18 ...and acquire degrades to 2" "rc=2" "$out"
 rm -f "$d/break"
 PATH="$d/bin:$ORIG_PATH" FAKE_BREAK="$d/break" _kl_detect 2>/dev/null; rc=$?
 assert_eq "H18 once the cause is removed the next call probes again and accepts the tool" "0:$HOST_TOOL" "$rc:$_KL_TOOL"
+
+# H20: under `set -e` in a POSIX-mode shell the probe must still accept a working tool
+# (a loop whose last test fails must not turn into a rejection of the tool)
+d=$(newdir)
+for sh_cmd in "sh" "dash" "${BASH:-bash} -o posix"; do
+  # shellcheck disable=SC2086
+  set -- $sh_cmd
+  command -v "$1" >/dev/null 2>&1 || { skip "H20 $sh_cmd not installed"; continue; }
+  out=$("$@" -c 'set -e; . "$LIB"; rc=0; kernel_lock_acquire 9 "$1/l" 1 2>/dev/null || rc=$?; t=$(kernel_lock_tool 2>/dev/null) || true; echo "rc=$rc tool=${t:-NONE}"' _ "$d" 2>&1)
+  assert_eq "H20 ($sh_cmd, set -e) acquire succeeds with the host's tool" "rc=0 tool=$HOST_TOOL" "$out"
+done
+out=$(POSIXLY_CORRECT=1 "${BASH:-bash}" -c 'set -e; . "$LIB"; rc=0; kernel_lock_acquire 9 "$1/l2" 1 2>/dev/null || rc=$?; echo "rc=$rc"' _ "$d" 2>&1)
+assert_eq "H20 (POSIXLY_CORRECT bash, set -e) acquire succeeds" "rc=0" "$out"
+
+# H20b: the same `set -e` POSIX-mode shell, but the probe times out (H17's hung
+# tool), so its cleanup must kill a live child. That path still reaches the
+# process-tree scan; its status must not turn "inconclusive" into a cached
+# "rejected" (PR 3408 review: H20 alone passes with the F1 fix reverted).
+d=$(newdir); mkdir "$d/tmp"
+fakes_for "$d/bin" 'exec sleep "$FAKE_MARK"'
+# Output goes to a file, not a pipe: without the fix the aborted cleanup leaves
+# the hung tool alive, and an inherited pipe would hang this suite instead of
+# failing it. timeout(1) bounds the shell itself.
+PATH="$d/bin:$ORIG_PATH" TMPDIR="$d/tmp" FAKE_MARK="${MARK}3" timeout 20 sh -c 'set -e; . "$LIB"; rc=0; kernel_lock_acquire 9 "$1/l" 1 2>/dev/null || rc=$?; printf "%s" "rc=$rc done=${_KL_TOOL_DONE:-}"' _ "$d" > "$d/out" 2>&1
+h20b_rc=$?
+out="$(cat "$d/out") exit=$h20b_rc"
+assert_eq "H20b (sh, set -e) a timed-out probe stays inconclusive: rc=2, nothing cached, no hang" "rc=2 done= exit=0" "$out"
+assert_eq "H20b ...and no descendant of the hung tool survives" "0" "$(survivors "sleep ${MARK}3")"
+kill_survivors "sleep ${MARK}3"
+
+# H21: a caller IFS without a space must not hang or break the probe
+d=$(newdir)
+( IFS=$(printf '\n\t'); export IFS; "${BASH:-bash}" -c '. "$LIB"; IFS=$(printf "\n\t"); kernel_lock_acquire 9 "$1/l" 1 2>/dev/null; echo "rc=$?" > "$1/rc"' _ "$d" ) >/dev/null 2>&1 &
+H21P=$!
+BGPIDS="$BGPIDS $H21P"
+wait_file "$d/rc" || { echo "FAIL H21 acquire did not return within 10 s (hung)"; kill -9 "$H21P" 2>/dev/null; }
+assert_eq "H21 a no-space IFS: acquire returns 0 within the bound" "rc=0" "$(cat "$d/rc" 2>/dev/null || true)"
+reap "$H21P"
 
 echo ""
 echo "===== Results: $pass passed, $fail failed ====="
