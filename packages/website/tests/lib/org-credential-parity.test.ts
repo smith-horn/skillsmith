@@ -87,6 +87,16 @@ const H: Array<[string, unknown, boolean]> = [
   ['live', 'Bearer ' + LIVE, false],
   ['live key body containing sk_org_, raw', LIVE_WITH_ORG_BODY, false],
   ['live key body containing sk_org_, Bearer', 'Bearer ' + LIVE_WITH_ORG_BODY, false],
+  [
+    'live key body containing sk_org_, padded lower scheme',
+    '  bearer\t' + LIVE_WITH_ORG_BODY + ' ',
+    false,
+  ],
+  [
+    'upper-case SK_LIVE_ is not a live key, stays detected',
+    'Bearer SK_LIVE_' + LIVE_WITH_ORG_BODY.slice(8),
+    true,
+  ],
   ['live key then comma then org', LIVE43 + ',' + ORG, true],
   ['live key then comma then org, Bearer', 'Bearer ' + LIVE43 + ',' + ORG, true],
   ['Bearer LIVE x ORG, not 43 chars', 'Bearer ' + LIVE43 + 'x' + ORG, true],

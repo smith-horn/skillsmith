@@ -8,11 +8,12 @@
  */
 
 /**
- * A value that is exactly one well-formed live key (optionally `Bearer `-prefixed).
+ * A value that is exactly one well-formed live key (optionally `Bearer `-prefixed;
+ * only the scheme is case-insensitive, since `SK_LIVE_` is never a valid key).
  * Its random 43 char body may contain `sk_org_`; that is not an org credential.
  * Anything else in the value (a second key, extra characters) keeps it detected.
  */
-const SINGLE_LIVE_KEY = /^(?:Bearer[ \t]+)?sk_live_[A-Za-z0-9_-]{43}$/i
+const SINGLE_LIVE_KEY = /^(?:[Bb][Ee][Aa][Rr][Ee][Rr][ \t]+)?sk_live_[A-Za-z0-9_-]{43}$/
 
 /**
  * Header values only: true when `sk_org_` appears ANYWHERE in the value,
