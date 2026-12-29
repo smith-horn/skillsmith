@@ -8,18 +8,32 @@
  */
 
 /**
+ * A value that is exactly one well-formed live key (optionally `Bearer `-prefixed).
+ * Its random 43 char body may contain `sk_org_`; that is not an org credential.
+ * Anything else in the value (a second key, extra characters) keeps it detected.
+ */
+const SINGLE_LIVE_KEY = /^(?:Bearer[ \t]+)?sk_live_[A-Za-z0-9_-]{43}$/i
+
+/**
  * Header values only: true when `sk_org_` appears ANYWHERE in the value,
  * unanchored and case-insensitive. A header value never legitimately contains
  * `sk_org_`, so a glued key (`Bearer xsk_org_...`) is still detected. Body and
  * free-text values use the boundary-anchored `carriesOrgCredential`.
  */
 export function headerCarriesOrgCredential(value: unknown): boolean {
-  return typeof value === 'string' && /sk_org_/i.test(value)
+  if (typeof value !== 'string') return false
+  if (SINGLE_LIVE_KEY.test(value.trim())) return false
+  return /sk_org_/i.test(value)
 }
 
 /**
- * Body and free-text values only: true when `sk_org_` appears at the start of the value or after any character
- * that cannot be part of a word or key body (anything outside `A-Za-z0-9_-`).
+ * Body and free-text values only: true when `sk_org_` appears at the start of the
+ * value or after any character that cannot be part of a word or key body (anything
+ * outside `A-Za-z0-9_-`).
+ *
+ * No production caller in the website yet: it is kept as the twin of the edge
+ * body/free-text predicate, the parity test pins it, and PR 1b replaces this
+ * local copy with the @skillsmith/core import.
  */
 export function carriesOrgCredential(value: unknown): boolean {
   return typeof value === 'string' && /(?:^|[^A-Za-z0-9_-])sk_org_/i.test(value)

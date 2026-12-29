@@ -306,6 +306,8 @@ describe('GET/PUT /api/account/telemetry — org credential rejection (SMI-7372)
     ['combined headers', { Authorization: `Bearer eyJhbG.x.y, Bearer ${ORG}` }],
     ['x-api-key raw', { 'X-API-Key': ORG }],
     ['x-api-key Bearer', { 'X-API-Key': `Bearer ${ORG}` }],
+    ['Bearer glued x', { Authorization: `Bearer x${ORG}` }],
+    ['x-api-key glued x', { 'X-API-Key': `x${ORG}` }],
   ]
 
   it.each(orgHeaders)(

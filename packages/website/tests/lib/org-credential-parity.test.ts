@@ -25,6 +25,9 @@ const edge = await importDecrypted(
 const BODY = 'Ab3_-xY9' + 'q'.repeat(35)
 const ORG = 'sk_org_' + BODY
 const LIVE = 'sk_live_' + 'Z'.repeat(32)
+// A genuine live key (43 char body) whose random body contains `sk_org_`.
+const LIVE43 = 'sk_live_' + 'Z'.repeat(43)
+const LIVE_WITH_ORG_BODY = 'sk_live_AAAAsk_org_' + 'A'.repeat(32)
 
 const D1: Array<[string, unknown, boolean]> = [
   ['Bearer', 'Bearer ' + ORG, true],
@@ -82,6 +85,11 @@ const H: Array<[string, unknown, boolean]> = [
   ['combined headers', 'Bearer eyJhbG.x.y, Bearer ' + ORG, true],
   ['jwt', 'Bearer eyJ.a.b', false],
   ['live', 'Bearer ' + LIVE, false],
+  ['live key body containing sk_org_, raw', LIVE_WITH_ORG_BODY, false],
+  ['live key body containing sk_org_, Bearer', 'Bearer ' + LIVE_WITH_ORG_BODY, false],
+  ['live key then comma then org', LIVE43 + ',' + ORG, true],
+  ['live key then comma then org, Bearer', 'Bearer ' + LIVE43 + ',' + ORG, true],
+  ['Bearer LIVE x ORG, not 43 chars', 'Bearer ' + LIVE43 + 'x' + ORG, true],
   ['null', null, false],
   ['undefined', undefined, false],
   ['number', 42, false],
