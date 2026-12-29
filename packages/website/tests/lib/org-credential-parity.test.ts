@@ -87,6 +87,7 @@ const H: Array<[string, unknown, boolean]> = [
   ['live', 'Bearer ' + LIVE, false],
   ['live key body containing sk_org_, raw', LIVE_WITH_ORG_BODY, false],
   ['live key body containing sk_org_, Bearer', 'Bearer ' + LIVE_WITH_ORG_BODY, false],
+  ['live key body containing sk_org_, BEARER', 'BEARER ' + LIVE_WITH_ORG_BODY, false],
   [
     'live key body containing sk_org_, padded lower scheme',
     '  bearer\t' + LIVE_WITH_ORG_BODY + ' ',
