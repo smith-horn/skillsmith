@@ -359,9 +359,13 @@ describe('T-PROV-1 static half — p_user_id provenance preconditions (D-2f rule
     // Adding it — for any reason, including a plausible "let the client tell us who it is
     // for debugging" — converts D-2f rule 2 from structurally-true to merely-currently-true.
     const src = decrypted(ROW_BUILDER)
-    const start = src.indexOf('const allowed')
-    expect(start, `no 'const allowed' allowlist found in ${ROW_BUILDER}`).toBeGreaterThan(-1)
-    const allowlist = src.slice(start, src.indexOf(']', start))
+    // SMI-7372 PR 1a exported the allowlist as ALLOWED_METADATA_KEYS (typed `readonly string[]`),
+    // so the slice starts at the array literal's `= [`, not at the `[]` in the type.
+    const decl = src.indexOf('export const ALLOWED_METADATA_KEYS')
+    expect(decl, `no ALLOWED_METADATA_KEYS allowlist found in ${ROW_BUILDER}`).toBeGreaterThan(-1)
+    const start = src.indexOf('= [', decl)
+    expect(start, 'ALLOWED_METADATA_KEYS has no array literal').toBeGreaterThan(-1)
+    const allowlist = src.slice(start, src.indexOf(']', start + 3))
     expect(allowlist).not.toMatch(/['"]user_id['"]/)
     expect(allowlist).not.toMatch(/['"]team_id['"]/) // D-2a: server-stamped, never client-sent
     expect(allowlist).toMatch(/['"]tool_name['"]/) // the one key SMI-6362 legitimately added
