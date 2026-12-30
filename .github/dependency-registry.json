@@ -107,15 +107,22 @@
       "removeWhen": "@vercel/fun and @mapbox/node-pre-gyp both declare a patched tar range, or move to tar 8."
     },
     "onnxruntime-node > tar": {
-      "pin": "^8.0.5",
-      "reason": "onnxruntime-node (production, via @skillsmith/core's optional @huggingface/transformers) declares tar ^7.0.1; 18 advisories published 2026-12-01 and 2026-12-02 are fixed only in tar 8 (GHSA-25mm-r35j-6hgm and others). Scoped to onnxruntime-node because tar 8 changes its stream API. onnxruntime-node calls tar only in script/install.js for the optional CUDA download, which pipes into tar.t and so breaks on 8; that download already returns 404 upstream on tar 7 and 8 alike (measured 2026-12-02). Consumers of our published packages still resolve tar 7: root overrides do not reach them.",
+      "pin": "^8.1.9",
+      "reason": "onnxruntime-node (production, via @skillsmith/core's optional @huggingface/transformers) declares tar ^7.0.1; 18 advisories published 2026-12-01 and 2026-12-02 are fixed only in tar 8 (GHSA-25mm-r35j-6hgm and others). Scoped to onnxruntime-node because tar 8 changes its stream API. onnxruntime-node calls tar only in script/install.js for the optional CUDA download, which pipes into tar.t and so breaks on 8; that download already returns 404 upstream on tar 7 and 8 alike (measured 2026-12-02). Consumers of our published packages still resolve tar 7: root overrides do not reach them. Floor raised to 8.1.9 (SMI-7377): seven more advisories published by 2026-12-29 reach tar 8, the last (GHSA-4fq2-59rh-c7cw) fixed only in 8.1.9.",
       "advisories": [
         "GHSA-25mm-r35j-6hgm",
         "GHSA-72fp-85cc-g945",
         "GHSA-6wwr-g865-f46r",
-        "GHSA-98v3-7xjr-fg83"
+        "GHSA-98v3-7xjr-fg83",
+        "GHSA-hjrx-998g-jwmr",
+        "GHSA-9pfw-68pj-348w",
+        "GHSA-2h56-6pjq-xv8m",
+        "GHSA-5vw7-xqq4-x9hg",
+        "GHSA-q6pp-gp3x-fc7h",
+        "GHSA-qxp6-2fh7-hvwj",
+        "GHSA-4fq2-59rh-c7cw"
       ],
-      "introducedBy": ["SMI-7307"],
+      "introducedBy": ["SMI-7307", "SMI-7377"],
       "crossesMajor": "forces onnxruntime-node (^7.0.1) up to tar 8; its CUDA install path breaks (already 404s upstream)",
       "removeWhen": "onnxruntime-node declares a patched tar range, or @huggingface/transformers stops depending on it."
     },
