@@ -159,10 +159,10 @@
       "removeWhen": "postcss declares nanoid >=3.3.18."
     },
     "astro > vite > postcss": {
-      "pin": "^8.5.23",
-      "reason": "Raises the stale postcss nested under astro's own vite (GHSA-fxqj-rqcc-2cmp).",
+      "pin": "^8.5.35",
+      "reason": "Raises the stale postcss nested under astro's own vite (GHSA-fxqj-rqcc-2cmp). Raised to ^8.5.35 (SMI-7379): astro's vite declares postcss ^8.5.35, and the old ^8.5.23 floor would let it dedupe below that on a relock that left the root postcss at 8.5.34.",
       "advisories": ["GHSA-fxqj-rqcc-2cmp"],
-      "introducedBy": ["52e44e243"],
+      "introducedBy": ["52e44e243", "SMI-7379"],
       "crossesMajor": null,
       "removeWhen": "A scratch delete leaves the postcss under astro's vite at a version outside GHSA-fxqj-rqcc-2cmp, per package-lock.json."
     },
@@ -358,7 +358,7 @@
     },
     "ws": {
       "pin": "^8.23.4",
-      "reason": "Floor for ws advisories (dev only: the single copy is reached through miniflare, which exact-pins 8.21.0). The original floor recorded no advisory id. Raised to ^8.23.4 (SMI-7379): five high advisories (GHSA-8862-65x6-997w and siblings) cover 8.x <8.23.4; this lifts miniflare's exact 8.21.0 pin within 8.x (dev only).",
+      "reason": "Floor for ws advisories (dev only). The single copy is reached through miniflare (exact 8.21.0), webdriver (^8.21.0), wdio-vscode-service (^8.18.0) and @vercel/functions (peer >=8); only miniflare is lifted outside its own range. The original floor recorded no advisory id. Raised to ^8.23.4 (SMI-7379): 8.23.4 is the highest first-patched 8.x version across five high advisories (GHSA-8862-65x6-997w and GHSA-25qv-j4h4-x525 fixed in 8.23.4; GHSA-w7p6-25gg-jppr and GHSA-rx28-c24h-x234 in 8.23.2; GHSA-37g9-w4hg-h9qr in 8.23.0).",
       "advisories": [
         "GHSA-8862-65x6-997w",
         "GHSA-25qv-j4h4-x525",
