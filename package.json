@@ -128,7 +128,7 @@
     "ip-address": "^10.7.7",
     "tar": "^7.5.24",
     "onnxruntime-node": {
-      "tar": "^8.0.5"
+      "tar": "^8.2.2"
     },
     "@tailwindcss/typography": {
       "postcss-selector-parser": "^6.1.5"
