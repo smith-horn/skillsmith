@@ -36,6 +36,12 @@ describe('SkillsmithApiClient personal-credential slots', () => {
     expect(client.hasPersonalApiKey()).toBe(false)
   })
 
+  it('falls through to SKILLSMITH_API_KEY when config.apiKey is an org credential', () => {
+    process.env.SKILLSMITH_API_KEY = LIVE
+    const client = new SkillsmithApiClient({ apiKey: ORG, offlineMode: true })
+    expect(client.getAuthMode()).toBe('personal')
+  })
+
   it('treats an org credential passed as jwtToken as absent', () => {
     const client = new SkillsmithApiClient({ jwtToken: ORG, offlineMode: true })
     expect(client.getAuthMode()).not.toBe('jwt')

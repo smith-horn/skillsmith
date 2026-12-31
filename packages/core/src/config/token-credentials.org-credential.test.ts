@@ -71,6 +71,21 @@ describe('storeCredentials', () => {
     expect(writeFileSync).not.toHaveBeenCalled()
   })
 
+  it('drops an org apiKey already in the file instead of rewriting it', async () => {
+    stored({ apiKey: ORG, other: 'kept' })
+    await storeCredentials(creds({}))
+    const written = JSON.parse(vi.mocked(writeFileSync).mock.calls[0][1] as string)
+    expect(written).not.toHaveProperty('apiKey')
+    expect(written.other).toBe('kept')
+  })
+
+  it('keeps a personal apiKey already in the file (control)', async () => {
+    stored({ apiKey: LIVE })
+    await storeCredentials(creds({}))
+    const written = JSON.parse(vi.mocked(writeFileSync).mock.calls[0][1] as string)
+    expect(written.apiKey).toBe(LIVE)
+  })
+
   it('stores a normal session (positive control)', async () => {
     await storeCredentials(creds({ apiKey: LIVE }))
     expect(keytarDefault.setPassword).toHaveBeenCalled()

@@ -539,4 +539,10 @@ describe('SMI-7372: an org credential in SKILLSMITH_LICENSE_KEY is treated as ab
     process.env['SKILLSMITH_LICENSE_KEY'] = ORG_KEY
     await expect(requireTier('team')).resolves.toBeUndefined()
   })
+
+  it('control: a real license key with an invalid status does fail secure', async () => {
+    process.env['SKILLSMITH_LICENSE_KEY'] = 'some-license-key'
+    vi.mocked(getLicenseStatus).mockResolvedValueOnce({ valid: false, tier: 'community' } as never)
+    await expect(requireTier('community')).rejects.toThrow('License validation failed')
+  })
 })

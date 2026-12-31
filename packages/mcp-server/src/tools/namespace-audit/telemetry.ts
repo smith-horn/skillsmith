@@ -107,11 +107,11 @@ export async function emitAuditCompleteEvent(
   if (ctx.audit_mode === 'off') return null
 
   // SMI-7372: an org credential is never hashed into an actor id.
+  // Each source is filtered on its own, so an org opts.apiKey falls through to the env var.
   const apiKey =
-    personalCredentialOrUndefined(
-      opts.apiKey ?? process.env.SKILLSMITH_API_KEY ?? null,
-      'SKILLSMITH_API_KEY'
-    ) ?? null
+    personalCredentialOrUndefined(opts.apiKey, 'the apiKey option') ??
+    personalCredentialOrUndefined(process.env.SKILLSMITH_API_KEY, 'SKILLSMITH_API_KEY') ??
+    null
   const collisions = aggregateCollisions(result)
 
   const metadata: Record<string, unknown> = {

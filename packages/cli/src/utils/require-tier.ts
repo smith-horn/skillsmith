@@ -369,9 +369,9 @@ export async function requireTier(minimumTier: LicenseTier): Promise<void> {
   // Fail-secure (SKILLSMITH_LICENSE_KEY path, unchanged): key present +
   // validation failure → block. Never silently fall back to community when a
   // key was supplied.
-  const hasLicenseKey = Boolean(
-    personalCredentialOrUndefined(process.env['SKILLSMITH_LICENSE_KEY'], 'SKILLSMITH_LICENSE_KEY')
-  )
+  // SMI-7372: no org filter needed here. An org value in the license slot never takes the
+  // license path (resolveEffectiveTier filters it), and every other path returns a valid status.
+  const hasLicenseKey = Boolean(process.env['SKILLSMITH_LICENSE_KEY'])
   if (hasLicenseKey && !status.valid) {
     throw new Error(
       `License validation failed. ` +

@@ -69,16 +69,21 @@ export function isOrgCredential(value: unknown): boolean {
   return headerCarriesOrgCredential(value)
 }
 
-/** Thrown by every client write path handed an org credential. Never carries the value. */
+/**
+ * Thrown by every client write path handed an org credential. Never carries the value.
+ * Guidance text here names the prefixes without their trailing underscore ("sk_org", "sk_live"):
+ * a bare `sk_org_` or `sk_live_` is rewritten by log redaction (D8), so a message logged through
+ * the core logger would otherwise read `sk_org_[REDACTED]`.
+ */
 export class OrgCredentialNotAcceptedError extends Error {
   readonly code = ORG_CREDENTIAL_REASON
   readonly field: string
 
   constructor(field: string) {
     super(
-      `An organization credential (sk_org_) can't be used as ${field}. ` +
+      `An organization credential (it begins "sk_org") can't be used as ${field}. ` +
         'Organization credentials are for the organization admin API only. ' +
-        'Use a personal API key (sk_live_) or run `skillsmith login`.'
+        'Use a personal API key (it begins "sk_live") or run `skillsmith login`.'
     )
     this.name = 'OrgCredentialNotAcceptedError'
     this.field = field
@@ -105,8 +110,8 @@ export function personalCredentialOrUndefined<T extends string | null | undefine
   if (!warnedSources.has(source)) {
     warnedSources.add(source)
     console.warn(
-      `[skillsmith] Ignoring ${source}: it holds an organization credential (sk_org_), ` +
-        'which only the organization admin API accepts. Use a personal API key (sk_live_) ' +
+      `[skillsmith] Ignoring ${source}: it holds an organization credential (it begins "sk_org"), ` +
+        'which only the organization admin API accepts. Use a personal API key (it begins "sk_live") ' +
         'or run `skillsmith login`.'
     )
   }

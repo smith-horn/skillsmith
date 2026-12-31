@@ -42,10 +42,7 @@ import { buildResponseCache, withResponseCache, type CallCacheOptions } from './
 import { tryRefreshToken } from './client.token-refresh.js'
 import { buildRegistrySyncEndpoint } from './client.registry-sync.js'
 import { toSkillImpl } from './client.toSkill.js'
-import {
-  assertNotOrgCredential as noOrg,
-  personalCredentialOrUndefined as personal,
-} from '../security/org-credential.js'
+import { resolveClientApiKey, resolveClientJwt, refuseOrgJwt } from './client.credentials.js'
 
 export type { CallCacheOptions } from './client.cache.js'
 
@@ -92,8 +89,10 @@ export class SkillsmithApiClient {
     this.baseUrl = baseUrl
     // SMI-1949: Use production anon key as final fallback so users get authenticated access
     this.anonKey = config.anonKey || process.env.SUPABASE_ANON_KEY || PRODUCTION_ANON_KEY
-    this.apiKey = personal(config.apiKey || process.env.SKILLSMITH_API_KEY, 'the API client apiKey')
-    this.jwtToken = personal(config.jwtToken, 'the API client JWT') // SMI-7372; JWT beats apiKey
+    // SMI-7372 PR 1b: an org credential never fills either slot (client.credentials.ts).
+    this.apiKey = resolveClientApiKey(config.apiKey)
+    // SMI-4402: JWT Bearer token from device-code flow (takes precedence over apiKey)
+    this.jwtToken = resolveClientJwt(config.jwtToken)
     this.timeout = config.timeout ?? 30000
     this.maxRetries = config.maxRetries ?? 3
     this.debug = config.debug ?? false
@@ -109,7 +108,8 @@ export class SkillsmithApiClient {
     return this.offlineMode
   }
 
-  // SMI-1953: returns true if SKILLSMITH_API_KEY env var or config.apiKey is set
+  // SMI-1953: returns true if SKILLSMITH_API_KEY env var or config.apiKey is set (SMI-7372: and
+  // is not an org credential)
   hasPersonalApiKey(): boolean {
     return !!this.apiKey
   }
@@ -124,7 +124,7 @@ export class SkillsmithApiClient {
 
   /** SMI-4402: Update the JWT token (e.g. after a refresh). */
   setJwtToken(token: string): void {
-    noOrg(token, 'a JWT') // SMI-7372 PR 1b
+    refuseOrgJwt(token) // SMI-7372 PR 1b
     this.jwtToken = token
   }
 

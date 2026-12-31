@@ -38,6 +38,7 @@ import {
   SkillDependencyRepository,
   BackgroundSyncService,
   getApiKey,
+  personalCredentialOrUndefined,
   type SyncResult,
   type DatabaseType,
 } from '@skillsmith/core'
@@ -136,7 +137,8 @@ export function createToolContext(options: ToolContextOptions = {}): ToolContext
 
   // SMI-XXXX: Get API key from options, env, or config file
   // SMI-1851: Use shared config module (handles env var > config file precedence)
-  const apiKey = options.apiKey || getApiKey()
+  // SMI-7372: an org credential in options.apiKey counts as absent, so the chain falls through.
+  const apiKey = personalCredentialOrUndefined(options.apiKey, 'the apiKey option') || getApiKey()
 
   // SMI-1183: Initialize API client with configuration
   // API is primary data source; local DB is fallback

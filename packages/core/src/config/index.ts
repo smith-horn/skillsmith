@@ -37,6 +37,7 @@ import { existsSync, readFileSync, mkdirSync, chmodSync } from 'fs'
 import { acquireConfigLock, atomicWriteFile } from './config-atomic-write.js'
 import {
   assertNotOrgCredential,
+  isOrgCredential,
   personalCredentialOrUndefined,
 } from '../security/org-credential.js'
 
@@ -208,6 +209,8 @@ export function saveConfig(
 
     if (options.merge && existsSync(configPath)) {
       existingConfig = loadConfig()
+      // SMI-7372 PR 1b: an org credential already in the file is dropped, not rewritten.
+      if (isOrgCredential(existingConfig.apiKey)) delete existingConfig.apiKey
     }
 
     // Remove undefined values so they are omitted from JSON output
@@ -247,6 +250,8 @@ export function saveConfig(
  * Checks in order:
  * 1. SKILLSMITH_API_KEY environment variable
  * 2. ~/.skillsmith/config.json apiKey field
+ *
+ * SMI-7372: a source holding an org credential (sk_org_) is skipped as if empty.
  *
  * @returns API key or undefined if not configured
  */

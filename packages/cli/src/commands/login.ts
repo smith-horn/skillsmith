@@ -347,8 +347,8 @@ async function runPasteLegacyFlow(): Promise<void> {
       if (isOrgCredential(raw)) {
         logger.error(
           chalk.red(
-            'That is an organization credential (sk_org_), which only the organization admin ' +
-              'API accepts. Use a personal API key (sk_live_) from ' +
+            'That is an organization credential (it begins "sk_org"), which only the ' +
+              'organization admin API accepts. Use a personal API key (it begins "sk_live") from ' +
               'https://skillsmith.app/account/cli-token or run `skillsmith login` for device login.'
           )
         )
@@ -357,7 +357,12 @@ async function runPasteLegacyFlow(): Promise<void> {
       if (!isValidApiKeyFormat(raw)) {
         attempts++
         if (attempts < 3) {
-          logger.error(chalk.red(`Invalid format (expected sk_live_…). Try again (${attempts}/3).`))
+          // SMI-7372: no bare key prefix in guidance text; log redaction would rewrite it.
+          logger.error(
+            chalk.red(
+              `Invalid format (expected a key beginning "sk_live"). Try again (${attempts}/3).`
+            )
+          )
         }
         continue
       }

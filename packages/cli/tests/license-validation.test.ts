@@ -246,7 +246,7 @@ describe('SMI-7372: an org credential in SKILLSMITH_LICENSE_KEY is treated as no
     expect(status).toEqual({ valid: true, tier: 'community', features: TIER_FEATURES.community })
   })
 
-  it('current path: an org credential is community and never reaches the validator', async () => {
+  it('current path: an org credential is community, not a failed validation (see the control below)', async () => {
     process.env['SKILLSMITH_LICENSE_KEY'] = ORG_KEY
     const status = await getLicenseStatus()
     expect(status).toEqual({ valid: true, tier: 'community', features: TIER_FEATURES.community })

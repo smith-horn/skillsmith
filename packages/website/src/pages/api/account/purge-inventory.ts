@@ -16,6 +16,7 @@
 export const prerender = false
 
 import type { APIRoute } from 'astro'
+import { headerCarriesOrgCredential } from '../../../lib/org-credential'
 
 const SUPABASE_URL = import.meta.env.PUBLIC_SUPABASE_URL ?? ''
 const SUPABASE_ANON_KEY = import.meta.env.PUBLIC_SUPABASE_ANON_KEY ?? ''
@@ -34,6 +35,15 @@ function extractBearerToken(request: Request): string | null {
 }
 
 export const POST: APIRoute = async ({ request }) => {
+  // SMI-7372 (D4): an org credential is refused here with a typed reason, before it is
+  // forwarded anywhere. The gateway would also 401 it, but the value must not leave the site.
+  if (
+    headerCarriesOrgCredential(request.headers.get('Authorization')) ||
+    headerCarriesOrgCredential(request.headers.get('X-API-Key'))
+  ) {
+    return jsonResponse({ error: 'org_credential_not_accepted' }, 401)
+  }
+
   const token = extractBearerToken(request)
   if (!token) return jsonResponse({ error: 'unauthorized' }, 401)
 

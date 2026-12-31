@@ -131,13 +131,10 @@ export type { HostileUpdateVerdict } from './security/index.js'
 export { SCANNER_RULESET_VERSION } from './security/index.js'
 // SMI-7372 PR 1b: org credentials (sk_org_) never fill a personal-credential slot.
 export {
-  ORG_CREDENTIAL_REASON,
   OrgCredentialNotAcceptedError,
   isOrgCredential,
   assertNotOrgCredential,
   personalCredentialOrUndefined,
-  carriesOrgCredential,
-  headerCarriesOrgCredential,
 } from './security/org-credential.js'
 
 // SMI-898: Path Traversal Protection

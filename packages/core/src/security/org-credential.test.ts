@@ -13,6 +13,7 @@ import {
   personalCredentialOrUndefined,
   resetOrgCredentialWarningsForTest,
 } from './org-credential.js'
+import { redactSensitiveData } from '../logging/redact.js'
 
 const ORG = 'sk_org_' + 'Ab3_-xY9' + 'q'.repeat(35)
 const LIVE = 'sk_live_' + 'A'.repeat(43)
@@ -47,6 +48,8 @@ describe('assertNotOrgCredential', () => {
     expect(err.field).toBe('a personal API key')
     expect(err.message).toContain('a personal API key')
     expect(err.message).not.toContain(ORG.slice(7))
+    // The guidance survives log redaction: it names no bare `sk_org_`/`sk_live_` prefix.
+    expect(redactSensitiveData(err.message)).toBe(err.message)
   })
 
   it('accepts a personal key and an absent value (positive controls)', () => {
@@ -71,6 +74,7 @@ describe('personalCredentialOrUndefined', () => {
     const printed = String(warn.mock.calls[0][0])
     expect(printed).toContain('SKILLSMITH_API_KEY')
     expect(printed).not.toContain(ORG.slice(7))
+    expect(redactSensitiveData(printed)).toBe(printed)
 
     expect(personalCredentialOrUndefined(ORG, 'another source')).toBeUndefined()
     expect(warn).toHaveBeenCalledTimes(2)

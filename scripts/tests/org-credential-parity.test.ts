@@ -13,6 +13,7 @@ import { fileURLToPath } from 'node:url'
 import { importDecrypted } from './lib/git-crypt-lock.ts'
 import * as web from '../../packages/website/src/lib/org-credential.ts'
 import * as core from '../../packages/core/src/security/org-credential.ts'
+import { redactSensitiveData } from '../../packages/core/src/logging/redact.ts'
 
 // SMI-7298 / audit Check 80: the edge copy lives under git-crypt-encrypted supabase/functions, so it
 // is loaded through importDecrypted, never a static import (a locked lane must skip, not fail).
@@ -21,6 +22,12 @@ const edge = await importDecrypted(
   fileURLToPath(new URL('../../supabase/functions/_shared/org-credential.ts', import.meta.url)),
   SUITE,
   () => import('../../supabase/functions/_shared/org-credential.ts')
+)
+
+const edgeRedact = await importDecrypted(
+  fileURLToPath(new URL('../../supabase/functions/_shared/redact-credentials.ts', import.meta.url)),
+  SUITE,
+  () => import('../../supabase/functions/_shared/redact-credentials.ts')
 )
 
 const BODY = 'Ab3_-xY9' + 'q'.repeat(35)
@@ -144,6 +151,45 @@ if (edge) {
   describe('parseBearer parity, edge (D2)', () => {
     it.each(D2)('%s', (_name, header, expected) => {
       expect(edge.parseBearer(header)).toBe(expected)
+    })
+  })
+}
+
+// D8 redaction parity: core redact.ts (logs) and edge redact-credentials.ts (telemetry) apply
+// the same sk_org_/sk_live_ rule. Inputs avoid core's other secret patterns (Bearer, api_key=,
+// JWT and so on), which only core applies, so both outputs must equal the expected value.
+const R: Array<[string, string, string]> = [
+  ['bare org key', ORG, 'sk_org_[REDACTED]'],
+  ['org key in text', `id ${ORG} end`, 'id sk_org_[REDACTED] end'],
+  ['upper case at a boundary', 'k=SK_ORG_' + BODY, 'k=sk_org_[REDACTED]'],
+  ['full-length upper case glued', 'keySK_ORG_' + BODY, 'keysk_org_[REDACTED]'],
+  ['lower case glued, long tail', 'x' + ORG, 'xsk_org_[REDACTED]'],
+  ['truncated standalone org', 'k=sk_org_x', 'k=sk_org_[REDACTED]'],
+  ['already redacted org', 'k=sk_org_[REDACTED]', 'k=sk_org_[REDACTED]'],
+  ['live key', 'k=' + LIVE43, 'k=sk_live_[REDACTED]'],
+  ['live key glued to a word', 'foo' + LIVE43, 'foosk_live_[REDACTED]'],
+  ['short standalone live', 'k=sk_live_short', 'k=sk_live_[REDACTED]'],
+  ['risk_org_chart', 'acme/risk_org_chart', 'acme/risk_org_chart'],
+  ['capitalised word', 'acme/Disk_Org_Cleanup_Utility_Tool', 'acme/Disk_Org_Cleanup_Utility_Tool'],
+  ['glued short live', 'foosk_live_short', 'foosk_live_short'],
+  ['upper-case SK_LIVE_', 'v=SK_LIVE_' + 'a'.repeat(43), 'v=SK_LIVE_' + 'a'.repeat(43)],
+  [
+    'glued both sides (accepted residual)',
+    'keySK_ORG_' + BODY + 'more',
+    'keySK_ORG_' + BODY + 'more',
+  ],
+]
+
+describe('redaction parity, core logs (D8)', () => {
+  it.each(R)('%s', (_name, input, expected) => {
+    expect(redactSensitiveData(input)).toBe(expected)
+  })
+})
+
+if (edgeRedact) {
+  describe('redaction parity, edge telemetry (D8)', () => {
+    it.each(R)('%s', (_name, input, expected) => {
+      expect(edgeRedact.redactFreeText(input)).toBe(expected)
     })
   })
 }

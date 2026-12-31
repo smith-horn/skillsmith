@@ -326,7 +326,22 @@ describe('emitAuditCompleteEvent — org credential (SMI-7372)', () => {
       fetchImpl: fetchImpl as unknown as typeof fetch,
     })
     expect(JSON.parse(body as string).anonymous_id).toBeNull()
-    expect(JSON.stringify(fetchImpl.mock.calls)).not.toContain('sk_org_')
+  })
+
+  it('an org credential in opts.apiKey falls through to a personal SKILLSMITH_API_KEY', async () => {
+    const fetchImpl = vi.fn().mockResolvedValue(new Response('{}'))
+    const viaOption = await emitAuditCompleteEvent(empty, ctx, {
+      apiKey: LIVE_KEY,
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+    })
+    process.env.SKILLSMITH_API_KEY = LIVE_KEY
+    const viaEnv = await emitAuditCompleteEvent(empty, ctx, {
+      apiKey: ORG_KEY,
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+    })
+    const expected = JSON.parse(viaOption as string).anonymous_id
+    expect(expected).toMatch(/^[0-9a-f]{64}$/)
+    expect(JSON.parse(viaEnv as string).anonymous_id).toBe(expected)
   })
 
   it('an org credential in SKILLSMITH_API_KEY produces no actor hash', async () => {

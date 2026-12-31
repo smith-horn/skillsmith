@@ -465,6 +465,9 @@ describe('createLoginCommand', () => {
       expect(mockStoreApiKey).not.toHaveBeenCalled()
       const err = consoleErrorSpy.mock.calls.flat().join('\n')
       expect(err).toContain('Too many invalid attempts')
+      // SMI-7372: the guidance survives log redaction (no bare key prefix to rewrite).
+      expect(err).toContain('Invalid format (expected a key beginning "sk_live")')
+      expect(err).not.toContain('[REDACTED]')
       // SMI-4454: echo fires before each validation error — one per attempt.
       const output = consoleLogSpy.mock.calls.flat().join('\n')
       const echoMatches = output.match(/Received \d+ characters — validating…/g) ?? []
@@ -503,7 +506,10 @@ describe('createLoginCommand', () => {
       expect(mockStoreApiKey).not.toHaveBeenCalled()
       expect(mockPassword).toHaveBeenCalledTimes(1)
       const err = consoleErrorSpy.mock.calls.flat().join('\n')
-      expect(err).toContain('organization credential')
+      expect(err).toContain('organization credential (it begins "sk_org")')
+      expect(err).toContain('personal API key (it begins "sk_live")')
+      // The logger redacts; the guidance must survive it intact.
+      expect(err).not.toContain('[REDACTED]')
       const everything = [...consoleLogSpy.mock.calls, ...consoleErrorSpy.mock.calls]
         .flat()
         .join('\n')
@@ -521,7 +527,7 @@ describe('createLoginCommand', () => {
   })
 
   describe('SMI-7372: SKILLSMITH_API_KEY holding an org credential', () => {
-    it('is not treated as an existing legacy key (no legacy menu)', async () => {
+    it('warns that SKILLSMITH_API_KEY holds an org credential, naming only the slot (no legacy menu)', async () => {
       process.env['SKILLSMITH_API_KEY'] = ORG_KEY
       global.fetch = vi.fn().mockRejectedValue(new Error('offline')) as unknown as typeof fetch
       const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {})

@@ -5,6 +5,8 @@
  */
 
 import { assertNotOrgCredential } from '../security/org-credential.js'
+// A cycle with config/index.ts (which re-exports this module), safe because both sides use
+// the other only at call time, never at module top level; token-credentials.ts does the same.
 import { isValidApiKeyFormat, loadConfig, saveConfig } from './index.js'
 
 // ============================================================================
