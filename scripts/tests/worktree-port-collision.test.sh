@@ -34,11 +34,15 @@
 #   E. Concurrency: (E1) lock active -> two racing resolutions land on
 #      disjoint buckets; (E2) SKILLSMITH_WORKTREE_PORT_LOCK_DISABLE=1 negative
 #      control -> the SAME race DOES collide, proving the harness has real
-#      discriminating power; (E3) SKILLSMITH_WORKTREE_PORT_FORCE_PERL_LOCK=1
-#      -> the same race on the Perl flock fallback (SMI-7362), checked to run
-#      in perl mode; (E5) a SIGKILLed holder frees the lock on both paths;
-#      (E6) an inheriting child holds it until it exits; (E7) with no lock
-#      tool the run warns and the race collides (documented best-effort).
+#      discriminating power; (E3) the Perl branch is gone (SMI-7367): with a
+#      `perl` stub on PATH the locked race still lands on disjoint buckets and
+#      the stub is never called; (E3L) the race on the real lockf fd form
+#      (hosts that have lockf); (E5) a SIGKILLed holder frees the lock on both
+#      tools; (E6) an inheriting child holds it until it exits; (E7) with no
+#      lock tool the run warns and the race collides (documented best-effort);
+#      (E9) a lock file replaced while held is reported (lock-lost).
+#      The lock is scripts/lib/kernel-lock.sh (SMI-7368); its seam is
+#      SKILLSMITH_KERNEL_LOCK_TEST=1 + SKILLSMITH_KERNEL_LOCK_FORCE_TOOL.
 
 # No `-e`: the concurrency section (E) intentionally inspects `wait`'s exit
 # status and deliberately provokes a FAILING (colliding) negative-control run
@@ -335,7 +339,7 @@ run_race() {
 # --- E1: lock active (flock if available, else the mkdir fallback -- both
 # are the real production path depending on host; see file header).
 SKILLSMITH_WORKTREE_PORT_LOCK_HOME=$(new_lock_home)
-unset SKILLSMITH_WORKTREE_PORT_LOCK_DISABLE SKILLSMITH_WORKTREE_PORT_FORCE_PERL_LOCK SKILLSMITH_WORKTREE_PORT_FORCE_NO_LOCK_TOOL 2>/dev/null || true
+unset SKILLSMITH_WORKTREE_PORT_LOCK_DISABLE SKILLSMITH_KERNEL_LOCK_TEST SKILLSMITH_KERNEL_LOCK_FORCE_TOOL 2>/dev/null || true
 RESULT_E1="$(run_race)"
 P1_E1="$(printf '%s' "$RESULT_E1" | cut -d'|' -f1)"
 P2_E1="$(printf '%s' "$RESULT_E1" | cut -d'|' -f2)"
@@ -369,29 +373,62 @@ else
   fail=$((fail + 1))
 fi
 
-# --- E3 (SMI-7362): the Perl flock fallback (stock macOS has no flock(1);
-# forced here so Linux CI covers it). Same two-subshell race as E1, so the
-# racers share $$; a kernel lock must exclude them anyway. E3b checks the
-# lock really ran in perl mode, so E3 cannot pass on the flock(1) path.
+# --- E3 (SMI-7367): the Perl branch is gone. A `perl` stub that records every
+# call sits first on PATH; the locked race must still land on disjoint buckets
+# (a kernel lock from the helper, flock or lockf) and the stub must never run.
 SKILLSMITH_WORKTREE_PORT_LOCK_HOME=$(new_lock_home)
-export SKILLSMITH_WORKTREE_PORT_FORCE_PERL_LOCK=1
+PERL_STUB_DIR=$(new_lock_home)
+printf '#!/bin/sh\necho called >> "%s/perl-calls"\nexit 1\n' "$PERL_STUB_DIR" > "$PERL_STUB_DIR/perl"
+chmod +x "$PERL_STUB_DIR/perl"
+ORIG_PATH_E3="$PATH"
+export PATH="$PERL_STUB_DIR:$PATH"
 RESULT_E3="$(run_race)"
-MODE_E3="$( acquire_worktree_port_lock "$ROOT_E" >/dev/null 2>&1; printf '%s' "$WORKTREE_PORT_LOCK_MODE" )"
-unset SKILLSMITH_WORKTREE_PORT_FORCE_PERL_LOCK
+PATH="$ORIG_PATH_E3"
 P1_E3="$(printf '%s' "$RESULT_E3" | cut -d'|' -f1)"
 P2_E3="$(printf '%s' "$RESULT_E3" | cut -d'|' -f2)"
 RC1_E3="$(printf '%s' "$RESULT_E3" | cut -d'|' -f3)"
 RC2_E3="$(printf '%s' "$RESULT_E3" | cut -d'|' -f4)"
-assert_eq "groupE3 (forced perl lock): worktree 1 succeeded" "0" "$RC1_E3"
-assert_eq "groupE3 (forced perl lock): worktree 2 succeeded" "0" "$RC2_E3"
-assert_eq "groupE3b (forced perl lock): the lock ran in perl mode" "perl" "$MODE_E3"
+assert_eq "groupE3 (perl stub on PATH): worktree 1 succeeded" "0" "$RC1_E3"
+assert_eq "groupE3 (perl stub on PATH): worktree 2 succeeded" "0" "$RC2_E3"
+assert_eq "groupE3b (perl stub on PATH): perl was never called" "no" "$([ -e "$PERL_STUB_DIR/perl-calls" ] && echo yes || echo no)"
 if ports_overlap "$P1_E3" "$P2_E3"; then
-  echo "FAIL groupE3 (forced perl lock): concurrent resolutions collided (ports1='$P1_E3' ports2='$P2_E3')"
+  echo "FAIL groupE3 (perl stub on PATH): concurrent resolutions collided (ports1='$P1_E3' ports2='$P2_E3')"
   fail=$((fail + 1))
 else
-  echo "PASS groupE3 (forced perl lock): concurrent resolutions landed on disjoint buckets"
+  echo "PASS groupE3 (perl stub on PATH): concurrent resolutions landed on disjoint buckets"
   pass=$((pass + 1))
 fi
+
+# --- E3L: the same race through the real lockf fd form (macOS and other
+# hosts with lockf; Linux CI prints SKIP, the lockf run is recorded per commit).
+if command -v lockf >/dev/null 2>&1; then
+  SKILLSMITH_WORKTREE_PORT_LOCK_HOME=$(new_lock_home)
+  export SKILLSMITH_KERNEL_LOCK_TEST=1 SKILLSMITH_KERNEL_LOCK_FORCE_TOOL=lockf
+  RESULT_E3L="$(run_race)"
+  MODE_E3L="$( acquire_worktree_port_lock "$ROOT_E" >/dev/null 2>&1; printf '%s' "$WORKTREE_PORT_LOCK_MODE" )"
+  unset SKILLSMITH_KERNEL_LOCK_TEST SKILLSMITH_KERNEL_LOCK_FORCE_TOOL
+  P1_E3L="$(printf '%s' "$RESULT_E3L" | cut -d'|' -f1)"
+  P2_E3L="$(printf '%s' "$RESULT_E3L" | cut -d'|' -f2)"
+  assert_eq "groupE3L (forced lockf): the lock ran through lockf" "lockf" "$MODE_E3L"
+  if ports_overlap "$P1_E3L" "$P2_E3L"; then
+    echo "FAIL groupE3L (forced lockf): concurrent resolutions collided (ports1='$P1_E3L' ports2='$P2_E3L')"
+    fail=$((fail + 1))
+  else
+    echo "PASS groupE3L (forced lockf): concurrent resolutions landed on disjoint buckets"
+    pass=$((pass + 1))
+  fi
+else
+  echo "SKIP groupE3L (no lockf on this host)"
+fi
+
+# Lock tools to exercise: the host default, plus lockf where it exists.
+PORT_LOCK_MODES="default"
+command -v lockf >/dev/null 2>&1 && PORT_LOCK_MODES="default lockf"
+use_lock_mode() { # $1 default|lockf; primes the helper's tool cache in this shell
+  if [ "$1" = lockf ]; then export SKILLSMITH_KERNEL_LOCK_TEST=1 SKILLSMITH_KERNEL_LOCK_FORCE_TOOL=lockf; fi
+  _kl_detect 2>/dev/null
+}
+clear_lock_mode() { unset SKILLSMITH_KERNEL_LOCK_TEST SKILLSMITH_KERNEL_LOCK_FORCE_TOOL; }
 
 # Background holder of the port lock in the current mode; its own `sleep`
 # closes fd 8, so only the holder shell holds the lock unless $2 = child,
@@ -414,15 +451,15 @@ try_port_lock() { # prints the acquire rc with a 1 s wait
 
 # --- E5 (SMI-7362): on both lock paths, a live holder excludes, and a
 # SIGKILLed holder frees the lock at once (no stale-owner reclaim needed).
-for mode in flock perl; do
+for mode in $PORT_LOCK_MODES; do
   SKILLSMITH_WORKTREE_PORT_LOCK_HOME=$(new_lock_home)
-  [ "$mode" = perl ] && export SKILLSMITH_WORKTREE_PORT_FORCE_PERL_LOCK=1
+  use_lock_mode "$mode"
   RDY="$SKILLSMITH_WORKTREE_PORT_LOCK_HOME/ready"
   H=$(start_port_holder "$RDY" none); wait_file "$RDY"
   HELD=$(try_port_lock)
   kill -9 "$H" 2>/dev/null; wait "$H" 2>/dev/null
   FREED=$(try_port_lock)
-  unset SKILLSMITH_WORKTREE_PORT_FORCE_PERL_LOCK
+  clear_lock_mode
   assert_eq "groupE5 ($mode): live holder excludes (acquire times out)" "1" "$HELD"
   assert_eq "groupE5 ($mode): SIGKILLed holder frees the lock" "0" "$FREED"
 done
@@ -430,14 +467,13 @@ done
 # --- E6 (SMI-7362 plan P-2): a child that inherited fd 8 keeps the lock
 # after its parent is SIGKILLed, until the child exits.
 SKILLSMITH_WORKTREE_PORT_LOCK_HOME=$(new_lock_home)
-export SKILLSMITH_WORKTREE_PORT_FORCE_PERL_LOCK=1
+_kl_detect 2>/dev/null
 RDY6="$SKILLSMITH_WORKTREE_PORT_LOCK_HOME/ready"
 H6=$(start_port_holder "$RDY6" child); wait_file "$RDY6"
 kill -9 "$H6" 2>/dev/null; wait "$H6" 2>/dev/null
 WHILE_CHILD=$(try_port_lock)
 wait_file "$RDY6.child-done"; sleep 0.2
 AFTER_CHILD=$(try_port_lock)
-unset SKILLSMITH_WORKTREE_PORT_FORCE_PERL_LOCK
 assert_eq "groupE6: inheriting child still holds the lock after parent SIGKILL" "1" "$WHILE_CHILD"
 assert_eq "groupE6: lock free once the inheriting child exits" "0" "$AFTER_CHILD"
 
@@ -445,9 +481,9 @@ assert_eq "groupE6: lock free once the inheriting child exits" "0" "$AFTER_CHILD
 # shell that stays alive must free the lock at once. Every other holder above
 # releases by exiting; a release that left fd 8 open would pass them all
 # while a long-lived caller (create-worktree.sh) kept the lock.
-for mode in flock perl; do
+for mode in $PORT_LOCK_MODES; do
   SKILLSMITH_WORKTREE_PORT_LOCK_HOME=$(new_lock_home)
-  [ "$mode" = perl ] && export SKILLSMITH_WORKTREE_PORT_FORCE_PERL_LOCK=1
+  use_lock_mode "$mode"
   RDY8="$SKILLSMITH_WORKTREE_PORT_LOCK_HOME/ready"
   (
     acquire_worktree_port_lock "$ROOT_E" >/dev/null 2>&1
@@ -459,18 +495,18 @@ for mode in flock perl; do
   wait_file "$RDY8"
   AFTER_RELEASE=$(try_port_lock)
   kill "$H8" 2>/dev/null; wait "$H8" 2>/dev/null
-  unset SKILLSMITH_WORKTREE_PORT_FORCE_PERL_LOCK
+  clear_lock_mode
   assert_eq "groupE8 ($mode): explicit release frees the lock while the caller lives" "0" "$AFTER_RELEASE"
 done
 
-# --- E7 (SMI-7362 plan P-5): with no lock tool at all (no flock(1), no
-# perl), the documented best-effort path warns and runs UNLOCKED, and the
+# --- E7 (SMI-7362 plan P-5): with no lock tool at all (the helper's `none`
+# seam), the documented best-effort path warns and runs UNLOCKED, and the
 # discriminating race really collides, so the fallback can't look safe.
 SKILLSMITH_WORKTREE_PORT_LOCK_HOME=$(new_lock_home)
-export SKILLSMITH_WORKTREE_PORT_FORCE_NO_LOCK_TOOL=1
+export SKILLSMITH_KERNEL_LOCK_TEST=1 SKILLSMITH_KERNEL_LOCK_FORCE_TOOL=none
 WARN_E7="$( acquire_worktree_port_lock "$ROOT_E" 2>&1 >/dev/null; printf ' rc=%s' "$?" )"
 RESULT_E7="$(run_race)"
-unset SKILLSMITH_WORKTREE_PORT_FORCE_NO_LOCK_TOOL
+clear_lock_mode
 P1_E7="$(printf '%s' "$RESULT_E7" | cut -d'|' -f1)"
 P2_E7="$(printf '%s' "$RESULT_E7" | cut -d'|' -f2)"
 # [[ ]], not `case` inside $(...) (bash 3.2 misparses the `)` there) and not
@@ -484,6 +520,79 @@ else
   echo "FAIL groupE7 (no lock tool): race did NOT collide -- was a lock taken anyway? (ports1='$P1_E7' ports2='$P2_E7')"
   fail=$((fail + 1))
 fi
+
+# --- E9 (SMI-7368 R2-2): a lock file replaced while held is reported as
+# lock-lost before the protected write; the control shows no warning while the
+# lock file is untouched. (The caller still proceeds: best-effort, residual R7.)
+SKILLSMITH_WORKTREE_PORT_LOCK_HOME=$(new_lock_home)
+E9_CTL="$( acquire_worktree_port_lock "$ROOT_E" >/dev/null 2>&1; worktree_port_lock_check_held 2>&1; echo "rc=$?" )"
+E9_LOST="$( acquire_worktree_port_lock "$ROOT_E" >/dev/null 2>&1
+  rm -f "$_WORKTREE_PORT_LOCK_FILE"; : > "$_WORKTREE_PORT_LOCK_FILE"
+  worktree_port_lock_check_held 2>&1; echo "rc=$?" )"
+assert_eq "groupE9 control: untouched lock file, no warning" "rc=0" "$E9_CTL"
+if [[ "$E9_LOST" == *"lock-lost"*"rc=1" ]]; then E9_OK=yes; else E9_OK="no: $E9_LOST"; fi
+assert_eq "groupE9: replaced lock file warns lock-lost and returns 1" "yes" "$E9_OK"
+
+# --- E10 (SMI-7368): _lib.sh copied alone, without scripts/lib/kernel-lock.sh
+# beside it (as several test fixtures do), still sources cleanly; the port lock
+# then warns and returns 1 (best-effort). Control: the real tree acquires.
+E10_DIR=$(mktemp -d)
+mkdir -p "$E10_DIR/scripts"
+cp "$SCRIPT_DIR/_lib.sh" "$E10_DIR/scripts/_lib.sh"
+E10_OUT="$( SKILLSMITH_WORKTREE_PORT_LOCK_HOME="$E10_DIR/home" bash -c '
+  . "$1/scripts/_lib.sh" || { echo "source-failed"; exit 0; }
+  acquire_worktree_port_lock /tmp/e10-repo 2>&1 >/dev/null; echo " rc=$?"' _ "$E10_DIR" 2>&1 )"
+E10_CTL="$( SKILLSMITH_WORKTREE_PORT_LOCK_HOME="$E10_DIR/home-ctl" bash -c '
+  . "$1/_lib.sh"; acquire_worktree_port_lock /tmp/e10-repo >/dev/null 2>&1; echo "rc=$?"' _ "$SCRIPT_DIR" 2>&1 )"
+rm -rf "$E10_DIR"
+if [[ "$E10_OUT" == *"kernel-lock.sh not found"*"rc=1" ]]; then E10_OK=yes; else E10_OK="no: $E10_OUT"; fi
+assert_eq "groupE10: _lib.sh without the helper sources, warns and returns 1" "yes" "$E10_OK"
+assert_eq "groupE10 control: the real tree acquires" "rc=0" "$E10_CTL"
+
+# --- E11/E12 (SMI-7368 gate F9): the two call sites of worktree_port_lock_check_held
+# (generate_docker_override, and the repair regen loop) really call it. E9 calls the
+# check directly, so deleting either call would leave E9 green. The seam replaces
+# the lock file right after the real acquire, so only a check made at the call
+# site can notice. Each case has a control with no replacement (no warning).
+eval "$(declare -f acquire_worktree_port_lock | sed '1s/^acquire_worktree_port_lock/_e11_real_acquire/')"
+E11_SWAP=""
+acquire_worktree_port_lock() {
+  _e11_real_acquire "$@"; local rc=$?
+  if [ -n "$E11_SWAP" ]; then rm -f "$_WORKTREE_PORT_LOCK_FILE"; : > "$_WORKTREE_PORT_LOCK_FILE"; fi
+  return $rc
+}
+ROOT_E11=$(new_fixture_repo)
+WT_E11=$(add_worktree "$ROOT_E11" "smi-7368-e11")
+SKILLSMITH_WORKTREE_PORT_LOCK_HOME=$(new_lock_home)
+E11_SWAP=""
+E11_CTL="$( generate_docker_override "$WT_E11" "smi-7368-e11" "$ROOT_E11" 2>&1; echo "rc=$?" )"
+# Remove the control's output, so the "override file exists" check below can
+# only be satisfied by the lock-lost run (PR 3408 confirmation round).
+rm -f "$WT_E11/docker-compose.override.yml"
+E11_SWAP=1
+E11_LOST="$( generate_docker_override "$WT_E11" "smi-7368-e11" "$ROOT_E11" 2>&1; echo "rc=$?" )"
+assert_not_contains "groupE11 control: no replacement, no lock-lost warning" "lock-lost" "$E11_CTL"
+assert_contains "groupE11: generate_docker_override warns lock-lost when the lock file was replaced" "lock-lost" "$E11_LOST"
+assert_contains "groupE11: ...and still writes (best-effort, R7)" "rc=0" "$E11_LOST"
+assert_eq "groupE11: ...the override file exists" "yes" "$([ -s "$WT_E11/docker-compose.override.yml" ] && echo yes || echo no)"
+
+if [[ "$(uname)" = "Darwin" ]]; then
+  ROOT_E12=$(new_fixture_repo)
+  WT_E12=$(add_worktree "$ROOT_E12" "smi-7368-e12")
+  : > "$WT_E12/docker-compose.yml"
+  SKILLSMITH_WORKTREE_PORT_LOCK_HOME=$(new_lock_home)
+  E11_SWAP=""
+  E12_CTL="$( repair_worktrees_compose_override "$ROOT_E12" 2>&1; echo "rc=$?" )"
+  rm -f "$WT_E12/docker-compose.override.yml"
+  E11_SWAP=1
+  E12_LOST="$( repair_worktrees_compose_override "$ROOT_E12" 2>&1; echo "rc=$?" )"
+  assert_eq "groupE12 control: the loop wrote an override (the call site is reached)" "yes" "$([ -s "$WT_E12/docker-compose.override.yml" ] && echo yes || echo no)"
+  assert_not_contains "groupE12 control: no replacement, no lock-lost warning" "lock-lost" "$E12_CTL"
+  assert_contains "groupE12: the repair loop warns lock-lost when the lock file was replaced" "lock-lost" "$E12_LOST"
+else
+  echo "SKIP groupE12 (the repair regen loop is macOS-only)"
+fi
+E11_SWAP=""
 
 # -----------------------------------------------------------------------
 # Summary

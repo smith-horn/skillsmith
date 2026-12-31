@@ -7,11 +7,11 @@
  *
  * Heal-path + lock tests run EVERYWHERE (incl. the CI container) via the
  * FORCE_NON_DOCKER seam (runHeal) so the core invariants are covered exactly
- * where CI runs vitest. The mkdir-lock suite additionally forces the mkdir path
- * (runMkdirLock / FORCE_MKDIR_LOCK) so the NON-evicting reclaim logic gets CI
- * coverage even on a flock-equipped host. A separate flock suite runs only where
- * flock exists. bash passes its resolved MAIN_REPO to the state CLI via --key,
- * so the test + script agree on the state key in every environment.
+ * where CI runs vitest. The lock is the shared kernel-lock helper
+ * (scripts/lib/kernel-lock.sh, SMI-7368): flock(1) on Linux, lockf on macOS, so
+ * the same cases cover whichever tool the host has. bash passes its resolved
+ * MAIN_REPO to the state CLI via --key, so the test + script agree on the
+ * state key in every environment.
  */
 
 import { describe, it, expect, afterEach } from 'vitest'
@@ -63,11 +63,7 @@ function resolveExpectedKey(): string {
 }
 const MAIN_REPO_KEY = resolveExpectedKey()
 
-/**
- * True when the `flock` command is available (Linux/CI). The dedicated flock
- * suite runs only here; the mkdir suite forces the mkdir path regardless.
- */
-const hasFlock = spawnSync('bash', ['-c', 'command -v flock'], { encoding: 'utf8' }).status === 0
+const KERNEL_LOCK_LIB = resolve(SCRIPT_DIR, 'lib', 'kernel-lock.sh')
 
 // ── Cleanup tracking ──────────────────────────────────────────────────────────
 
@@ -173,8 +169,7 @@ function runScript(
 
 /**
  * Heal-path runner: forces the script PAST the Docker no-op so the heal logic
- * executes inside the CI container (where /.dockerenv exists). On a flock host
- * (Linux/CI) this exercises the flock path; on macOS (no flock) the mkdir path.
+ * executes inside the CI container (where /.dockerenv exists).
  */
 function runHeal(
   home: string,
@@ -184,29 +179,12 @@ function runHeal(
   return runScript(home, { SKILLSMITH_AUTOHEAL_FORCE_NON_DOCKER: '1', ...extraEnv }, args)
 }
 
-/**
- * mkdir-lock runner: forces BOTH past the Docker guard AND the macOS mkdir-lock
- * path (even on a flock-equipped CI host), so the no-live-eviction reclaim logic
- * gets real CI coverage instead of host-only coverage.
- */
-function runMkdirLock(home: string, extraEnv: Record<string, string> = {}): RunResult {
-  return runScript(home, {
-    SKILLSMITH_AUTOHEAL_FORCE_NON_DOCKER: '1',
-    SKILLSMITH_AUTOHEAL_FORCE_MKDIR_LOCK: '1',
-    ...extraEnv,
-  })
-}
-
 function statePath(home: string): string {
   return join(home, '.skillsmith', 'retrieval-autoheal.state')
 }
 
-function lockDir(home: string): string {
-  return join(home, '.skillsmith', 'retrieval-autoheal.lock')
-}
-
-function pidFile(home: string): string {
-  return join(lockDir(home), 'pid')
+function flockPath(home: string): string {
+  return join(home, '.skillsmith', 'retrieval-autoheal.flock')
 }
 
 function readStateFile(home: string): Record<string, AutohealEntry> {
@@ -250,6 +228,13 @@ describe('static-source assertions', () => {
     // No ACTIVE sed command may use the GNU-only \x1b escape (a comment may
     // still mention it to explain why it's avoided).
     expect(src).not.toMatch(/sed[^\n]*\\x1b/)
+  })
+
+  it('takes the shared kernel lock; the mkdir/PID-file lock and its seam are gone (SMI-7368)', () => {
+    expect(src).toContain('kernel_lock_acquire 9 "$FLOCK_FILE"')
+    expect(src).not.toContain('FORCE_MKDIR_LOCK')
+    expect(src).not.toContain('LOCK_PID_FILE')
+    expect(src).not.toContain('T_MAX')
   })
 
   it('real probe uses better-sqlite3', () => {
@@ -350,15 +335,14 @@ describe('early-exit checks', () => {
 // ── Heal-path tests ───────────────────────────────────────────────────────────
 // Run EVERYWHERE (incl. the CI container) via the FORCE_NON_DOCKER seam, so the
 // core heal/cooldown/cap/detector logic is covered exactly where CI runs vitest.
-// On a flock host (Linux/CI) these exercise the flock lock path; on macOS the
-// mkdir path. The dedicated mkdir + flock lock suites below pin each path.
+// They take the kernel lock through whichever tool the host has (flock or lockf).
 
 describe('heal path', () => {
-  it('healthy: PROBE_CMD=true → log "skip: binding healthy"; no lock dir; no state', () => {
+  it('healthy: PROBE_CMD=true → log "skip: binding healthy"; no lock file; no state', () => {
     const home = makeHome()
     const { log } = runHeal(home, { SKILLSMITH_AUTOHEAL_PROBE_CMD: 'true' })
     expect(log).toContain('skip: binding healthy')
-    expect(existsSync(lockDir(home))).toBe(false)
+    expect(existsSync(flockPath(home))).toBe(false)
     expect(existsSync(statePath(home))).toBe(false)
   })
 
@@ -553,122 +537,208 @@ describe('heal path', () => {
   })
 })
 
-// ── mkdir lock path ─────────────────────────────────────────────────────────
-// Pinned to the macOS mkdir-lock path via FORCE_MKDIR_LOCK so the NON-evicting
-// reclaim logic gets real CI coverage (CI is Linux+flock; without the seam it
-// would take the flock path and never exercise mkdir reclaim).
+// ── kernel lock (SMI-7368) ────────────────────────────────────────────────────
+// The lock is scripts/lib/kernel-lock.sh on retrieval-autoheal.flock; a legacy
+// retrieval-autoheal.lock directory is ignored. SKILLSMITH_AUTOHEAL_LOCK_EVLOG
+// (test-gated) logs "acquire <pid>" / "release <pid>" so overlap is observable.
 
-describe('mkdir lock path', () => {
-  it('lock no-eviction: live pid holder → log "defer: lock held by live pid"; REPAIR not run', () => {
+const NO_TOOL = {
+  SKILLSMITH_KERNEL_LOCK_TEST: '1',
+  SKILLSMITH_KERNEL_LOCK_FORCE_TOOL: 'none',
+}
+
+function evlogLines(file: string): string[] {
+  try {
+    return readFileSync(file, 'utf8').split('\n').filter(Boolean)
+  } catch {
+    return []
+  }
+}
+
+/** Starts the script detached (own process group) so a test can SIGKILL the whole heal tree. */
+function spawnHeal(home: string, extraEnv: Record<string, string>) {
+  const child = spawn('bash', [SCRIPT], {
+    env: baseEnv(home, { SKILLSMITH_AUTOHEAL_FORCE_NON_DOCKER: '1', ...extraEnv }),
+    stdio: 'ignore',
+    detached: true,
+  })
+  bgProcs.push(child)
+  const done = new Promise<number>((res) => child.on('exit', (code) => res(code ?? -1)))
+  return { child, done }
+}
+
+async function waitFor(pred: () => boolean, ms = 8000): Promise<boolean> {
+  const end = Date.now() + ms
+  while (!pred() && Date.now() < end) await new Promise((r) => setTimeout(r, 40))
+  return pred()
+}
+
+describe('kernel lock', () => {
+  it('A1: two heals started together never hold the lock at once', async () => {
     const home = makeHome()
-    const ranFile = join(home, 'RAN')
+    const fixed = join(home, 'binding-fixed')
+    const ev = join(home, 'lock.evlog')
+    const runs = join(home, 'repair-runs')
+    const env = {
+      SKILLSMITH_AUTOHEAL_PROBE_CMD: `test -f ${fixed}`,
+      SKILLSMITH_AUTOHEAL_REPAIR_CMD: `echo run >> ${runs}; sleep 0.6; touch ${fixed}`,
+      SKILLSMITH_AUTOHEAL_LOCK_EVLOG: ev,
+    }
+    const a = spawnHeal(home, env)
+    const b = spawnHeal(home, env)
+    await Promise.all([a.done, b.done])
+    const lines = evlogLines(ev).map((l) => l.split(' ')[0])
+    // Control: both heals took the lock (a log with fewer than two acquires proves nothing).
+    expect(lines.filter((l) => l === 'acquire')).toHaveLength(2)
+    // The property: acquire/release strictly alternate, so the holds never overlap.
+    expect(lines).toEqual(['acquire', 'release', 'acquire', 'release'])
+    // Secondary: only the first heal rebuilt; the second double-checked a healed tree.
+    expect(evlogLines(runs)).toHaveLength(1)
+  }, 20_000)
 
-    // Create the lock dir and write a live pid (use our own process as the "holder")
-    mkdirSync(lockDir(home), { recursive: true })
-    const startEpoch = Math.floor(Date.now() / 1000)
-    writeFileSync(pidFile(home), `${process.pid} ${startEpoch}\n`, 'utf8')
+  it('A2: a SIGKILLed heal frees the lock and the next heal runs', async () => {
+    const home = makeHome()
+    const fixed = join(home, 'binding-fixed')
+    const ev = join(home, 'lock.evlog')
+    const first = spawnHeal(home, {
+      SKILLSMITH_AUTOHEAL_PROBE_CMD: `test -f ${fixed}`,
+      SKILLSMITH_AUTOHEAL_REPAIR_CMD: 'sleep 30',
+      SKILLSMITH_AUTOHEAL_LOCK_EVLOG: ev,
+    })
+    expect(await waitFor(() => evlogLines(ev).length >= 1)).toBe(true)
+    process.kill(-(first.child.pid as number), 'SIGKILL')
+    await first.done
+    const { log } = runHeal(home, {
+      SKILLSMITH_AUTOHEAL_PROBE_CMD: `test -f ${fixed}`,
+      SKILLSMITH_AUTOHEAL_REPAIR_CMD: `touch ${fixed}`,
+    })
+    expect(log).toContain('heal: success')
+    expect(existsSync(fixed)).toBe(true)
+  }, 20_000)
 
-    const { log } = runMkdirLock(home, {
+  it('A3: with no kernel lock tool it logs the defer reason and runs no rebuild', () => {
+    const home = makeHome()
+    const ran = join(home, 'RAN')
+    const { log, status } = runHeal(home, {
+      ...NO_TOOL,
       SKILLSMITH_AUTOHEAL_PROBE_CMD: 'false',
-      SKILLSMITH_AUTOHEAL_REPAIR_CMD: `touch ${ranFile}`,
+      SKILLSMITH_AUTOHEAL_REPAIR_CMD: `touch ${ran}`,
     })
-    expect(log).toContain('defer: lock held by live pid')
-    expect(existsSync(ranFile)).toBe(false)
-    // Cleanup lock dir (test left it, not the script)
-    rmSync(lockDir(home), { recursive: true, force: true })
+    expect(status).toBe(0)
+    expect(log).toContain('defer: no kernel lock tool (flock or lockf fd form)')
+    expect(existsSync(ran)).toBe(false)
   })
 
-  it('lock reclaim dead holder: dead pid in pid file → reclaim → heal succeeds', () => {
-    const home = makeHome()
-    const fixedFile = join(home, 'fixed')
-
-    // Spawn a short-lived process, wait for it to exit, then use its (now-dead) PID
-    const deadProc = spawnSync('true', [], { encoding: 'utf8' })
-    const deadPid = deadProc.pid ?? 99999999
-
-    mkdirSync(lockDir(home), { recursive: true })
-    const oldEpoch = Math.floor(Date.now() / 1000) - 5
-    writeFileSync(pidFile(home), `${deadPid} ${oldEpoch}\n`, 'utf8')
-
-    const { log } = runMkdirLock(home, {
-      SKILLSMITH_AUTOHEAL_PROBE_CMD: `test -f ${fixedFile}`,
-      SKILLSMITH_AUTOHEAL_REPAIR_CMD: `touch ${fixedFile}`,
-    })
-    expect(log).toContain('reclaiming')
-    expect(log).toContain('heal: success')
-    expect(existsSync(fixedFile)).toBe(true)
+  describe.each([
+    ['a live pid', () => `${process.pid} ${Math.floor(Date.now() / 1000)}\n`],
+    [
+      'a dead pid',
+      () => `${spawnSync('true').pid ?? 99999999} ${Math.floor(Date.now() / 1000) - 5}\n`,
+    ],
+    ['no pid file (ownerless)', () => null],
+  ])('A4: a legacy retrieval-autoheal.lock directory with %s', (_name, pidContent) => {
+    it('is left untouched and does not block', () => {
+      const home = makeHome()
+      const fixed = join(home, 'fixed')
+      const legacy = join(home, '.skillsmith', 'retrieval-autoheal.lock')
+      mkdirSync(legacy, { recursive: true })
+      const content = pidContent()
+      if (content !== null) writeFileSync(join(legacy, 'pid'), content, 'utf8')
+      const snapshot = () => readdirSync(legacy).sort().join(',') + '|' + (content ?? '')
+      const before = snapshot()
+      // SKILLSMITH_AUTOHEAL_FORCE_MKDIR_LOCK is inert in the kernel-lock code. It
+      // is set only so the pre-SMI-7368 script, which honoured it, takes its mkdir
+      // path even on a flock host and shows what this case guards against.
+      const { log } = runHeal(home, {
+        SKILLSMITH_AUTOHEAL_FORCE_MKDIR_LOCK: '1',
+        SKILLSMITH_AUTOHEAL_PROBE_CMD: `test -f ${fixed}`,
+        SKILLSMITH_AUTOHEAL_REPAIR_CMD: `touch ${fixed}`,
+      })
+      expect(log).toContain('heal: success')
+      expect(existsSync(legacy)).toBe(true)
+      expect(snapshot()).toBe(before)
+    }, 12_000)
   })
 
-  it('lock T_max backstop: live pid but epoch > T_MAX → reclaim → heal succeeds', () => {
+  it('A5: a lock file replaced while held is lock-lost: no rebuild, no state write', () => {
     const home = makeHome()
-    const fixedFile = join(home, 'fixed2')
-
-    // Use our own PID (alive) but write a start epoch well past T_MAX (1800s) so
-    // the staleness backstop fires (3600s > T_MAX). A truly slow-but-live rebuild
-    // under T_MAX is intentionally NOT evicted (audit M1).
-    mkdirSync(lockDir(home), { recursive: true })
-    const staleEpoch = Math.floor(Date.now() / 1000) - 3600
-    writeFileSync(pidFile(home), `${process.pid} ${staleEpoch}\n`, 'utf8')
-
-    const { log } = runMkdirLock(home, {
-      SKILLSMITH_AUTOHEAL_PROBE_CMD: `test -f ${fixedFile}`,
-      SKILLSMITH_AUTOHEAL_REPAIR_CMD: `touch ${fixedFile}`,
+    const ran = join(home, 'RAN')
+    const marker = join(home, 'probe-called')
+    // Probe 1 (pre-lock) reports broken. Probe 2 (the double-check under the
+    // lock) swaps the lock file for a new one, then reports broken again.
+    const probe =
+      `if [ ! -e ${marker} ]; then : > ${marker}; exit 1; fi; ` +
+      `rm -f ${flockPath(home)}; : > ${flockPath(home)}; exit 1`
+    const { log } = runHeal(home, {
+      SKILLSMITH_AUTOHEAL_PROBE_CMD: probe,
+      SKILLSMITH_AUTOHEAL_REPAIR_CMD: `touch ${ran}`,
     })
-    expect(log).toContain('reclaiming')
-    expect(log).toContain('heal: success')
-    expect(existsSync(fixedFile)).toBe(true)
-    // Cleanup lock (reclaim should have done it; be safe)
-    rmSync(lockDir(home), { recursive: true, force: true })
+    expect(log).toContain('defer: lock-lost')
+    expect(existsSync(ran)).toBe(false)
+    expect(existsSync(statePath(home))).toBe(false)
   })
 
-  it('TOCTOU grace: lock dir exists but no pid file → reclaim after grace → heal succeeds', () => {
+  it('A5b: a lock file replaced during the rebuild is lock-lost: no success, no state write', () => {
     const home = makeHome()
-    const fixedFile = join(home, 'fixed3')
-
-    // Create the lock DIR but NOT the pid file — simulates a crash between mkdir and write
-    mkdirSync(lockDir(home), { recursive: true })
-
-    const { log } = runMkdirLock(home, {
-      SKILLSMITH_AUTOHEAL_PROBE_CMD: `test -f ${fixedFile}`,
-      SKILLSMITH_AUTOHEAL_REPAIR_CMD: `touch ${fixedFile}`,
+    const fixed = join(home, 'binding-fixed')
+    // The probe stays broken until the repair has run. The repair replaces the
+    // lock file, then fixes the binding, so only the check after the rebuild
+    // (not the one before it) can stop the state write.
+    const { log } = runHeal(home, {
+      SKILLSMITH_AUTOHEAL_PROBE_CMD: `test -f ${fixed}`,
+      SKILLSMITH_AUTOHEAL_REPAIR_CMD: `rm -f ${flockPath(home)}; : > ${flockPath(home)}; touch ${fixed}`,
     })
-    // Script waits T_GRACE_MS (2000ms) then reclaims
-    expect(log).toMatch(/reclaiming|heal: success/)
-  }, 8_000) // 2s grace + buffer
-})
+    expect(existsSync(fixed)).toBe(true) // control: the repair ran to completion
+    expect(log).toContain('heal: binding broken')
+    expect(log).toContain('defer: lock-lost')
+    expect(log).not.toContain('heal: success')
+    expect(existsSync(statePath(home))).toBe(false)
+  })
 
-// ── flock lock path ───────────────────────────────────────────────────────────
-// Runs only where flock exists (Linux/CI). Verifies the flock holder is deferred
-// (never evicted) — flock auto-releases on holder exit, so there is no reclaim.
-
-describe.skipIf(!hasFlock)('flock lock path', () => {
-  it('flock held by another → log "defer: flock held"; REPAIR not run', async () => {
+  it('A5c: a lock file replaced before the double-check records nothing', () => {
     const home = makeHome()
-    const ranFile = join(home, 'RAN')
-    const flockFile = join(home, '.skillsmith', 'retrieval-autoheal.flock')
-    const heldMarker = join(home, '.skillsmith', 'HELD')
+    const marker = join(home, 'probe-called')
+    const calls = join(home, 'probe-calls')
+    // Probe 1 (pre-lock) reports broken. Probe 2 (the double-check) swaps the
+    // lock file and reports healthy, which would record ok without the check.
+    const probe =
+      `echo call >> ${calls}; ` +
+      `if [ ! -e ${marker} ]; then : > ${marker}; exit 1; fi; ` +
+      `rm -f ${flockPath(home)}; : > ${flockPath(home)}; exit 0`
+    const rebuilt = join(home, 'REBUILT')
+    const { log } = runHeal(home, {
+      SKILLSMITH_AUTOHEAL_PROBE_CMD: probe,
+      SKILLSMITH_AUTOHEAL_REPAIR_CMD: `touch ${rebuilt}`,
+    })
+    // control: the probe ran twice and no rebuild ran, so the second probe was
+    // the double-check (a skipped double-check also probes twice, after a rebuild)
+    expect(readFileSync(calls, 'utf8').split('\n').filter(Boolean)).toHaveLength(2)
+    expect(existsSync(rebuilt)).toBe(false)
+    expect(log).toContain('defer: lock-lost')
+    expect(log).not.toContain('double-check')
+    expect(existsSync(statePath(home))).toBe(false)
+  })
+
+  it('busy: a live holder makes the heal defer without a rebuild', async () => {
+    const home = makeHome()
+    const ran = join(home, 'RAN')
+    const held = join(home, '.skillsmith', 'HELD')
     mkdirSync(join(home, '.skillsmith'), { recursive: true })
-
-    // Background holder: grab the flock, signal readiness, hold for 30s.
     const holder = spawn(
       'bash',
-      ['-c', `exec 9>"${flockFile}"; flock 9; touch "${heldMarker}"; sleep 30`],
+      [
+        '-c',
+        `. "${KERNEL_LOCK_LIB}"; kernel_lock_acquire 9 "${flockPath(home)}" 5 || exit 9; : > "${held}"; while :; do sleep 0.2 9>&-; done`,
+      ],
       { stdio: 'ignore' }
     )
     bgProcs.push(holder)
-
-    // Wait until the holder has actually acquired the flock.
-    const deadline = Date.now() + 5000
-    while (!existsSync(heldMarker) && Date.now() < deadline) {
-      await new Promise((r) => setTimeout(r, 50))
-    }
-    expect(existsSync(heldMarker)).toBe(true)
-
+    expect(await waitFor(() => existsSync(held))).toBe(true)
     const { log } = runHeal(home, {
       SKILLSMITH_AUTOHEAL_PROBE_CMD: 'false',
-      SKILLSMITH_AUTOHEAL_REPAIR_CMD: `touch ${ranFile}`,
+      SKILLSMITH_AUTOHEAL_REPAIR_CMD: `touch ${ran}`,
     })
-    expect(log).toContain('defer: flock held')
-    expect(existsSync(ranFile)).toBe(false)
-  }, 15_000)
+    expect(log).toContain('defer: kernel lock held by another heal')
+    expect(existsSync(ran)).toBe(false)
+  }, 20_000)
 })
