@@ -46,6 +46,7 @@ describe('POST /api/account/purge-inventory: org credentials (SMI-7372)', () => 
     ['Bearer org key', { Authorization: `Bearer ${ORG}` }],
     ['lower-case scheme', { Authorization: `bearer ${ORG}` }],
     ['X-API-Key', { 'X-API-Key': ORG, Authorization: 'Bearer eyJ.a.b' }],
+    ['org key glued to a word', { Authorization: `Bearer x${ORG}` }],
   ])('refuses %s with 401 and never forwards it', async (_name, headers) => {
     const res = await post(headers)
     expect(res.status).toBe(401)

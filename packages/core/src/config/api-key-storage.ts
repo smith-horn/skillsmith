@@ -4,7 +4,7 @@
  * under the 500-line limit; config/index.ts re-exports everything public here.
  */
 
-import { assertNotOrgCredential } from '../security/org-credential.js'
+import { assertNotOrgCredential, isOrgCredential } from '../security/org-credential.js'
 // A cycle with config/index.ts (which re-exports this module), safe because both sides use
 // the other only at call time, never at module top level; token-credentials.ts does the same.
 import { isValidApiKeyFormat, loadConfig, saveConfig } from './index.js'
@@ -134,6 +134,14 @@ export async function clearApiKey(): Promise<{
 }
 
 /**
+ * SMI-7372 PR 1b: a stored value counts as a personal key only when it has the personal-key
+ * format and is not an org credential, matching what getApiKey() would actually use.
+ */
+function isUsablePersonalKey(key: string): boolean {
+  return isValidApiKeyFormat(key) && !isOrgCredential(key)
+}
+
+/**
  * Get current authentication status.
  *
  * Checks in precedence order:
@@ -150,7 +158,7 @@ export async function getAuthStatus(): Promise<{
 }> {
   // 1. Environment variable (highest precedence)
   const envKey = process.env.SKILLSMITH_API_KEY
-  if (envKey && isValidApiKeyFormat(envKey)) {
+  if (envKey && isUsablePersonalKey(envKey)) {
     return {
       authenticated: true,
       keyPrefix: envKey.substring(0, 12),
@@ -163,7 +171,7 @@ export async function getAuthStatus(): Promise<{
   if (keytar) {
     try {
       const keyrKey = await keytar.getPassword(KEYTAR_SERVICE, KEYTAR_ACCOUNT)
-      if (keyrKey && isValidApiKeyFormat(keyrKey)) {
+      if (keyrKey && isUsablePersonalKey(keyrKey)) {
         return {
           authenticated: true,
           keyPrefix: keyrKey.substring(0, 12),
@@ -177,7 +185,7 @@ export async function getAuthStatus(): Promise<{
 
   // 3. Config file
   const config = loadConfig()
-  if (config.apiKey && isValidApiKeyFormat(config.apiKey)) {
+  if (config.apiKey && isUsablePersonalKey(config.apiKey)) {
     return {
       authenticated: true,
       keyPrefix: config.apiKey.substring(0, 12),

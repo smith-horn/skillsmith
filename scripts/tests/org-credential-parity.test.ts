@@ -107,6 +107,8 @@ const H: Array<[string, unknown, boolean]> = [
     true,
   ],
   ['live key then comma then org', LIVE43 + ',' + ORG, true],
+  ['org then comma then live key', ORG + ',' + LIVE43, true],
+  ['Bearer org, then Bearer live key', 'Bearer ' + ORG + ', Bearer ' + LIVE43, true],
   ['live key then comma then org, Bearer', 'Bearer ' + LIVE43 + ',' + ORG, true],
   ['Bearer LIVE x ORG, not 43 chars', 'Bearer ' + LIVE43 + 'x' + ORG, true],
   ['null', null, false],
@@ -172,6 +174,14 @@ const R: Array<[string, string, string]> = [
   ['risk_org_chart', 'acme/risk_org_chart', 'acme/risk_org_chart'],
   ['capitalised word', 'acme/Disk_Org_Cleanup_Utility_Tool', 'acme/Disk_Org_Cleanup_Utility_Tool'],
   ['glued short live', 'foosk_live_short', 'foosk_live_short'],
+  [
+    'glued live, 15-char tail',
+    'x' + 'sk_live_' + 'a'.repeat(15),
+    'x' + 'sk_live_' + 'a'.repeat(15),
+  ],
+  ['glued live, 16-char tail', 'x' + 'sk_live_' + 'a'.repeat(16), 'xsk_live_[REDACTED]'],
+  ['glued org, 15-char tail', 'x' + 'sk_org_' + 'a'.repeat(15), 'x' + 'sk_org_' + 'a'.repeat(15)],
+  ['glued org, 16-char tail', 'x' + 'sk_org_' + 'a'.repeat(16), 'xsk_org_[REDACTED]'],
   ['upper-case SK_LIVE_', 'v=SK_LIVE_' + 'a'.repeat(43), 'v=SK_LIVE_' + 'a'.repeat(43)],
   [
     'glued both sides (accepted residual)',

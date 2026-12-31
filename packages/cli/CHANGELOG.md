@@ -4,6 +4,12 @@ All notable changes to `@skillsmith/cli` are documented here.
 
 ## [Unreleased]
 
+- **Security**: SMI-7372 -- `skillsmith login --paste-legacy` refuses an organization credential
+  (`sk_org_...`) with its own message and exits 1 without storing it. An organization
+  credential in `SKILLSMITH_API_KEY` or `SKILLSMITH_LICENSE_KEY` is treated as absent: it is
+  never validated or sent, and tier checks fall back to the next source. The invalid-format
+  message now reads `expected a key beginning "sk_live"`.
+
 ## v0.8.17
 
 - **Fixed**: SMI-7271 -- (#3290 retro) the read-only notice and the write refusal on the WASM

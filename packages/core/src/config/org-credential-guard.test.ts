@@ -19,7 +19,7 @@ const keytarMod = await vi.importMock<{
 }>('@isaacs/keytar')
 const keytar = keytarMod.default
 
-import { getApiKey, saveConfig, storeApiKey } from './index.js'
+import { getApiKey, getAuthStatus, saveConfig, storeApiKey } from './index.js'
 import { OrgCredentialNotAcceptedError } from '../security/org-credential.js'
 
 const ORG = 'sk_org_' + 'Ab3_-xY9' + 'q'.repeat(35)
@@ -102,6 +102,22 @@ describe('saveConfig', () => {
   it('writes a personal key (positive control)', () => {
     saveConfig({ apiKey: LIVE })
     expect(JSON.parse(readFileSync(configPath(), 'utf8')).apiKey).toBe(LIVE)
+  })
+})
+
+describe('getAuthStatus', () => {
+  it('agrees with getApiKey: a live-format value carrying an org key is not authenticated', async () => {
+    // Passes isValidApiKeyFormat (sk_live_ + 93 base64url chars) yet contains an org key.
+    writeConfig({ apiKey: LIVE + ORG })
+    expect(getApiKey()).toBeUndefined()
+    expect((await getAuthStatus()).authenticated).toBe(false)
+  })
+
+  it('reports a personal key in the config file as authenticated (control)', async () => {
+    writeConfig({ apiKey: LIVE })
+    const status = await getAuthStatus()
+    expect(status.authenticated).toBe(true)
+    expect(status.source).toBe('config')
   })
 })
 

@@ -4,6 +4,18 @@ All notable changes to `@skillsmith/core` are documented here.
 
 ## [Unreleased]
 
+- **Security**: SMI-7372 -- an organization credential (`sk_org_...`) never fills a personal
+  credential slot. On read, `getApiKey`, `loadCredentials` and the API client treat one as
+  absent and fall through to the next source, warning once per source on stderr (the warning
+  names the slot, never the value). On write, `saveConfig`, `storeApiKey`, `storeCredentials`
+  and `setJwtToken` throw `OrgCredentialNotAcceptedError` (`code: 'org_credential_not_accepted'`)
+  before anything is stored; `refreshAccessToken` never sends one. New exports:
+  `OrgCredentialNotAcceptedError`, `isOrgCredential`, `assertNotOrgCredential` and
+  `personalCredentialOrUndefined`. Log redaction now covers `sk_org_` keys, and `sk_live_` keys
+  glued to a word (the old rule's leading word boundary let those through). A standalone
+  `sk_live_` value is now redacted at any length, and a long lowercase identifier containing
+  either prefix is partly redacted.
+
 - **Added**: SMI-7337 -- `SearchResponse` (exported as `MCPSearchResponse`) gains optional
   `source` and `errorClass` fields, typed by the new `MCPSearchSource` and
   `MCPSearchApiErrorClass` exports, so a search response can say whether the registry answered
