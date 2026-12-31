@@ -228,15 +228,16 @@
       "removeWhen": "Every consumer declared range excludes the advisory ranges, so a scratch delete followed by npm audit --json reports nothing for tmp."
     },
     "hono": {
-      "pin": "^4.13.23",
-      "reason": "Floor for a long series of hono advisories (JSX, serve-static, cookie, IP); the most bumped override. GHSA-4m76-xfj5-7975 (<4.13.16) and four sibling advisories; pinned at Dependabot's 4.13.23 (SMI-7315).",
+      "pin": "^4.13.28",
+      "reason": "Floor for a long series of hono advisories (JSX, serve-static, cookie, IP); the most bumped override. GHSA-4m76-xfj5-7975 (<4.13.16) and four sibling advisories; pinned at Dependabot's 4.13.23 (SMI-7315). Raised to ^4.13.28 (SMI-7379): GHSA-fchq-xxfc-3c5m (<4.13.26) is fixed in 4.13.26, and the old floor admitted 4.13.23.",
       "advisories": [
         "GHSA-gq3j-xvxp-8hrf",
         "GHSA-v8w9-8mx6-g223",
         "GHSA-gqvv-2mrq-wpjv",
         "GHSA-hxh3-vqpv-xpqv",
         "GHSA-5r4p-p66f-jhc7",
-        "GHSA-4m76-xfj5-7975"
+        "GHSA-4m76-xfj5-7975",
+        "GHSA-fchq-xxfc-3c5m"
       ],
       "introducedBy": [
         "f1a17fd2e",
@@ -246,7 +247,8 @@
         "SMI-5788",
         "SMI-6478",
         "SMI-7152",
-        "SMI-7315"
+        "SMI-7315",
+        "SMI-7379"
       ],
       "crossesMajor": null,
       "removeWhen": "Every consumer declared range excludes the advisory ranges, so a scratch delete followed by npm audit --json reports nothing for hono."
@@ -339,12 +341,12 @@
       "removeWhen": "The hoist no longer collides: that plugin is gone or declares ^5, or the website copy is nested; test with a scratch delete and npm ls web-vitals showing one version."
     },
     "@grpc/grpc-js": {
-      "pin": "^1.14.5",
-      "reason": "Floor for grpc-js advisories.",
-      "advisories": ["GHSA-5375-pq7m-f5r2", "GHSA-99f4-grh7-6pcq"],
-      "introducedBy": ["SMI-5249", "SMI-6883"],
+      "pin": "^1.14.7",
+      "reason": "Floor for grpc-js advisories. Raised to ^1.14.7 (SMI-7379): GHSA-f596-whhp-79r4 (>=1.14.0 <=1.14.5) is fixed in 1.14.6, and the old floor admitted 1.14.5. npm update alone left the lockfile at 1.14.5, so the entry was moved by hand to 1.14.7 (same dependency ranges).",
+      "advisories": ["GHSA-5375-pq7m-f5r2", "GHSA-99f4-grh7-6pcq", "GHSA-f596-whhp-79r4"],
+      "introducedBy": ["SMI-5249", "SMI-6883", "SMI-7379"],
       "crossesMajor": null,
-      "removeWhen": "It is a floor: remove when a scratch delete and fresh resolve still yields 1.14.5 or higher."
+      "removeWhen": "It is a floor: remove when a scratch delete and fresh resolve still yields 1.14.7 or higher."
     },
     "ws": {
       "pin": "^8.21.0",
