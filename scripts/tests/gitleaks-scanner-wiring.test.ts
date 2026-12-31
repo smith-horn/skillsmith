@@ -103,13 +103,19 @@ describe('D8: --redact on every gitleaks invocation', () => {
       total += lines.length
       expect(lines.length, f).toBeGreaterThan(0)
       for (const l of lines)
-        expect({ f, redact: /--redact\b/.test(l) || /--redact\b/.test(joined(f, l)) }).toEqual({
+        expect({
+          f,
+          redact:
+            /--redact\b/.test(stripComment(l)) || /--redact\b/.test(stripComment(joined(f, l))),
+        }).toEqual({
           f,
           redact: true,
         })
     }
     expect(total).toBe(7)
   })
+  // A trailing shell or YAML comment can't carry the flag: `--verbose # --redact` passes it 0 times.
+  const stripComment = (l: string): string => l.replace(/\s#.*$/, '')
   function joined(f: string, line: string): string {
     // The mirror gate continues the command on the next line with a trailing backslash.
     const all = read(f).split('\n')
@@ -132,6 +138,15 @@ describe('D3: canary wiring between vercel build and vercel deploy', () => {
     for (let k = 0; k < 2; k += 1) {
       expect(builds[k]).toBeLessThan(scans[k])
       expect(scans[k]).toBeLessThan(deploys[k])
+      // The step must be able to fail the job: no continue-on-error, no if:, no swallowed status.
+      let start = scans[k]
+      while (start > 0 && !/^\s*- name:/.test(lines[start])) start -= 1
+      let end = scans[k] + 1
+      while (end < lines.length && !/^\s*- name:/.test(lines[end])) end += 1
+      const step = lines.slice(start, end).join('\n')
+      expect(step).toContain('Scan static output')
+      expect(step).not.toMatch(/continue-on-error|^\s*if:/m)
+      expect(lines[scans[k]]).not.toMatch(/\|\||&&|;/)
     }
   })
   it('preview workflow: scan sits inside the run block between build and deploy; paths filter updated', () => {
@@ -143,6 +158,9 @@ describe('D3: canary wiring between vercel build and vercel deploy', () => {
     expect(b).toBeGreaterThan(-1)
     expect(b).toBeLessThan(s)
     expect(s).toBeLessThan(d)
+    // Inside a `set -e` block, a failing scan stops before deploy, unless its status is swallowed.
+    expect(lines.slice(0, s).some((l) => /^\s*set -e/.test(l))).toBe(true)
+    expect(lines[s]).not.toMatch(/\|\||&&|;/)
     expect(text).toContain("- 'scripts/check-website-ssr-key-leak.mjs'")
     expect(text).toContain("- '.github/workflows/website-preview-pr.yml'")
     // The staging push filter is left alone (a canary-only change must not deploy staging).
