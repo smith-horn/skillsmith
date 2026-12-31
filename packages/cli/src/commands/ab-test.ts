@@ -7,6 +7,7 @@
 
 import { Command } from 'commander'
 import chalk from 'chalk'
+import { personalCredentialOrUndefined } from '@skillsmith/core'
 import { withTelemetry } from '@skillsmith/core/telemetry'
 import { tryLoadEnterpriseValidator } from '../utils/license-validation.js'
 import { sanitizeError } from '../utils/sanitize.js'
@@ -43,7 +44,11 @@ async function checkAbTestingAccess(): Promise<AbTestAccessResult> {
     return { allowed: false, tier: 'community' }
   }
 
-  const licenseKey = process.env['SKILLSMITH_LICENSE_KEY']
+  // SMI-7372: an org credential is treated as no license key and never reaches the validator.
+  const licenseKey = personalCredentialOrUndefined(
+    process.env['SKILLSMITH_LICENSE_KEY'],
+    'SKILLSMITH_LICENSE_KEY'
+  )
   if (!licenseKey) {
     return { allowed: false, tier: 'community' }
   }

@@ -30,6 +30,18 @@ describe('getWebsiteSsrApiKey', () => {
     expect(getWebsiteSsrApiKey()).toBe('anon-key-fallback-value')
   })
 
+  it('falls back to the anon key when the dedicated secret is an org credential (SMI-7372)', () => {
+    vi.stubEnv('SKILLSMITH_WEBSITE_SSR_API_KEY', 'sk_org_' + 'Ab3_-xY9' + 'q'.repeat(35))
+    vi.stubEnv('PUBLIC_SUPABASE_ANON_KEY', 'anon-key-fallback-value')
+    expect(getWebsiteSsrApiKey()).toBe('anon-key-fallback-value')
+  })
+
+  it('falls back to the anon key for an org credential glued to a word (SMI-7372)', () => {
+    vi.stubEnv('SKILLSMITH_WEBSITE_SSR_API_KEY', 'x' + 'sk_org_' + 'Ab3_-xY9' + 'q'.repeat(35))
+    vi.stubEnv('PUBLIC_SUPABASE_ANON_KEY', 'anon-key-fallback-value')
+    expect(getWebsiteSsrApiKey()).toBe('anon-key-fallback-value')
+  })
+
   it('returns the dedicated key when configured, not the anon key', () => {
     vi.stubEnv('SKILLSMITH_WEBSITE_SSR_API_KEY', 'sk_live_test_dedicated_key')
     vi.stubEnv('PUBLIC_SUPABASE_ANON_KEY', 'anon-key-fallback-value')

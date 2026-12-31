@@ -30,6 +30,7 @@ import {
   SkillDependencyRepository,
   BackgroundSyncService,
   getApiKey,
+  personalCredentialOrUndefined,
   loadCredentials,
   tryRefreshToken,
   resolveFreshAccessToken,
@@ -196,7 +197,8 @@ export async function createToolContextAsync(
   const skillDependencyRepository = new SkillDependencyRepository(db)
 
   // SMI-1851: Use shared config module (handles env var > config file precedence)
-  const apiKey = options.apiKey || getApiKey()
+  // SMI-7372: an org credential in options.apiKey counts as absent, so the chain falls through.
+  const apiKey = personalCredentialOrUndefined(options.apiKey, 'the apiKey option') || getApiKey()
 
   // SMI-4402: If no legacy API key, try JWT from ~/.skillsmith/config.json.
   // Refresh if expired; log a hint if neither credential is present.

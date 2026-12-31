@@ -8,6 +8,7 @@
 
 import type { LicensePayload, LicenseStatus, EnterpriseLicenseValidator } from './license-types.js'
 import { TIER_FEATURES } from './license-types.js'
+import { personalCredentialOrUndefined } from '@skillsmith/core'
 
 // Cache for the enterprise validator to avoid repeated dynamic imports
 let enterpriseValidatorCache: EnterpriseLicenseValidator | null | undefined = undefined
@@ -107,7 +108,11 @@ export function isExpired(expiresAt: Date): boolean {
  * @returns Promise resolving to license status
  */
 export async function getLicenseStatusLegacy(): Promise<LicenseStatus> {
-  const licenseKey = process.env['SKILLSMITH_LICENSE_KEY']
+  // SMI-7372: an org credential in the license-key slot is treated as no license key.
+  const licenseKey = personalCredentialOrUndefined(
+    process.env['SKILLSMITH_LICENSE_KEY'],
+    'SKILLSMITH_LICENSE_KEY'
+  )
 
   // No license key = community tier (free, not an error)
   if (!licenseKey) {
@@ -165,7 +170,11 @@ export async function getLicenseStatusLegacy(): Promise<LicenseStatus> {
  * @returns Promise resolving to license status
  */
 export async function getLicenseStatus(): Promise<LicenseStatus> {
-  const licenseKey = process.env['SKILLSMITH_LICENSE_KEY']
+  // SMI-7372: an org credential in the license-key slot is treated as no license key.
+  const licenseKey = personalCredentialOrUndefined(
+    process.env['SKILLSMITH_LICENSE_KEY'],
+    'SKILLSMITH_LICENSE_KEY'
+  )
 
   // No license key = community tier (free, not an error)
   if (!licenseKey) {

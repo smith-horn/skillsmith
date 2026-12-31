@@ -34,7 +34,11 @@ vi.mock('../supabase-client.js', () => ({
 const { resolveFreshAccessTokenMock } = vi.hoisted(() => ({
   resolveFreshAccessTokenMock: vi.fn(),
 }))
-vi.mock('@skillsmith/core', () => ({
+// SMI-7372: keep the REAL org-credential guard so these suites exercise it; every other export stays mocked.
+vi.mock('@skillsmith/core', async (importOriginal) => ({
+  personalCredentialOrUndefined: (await importOriginal<typeof import('@skillsmith/core')>())
+    .personalCredentialOrUndefined,
+  isOrgCredential: (await importOriginal<typeof import('@skillsmith/core')>()).isOrgCredential,
   resolveFreshAccessToken: resolveFreshAccessTokenMock,
 }))
 
@@ -216,5 +220,61 @@ describe('resolveUserAccessToken (SMI-5905 delegation)', () => {
     const result = await resolveUserAccessToken()
 
     expect(result).toBeNull()
+  })
+})
+
+// SMI-7372 fixtures: built from parts so no complete credential literal sits in source.
+const ORG_KEY = 'sk_org_' + 'Ab3_-xY9' + 'q'.repeat(35)
+const LIVE_KEY = 'sk_live_' + 'A'.repeat(43)
+
+describe('readLicenseKey / resolveLicenseTeamId — org credential (SMI-7372)', () => {
+  let restoreEnv: () => void
+
+  beforeEach(() => {
+    restoreEnv = isolateCredentialEnv()
+    rpcMock.mockReset()
+    rpcMock.mockResolvedValue({ data: 'team-1', error: null })
+    vi.spyOn(console, 'warn').mockImplementation(() => {})
+  })
+
+  afterEach(() => {
+    restoreEnv()
+    vi.restoreAllMocks()
+  })
+
+  it('control: a personal key in SKILLSMITH_LICENSE_KEY reaches the RPC', async () => {
+    process.env.SKILLSMITH_LICENSE_KEY = LIVE_KEY
+    expect(readLicenseKey()).toBe(LIVE_KEY)
+    await resolveLicenseTeamId()
+    expect(rpcMock).toHaveBeenCalledWith('resolve_team_from_license', { p_license_key: LIVE_KEY })
+  })
+
+  it('an org credential in SKILLSMITH_LICENSE_KEY falls through to SKILLSMITH_API_KEY', async () => {
+    process.env.SKILLSMITH_LICENSE_KEY = ORG_KEY
+    process.env.SKILLSMITH_API_KEY = LIVE_KEY
+    expect(readLicenseKey()).toBe(LIVE_KEY)
+    await resolveLicenseTeamId()
+    expect(rpcMock).toHaveBeenCalledTimes(1)
+    expect(JSON.stringify(rpcMock.mock.calls)).not.toContain('sk_org_')
+  })
+
+  it('an org credential in SKILLSMITH_API_KEY is treated as absent and never reaches the RPC', async () => {
+    process.env.SKILLSMITH_API_KEY = ORG_KEY
+    expect(readLicenseKey()).toBeNull()
+    expect(await resolveLicenseTeamId()).toBeNull()
+    expect(rpcMock).not.toHaveBeenCalled()
+  })
+
+  it('an explicit org credential is ignored and the env chain is used instead', async () => {
+    process.env.SKILLSMITH_API_KEY = LIVE_KEY
+    expect(readLicenseKey(ORG_KEY)).toBe(LIVE_KEY)
+    await resolveLicenseTeamId(ORG_KEY)
+    expect(JSON.stringify(rpcMock.mock.calls)).not.toContain('sk_org_')
+  })
+
+  it('never prints the org credential when it warns', () => {
+    process.env.SKILLSMITH_API_KEY = ORG_KEY
+    readLicenseKey()
+    expect(JSON.stringify(vi.mocked(console.warn).mock.calls)).not.toContain(ORG_KEY)
   })
 })

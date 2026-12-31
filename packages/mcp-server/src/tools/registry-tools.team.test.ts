@@ -442,3 +442,55 @@ describe('registry-tools.ts — module-level service selection (SMI-6622)', () =
 // reverted/deleted registry-tools.team.ts (the SMI-6598 revert-check this file's own new-behavior
 // tests are held to), and a top-level import of that module in THIS file would otherwise fail the
 // whole file to load under that revert, including these two unrelated guards.
+
+// SMI-7372 fixtures: built from parts so no complete credential literal sits in source.
+const ORG_KEY = 'sk_org_' + 'Ab3_-xY9' + 'q'.repeat(35)
+const LIVE_KEY = 'sk_live_' + 'A'.repeat(43)
+
+describe('resolveRegistryTeamId — org credential (SMI-7372)', () => {
+  let restoreEnv: () => void
+
+  beforeEach(() => {
+    restoreEnv = isolateCredentialEnv()
+    clearConfig()
+    rpcMock.mockReset()
+    rpcMock.mockResolvedValue({ data: 'team-1', error: null })
+    vi.spyOn(console, 'warn').mockImplementation(() => {})
+  })
+
+  afterEach(() => {
+    restoreEnv()
+    clearConfig()
+    vi.restoreAllMocks()
+  })
+
+  it('control: a personal key in SKILLSMITH_LICENSE_KEY resolves and is labelled as that source', async () => {
+    process.env.SKILLSMITH_LICENSE_KEY = LIVE_KEY
+    const result = await resolveRegistryTeamId()
+    expect(result.source).toBe('env:SKILLSMITH_LICENSE_KEY')
+    expect(rpcMock).toHaveBeenCalledWith('resolve_team_from_license', { p_license_key: LIVE_KEY })
+  })
+
+  it('an org credential in SKILLSMITH_LICENSE_KEY falls through; the source names the slot actually used', async () => {
+    process.env.SKILLSMITH_LICENSE_KEY = ORG_KEY
+    process.env.SKILLSMITH_API_KEY = LIVE_KEY
+    const result = await resolveRegistryTeamId()
+    expect(result.source).toBe('env:SKILLSMITH_API_KEY')
+    expect(JSON.stringify(rpcMock.mock.calls)).not.toContain('sk_org_')
+  })
+
+  it('an org credential in both env slots falls through to config.json', async () => {
+    process.env.SKILLSMITH_LICENSE_KEY = ORG_KEY
+    process.env.SKILLSMITH_API_KEY = ORG_KEY
+    writeConfigApiKey(LIVE_KEY)
+    const result = await resolveRegistryTeamId()
+    expect(result.source).toBe('config.json')
+    expect(rpcMock).toHaveBeenCalledWith('resolve_team_from_license', { p_license_key: LIVE_KEY })
+  })
+
+  it('an org credential and nothing else is "no credential" and never reaches the RPC', async () => {
+    process.env.SKILLSMITH_LICENSE_KEY = ORG_KEY
+    await expect(resolveRegistryTeamId()).rejects.toThrow(/is required for private registry/)
+    expect(rpcMock).not.toHaveBeenCalled()
+  })
+})

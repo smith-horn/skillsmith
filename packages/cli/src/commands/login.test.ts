@@ -30,7 +30,11 @@ vi.mock('readline', () => ({
   createInterface: mockCreateInterface,
 }))
 
-vi.mock('@skillsmith/core', () => ({
+// SMI-7372: keep the REAL org-credential guard so these suites exercise it; every other export stays mocked.
+vi.mock('@skillsmith/core', async (importOriginal) => ({
+  personalCredentialOrUndefined: (await importOriginal<typeof import('@skillsmith/core')>())
+    .personalCredentialOrUndefined,
+  isOrgCredential: (await importOriginal<typeof import('@skillsmith/core')>()).isOrgCredential,
   loadCredentials: vi.fn(),
   storeCredentials: vi.fn(),
   getApiKey: vi.fn(),
@@ -68,6 +72,9 @@ const mockPassword = vi.mocked(password)
 
 const VALID_KEY = 'sk_live_' + 'a'.repeat(32)
 const NOW = Date.now()
+// SMI-7372 fixtures, built from parts so no credential literal sits in source.
+const ORG_KEY = 'sk_org_' + 'Ab3_-xY9' + 'q'.repeat(35)
+const LIVE_KEY = 'sk_live_' + 'A'.repeat(43)
 
 async function runCommand(args: string[] = []): Promise<void> {
   const cmd = createLoginCommand()
@@ -458,6 +465,9 @@ describe('createLoginCommand', () => {
       expect(mockStoreApiKey).not.toHaveBeenCalled()
       const err = consoleErrorSpy.mock.calls.flat().join('\n')
       expect(err).toContain('Too many invalid attempts')
+      // SMI-7372: the guidance survives log redaction (no bare key prefix to rewrite).
+      expect(err).toContain('Invalid format (expected a key beginning "sk_live")')
+      expect(err).not.toContain('[REDACTED]')
       // SMI-4454: echo fires before each validation error — one per attempt.
       const output = consoleLogSpy.mock.calls.flat().join('\n')
       const echoMatches = output.match(/Received \d+ characters — validating…/g) ?? []
@@ -484,6 +494,66 @@ describe('createLoginCommand', () => {
       const err = consoleErrorSpy.mock.calls.flat().join('\n')
       expect(err).toContain('Failed to store credentials')
       expect(err).toContain('EACCES')
+    })
+
+    // SMI-7372: an organization credential is refused before it is stored or echoed.
+    it('SMI-7372: pasting an org credential exits 1, stores nothing, and never prints it', async () => {
+      mockIsValidApiKeyFormat.mockReturnValue(true) // even if the format check were lax
+      mockPassword.mockResolvedValue(ORG_KEY)
+
+      await expect(runCommand(['--paste-legacy'])).rejects.toThrow('process.exit(1)')
+
+      expect(mockStoreApiKey).not.toHaveBeenCalled()
+      expect(mockPassword).toHaveBeenCalledTimes(1)
+      const err = consoleErrorSpy.mock.calls.flat().join('\n')
+      expect(err).toContain('organization credential (it begins "sk_org")')
+      expect(err).toContain('personal API key (it begins "sk_live")')
+      // The logger redacts; the guidance must survive it intact.
+      expect(err).not.toContain('[REDACTED]')
+      const everything = [...consoleLogSpy.mock.calls, ...consoleErrorSpy.mock.calls]
+        .flat()
+        .join('\n')
+      expect(everything).not.toContain(ORG_KEY)
+    })
+
+    it('SMI-7372 control: pasting a personal key still reaches storeApiKey', async () => {
+      mockIsValidApiKeyFormat.mockReturnValue(true)
+      mockPassword.mockResolvedValue(LIVE_KEY)
+
+      await expect(runCommand(['--paste-legacy'])).rejects.toThrow('process.exit(0)')
+
+      expect(mockStoreApiKey).toHaveBeenCalledWith(LIVE_KEY)
+    })
+  })
+
+  describe('SMI-7372: SKILLSMITH_API_KEY holding an org credential', () => {
+    it('warns that SKILLSMITH_API_KEY holds an org credential, naming only the slot (no legacy menu)', async () => {
+      process.env['SKILLSMITH_API_KEY'] = ORG_KEY
+      global.fetch = vi.fn().mockRejectedValue(new Error('offline')) as unknown as typeof fetch
+      const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {})
+
+      await expect(runCommand()).rejects.toThrow('process.exit(5)')
+
+      expect(mockCreateInterface).not.toHaveBeenCalled()
+      // The shared guard reports the slot (never the value) so the user can fix it.
+      const warned = warnSpy.mock.calls.flat().join('\n')
+      expect(warned).toContain('SKILLSMITH_API_KEY')
+      expect(warned).not.toContain(ORG_KEY)
+    })
+
+    it('control: a personal key in the same slot shows the legacy menu', async () => {
+      process.env['SKILLSMITH_API_KEY'] = LIVE_KEY
+      mockCreateInterface.mockReturnValue({
+        once: (_event: string, cb: (line: string) => void) => {
+          cb('a')
+          return {}
+        },
+        close: vi.fn(),
+      })
+
+      await expect(runCommand()).rejects.toThrow('process.exit(0)')
+
+      expect(mockCreateInterface).toHaveBeenCalled()
     })
   })
 

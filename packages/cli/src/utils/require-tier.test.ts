@@ -27,7 +27,11 @@ import { TIER_FEATURES } from './license-types.js'
 
 // SMI-6271: everything require-tier.ts imports from `@skillsmith/core` —
 // confirmed via grep, so this mock shape is exhaustive for this file.
-vi.mock('@skillsmith/core', () => ({
+// SMI-7372: keep the REAL org-credential guard so these suites exercise it; every other export stays mocked.
+vi.mock('@skillsmith/core', async (importOriginal) => ({
+  personalCredentialOrUndefined: (await importOriginal<typeof import('@skillsmith/core')>())
+    .personalCredentialOrUndefined,
+  isOrgCredential: (await importOriginal<typeof import('@skillsmith/core')>()).isOrgCredential,
   getApiKey: vi.fn(),
   getApiBaseUrl: vi.fn(() => 'https://api.test.example/functions/v1'),
   loadCredentials: vi.fn().mockResolvedValue(null),
@@ -481,5 +485,64 @@ describe('resolveEffectiveTier / requireTier (SMI-6271)', () => {
       expect((thrown as Error).message).toMatch(RETRY_MESSAGE)
       expect((thrown as Error).message).not.toMatch(/requires community tier/)
     })
+  })
+})
+
+// SMI-7372 fixtures: built from parts so no complete credential literal sits in source.
+const ORG_KEY = 'sk_org_' + 'Ab3_-xY9' + 'q'.repeat(35)
+const LIVE_KEY = 'sk_live_' + 'A'.repeat(43)
+
+describe('SMI-7372: an org credential in SKILLSMITH_LICENSE_KEY is treated as absent', () => {
+  const originalEnv = process.env
+  let originalFetch: typeof global.fetch
+
+  beforeEach(() => {
+    process.env = { ...originalEnv }
+    delete process.env['SKILLSMITH_LICENSE_KEY']
+    delete process.env['SKILLSMITH_API_KEY']
+    delete process.env['SKILLSMITH_SKIP_LICENSE_CHECK']
+    vi.mocked(getApiKey).mockReset().mockReturnValue(LIVE_KEY)
+    vi.mocked(getApiBaseUrl).mockReset().mockReturnValue('https://api.test.example/functions/v1')
+    vi.mocked(loadCredentials).mockReset().mockResolvedValue(null)
+    vi.mocked(getLicenseStatus).mockClear()
+    vi.spyOn(console, 'warn').mockImplementation(() => {})
+    originalFetch = global.fetch
+    global.fetch = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify({ data: { authenticated: true, tier: 'team', userId: 'u' } }), {
+        status: 200,
+      })
+    )
+  })
+
+  afterEach(() => {
+    process.env = originalEnv
+    global.fetch = originalFetch
+    vi.restoreAllMocks()
+  })
+
+  it('control: a non-org license key takes the offline license path', async () => {
+    process.env['SKILLSMITH_LICENSE_KEY'] = 'some-license-key'
+    const result = await resolveEffectiveTier()
+    expect(result.source).toBe('license-key')
+    expect(getLicenseStatus).toHaveBeenCalledOnce()
+  })
+
+  it('an org credential skips the license path and resolves via the personal key; it never reaches getLicenseStatus or fetch', async () => {
+    process.env['SKILLSMITH_LICENSE_KEY'] = ORG_KEY
+    const result = await resolveEffectiveTier()
+    expect(result.source).toBe('api-key')
+    expect(getLicenseStatus).not.toHaveBeenCalled()
+    expect(JSON.stringify(vi.mocked(global.fetch).mock.calls)).not.toContain('sk_org_')
+  })
+
+  it('requireTier() does not fail-secure on an org credential in the license slot', async () => {
+    process.env['SKILLSMITH_LICENSE_KEY'] = ORG_KEY
+    await expect(requireTier('team')).resolves.toBeUndefined()
+  })
+
+  it('control: a real license key with an invalid status does fail secure', async () => {
+    process.env['SKILLSMITH_LICENSE_KEY'] = 'some-license-key'
+    vi.mocked(getLicenseStatus).mockResolvedValueOnce({ valid: false, tier: 'community' } as never)
+    await expect(requireTier('community')).rejects.toThrow('License validation failed')
   })
 })

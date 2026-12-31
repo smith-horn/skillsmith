@@ -7,6 +7,11 @@ import { existsSync, readFileSync, writeFileSync, chmodSync } from 'fs'
 import { ensureConfigDir } from './index.js'
 import { acquireConfigLock, atomicWriteFile } from './config-atomic-write.js'
 import { PRODUCTION_ANON_KEY } from '../api/utils.js'
+import {
+  assertNotOrgCredential,
+  isOrgCredential,
+  personalCredentialOrUndefined,
+} from '../security/org-credential.js'
 
 const CONFIG_DIR = '.skillsmith'
 const CONFIG_FILE = 'config.json'
@@ -79,6 +84,12 @@ async function getKeytar(): Promise<KeytarLike | null> {
 }
 
 export async function storeCredentials(creds: TokenCredentials): Promise<void> {
+  // SMI-7372 PR 1b: refuse before the keyring or the config file sees anything.
+  assertNotOrgCredential(creds.accessToken, 'an access token')
+  assertNotOrgCredential(creds.refreshToken, 'a refresh token')
+  assertNotOrgCredential(creds.apiKey, 'a personal API key')
+  // SMI-7372 PR 1b: an org apiKey already in the file is kept as is (reads ignore it; a silent
+  // delete could destroy the user's only copy). Only the incoming values are refused above.
   const existing = readConfigFile()
   const keytar = await getKeytar()
 
@@ -123,11 +134,20 @@ export async function loadCredentials(): Promise<TokenCredentials | null> {
 
   if (!refreshToken) return null
 
+  // SMI-7372 PR 1b: a session holding an org credential is no session at all.
+  if (
+    personalCredentialOrUndefined(config.accessToken as string, 'the stored access token') ===
+      undefined ||
+    personalCredentialOrUndefined(refreshToken, 'the stored refresh token') === undefined
+  ) {
+    return null
+  }
+
   return {
     accessToken: config.accessToken as string,
     refreshToken,
     expiresAt: config.expiresAt as number,
-    apiKey: config.apiKey,
+    apiKey: personalCredentialOrUndefined(config.apiKey, 'the apiKey in ~/.skillsmith/config.json'),
     version: 2,
   }
 }
@@ -198,6 +218,8 @@ export async function clearCredentials(): Promise<{
 }
 
 export async function refreshAccessToken(refreshToken: string): Promise<TokenCredentials | null> {
+  // SMI-7372 PR 1b: never POST an org credential to Supabase Auth.
+  if (isOrgCredential(refreshToken)) return null
   try {
     const resp = await fetch(`${SUPABASE_AUTH_URL}/token?grant_type=refresh_token`, {
       method: 'POST',

@@ -38,6 +38,7 @@
  */
 
 import { createHmac } from 'node:crypto'
+import { personalCredentialOrUndefined } from '@skillsmith/core'
 
 import type { AuditMode, Tier } from '@skillsmith/core/config/audit-mode'
 
@@ -105,7 +106,12 @@ export async function emitAuditCompleteEvent(
   // the detector already short-circuits before reaching this call.
   if (ctx.audit_mode === 'off') return null
 
-  const apiKey = opts.apiKey ?? process.env.SKILLSMITH_API_KEY ?? null
+  // SMI-7372: an org credential is never hashed into an actor id.
+  // Each source is filtered on its own, so an org opts.apiKey falls through to the env var.
+  const apiKey =
+    personalCredentialOrUndefined(opts.apiKey, 'the apiKey option') ??
+    personalCredentialOrUndefined(process.env.SKILLSMITH_API_KEY, 'SKILLSMITH_API_KEY') ??
+    null
   const collisions = aggregateCollisions(result)
 
   const metadata: Record<string, unknown> = {

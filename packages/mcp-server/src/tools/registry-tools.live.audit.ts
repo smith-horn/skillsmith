@@ -78,6 +78,7 @@ import { createHash } from 'node:crypto'
 // SMI-6622 round 2: readRegistryCredential() also covers ~/.skillsmith/config.json, unlike
 // team-resolver.ts's env-only readLicenseKey() this replaced — see registry-tools.team.ts's own
 // doc comment on the export.
+import { isOrgCredential } from '@skillsmith/core'
 import { readRegistryCredential } from './registry-tools.team.js'
 
 /**
@@ -209,6 +210,8 @@ const MAX_JWT_PAYLOAD_BYTES = 8192
 export function licenseKeyFingerprint(licenseKey?: string): string | null {
   const key = licenseKey ?? readRegistryCredential()
   if (!key) return null
+  // SMI-7372: never fingerprint an org credential into an identity.
+  if (isOrgCredential(key)) return null
   // codeql[js/insufficient-password-hash] Not password storage — a truncated,
   // one-way correlation fingerprint for audit rows (see doc comment above).
   // SMI-6080 added SKILLSMITH_API_KEY as a second possible source for `key`,

@@ -4,6 +4,12 @@ All notable changes to `@skillsmith/mcp-server` are documented here.
 
 ## [Unreleased]
 
+- **Security**: SMI-7372 -- an organization credential (`sk_org_...`) in `SKILLSMITH_API_KEY`,
+  `SKILLSMITH_LICENSE_KEY` or the config file is treated as absent: it is never sent as a
+  personal key, never passed to the license validator, and never fingerprinted or hashed into a
+  telemetry actor. The server falls back to the next credential source, as if the slot were
+  empty, and warns once on stderr naming the slot.
+
 - **Fixed**: SMI-7337 -- `search` no longer passes off a local-database answer as the
   registry's. Every response now has a `source` field: `registry`, `local-fallback` (the registry
   call failed) or `local-offline` (offline mode). A fallback also carries `errorClass`

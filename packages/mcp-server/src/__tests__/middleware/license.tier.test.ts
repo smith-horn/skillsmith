@@ -24,7 +24,11 @@ import {
 // SMI-1953/6098: everything the license middleware family imports from
 // `@skillsmith/core` — confirmed via grep, so this mock shape is exhaustive
 // for this file.
-vi.mock('@skillsmith/core', () => ({
+// SMI-7372: keep the REAL org-credential guard so these suites exercise it; every other export stays mocked.
+vi.mock('@skillsmith/core', async (importOriginal) => ({
+  personalCredentialOrUndefined: (await importOriginal<typeof import('@skillsmith/core')>())
+    .personalCredentialOrUndefined,
+  isOrgCredential: (await importOriginal<typeof import('@skillsmith/core')>()).isOrgCredential,
   getApiKey: vi.fn(),
   getApiBaseUrl: vi.fn(() => 'https://api.test.example/functions/v1'),
   // Defaults to "no session" so the pre-existing API-key-focused describe
@@ -523,5 +527,49 @@ describe('SMI-6098: live tier resolution via a device-login session', () => {
 
     expect(info?.tier).toBe('community')
     expect(resolveSessionTier).not.toHaveBeenCalled()
+  })
+})
+
+// SMI-7372 fixtures: built from parts so no complete credential literal sits in source.
+const ORG_KEY = 'sk_org_' + 'Ab3_-xY9' + 'q'.repeat(35)
+const LIVE_KEY = 'sk_live_' + 'A'.repeat(43)
+
+describe('SMI-7372: an org credential in the license-key slot is treated as absent', () => {
+  const originalEnv = process.env
+  let originalFetch: typeof global.fetch
+
+  beforeEach(() => {
+    process.env = { ...originalEnv }
+    delete process.env.SKILLSMITH_MCP_LIVE_TIER_CHECK
+    vi.mocked(getApiKey).mockReset()
+    vi.spyOn(console, 'warn').mockImplementation(() => {})
+    originalFetch = global.fetch
+    global.fetch = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify({ data: { authenticated: true, tier: 'team', rateLimit: 60 } }), {
+        status: 200,
+      })
+    )
+  })
+
+  afterEach(() => {
+    process.env = originalEnv
+    global.fetch = originalFetch
+    vi.restoreAllMocks()
+  })
+
+  it('control: a non-org license key takes the validator path and the API-key live check is NOT consulted', async () => {
+    process.env.SKILLSMITH_LICENSE_KEY = LIVE_KEY
+    vi.mocked(getApiKey).mockReturnValue(LIVE_KEY)
+    await createLicenseMiddleware().getLicenseInfo()
+    expect(global.fetch).not.toHaveBeenCalled()
+  })
+
+  it('an org credential in SKILLSMITH_LICENSE_KEY falls through to the personal-key live check and never reaches any fetch', async () => {
+    process.env.SKILLSMITH_LICENSE_KEY = ORG_KEY
+    vi.mocked(getApiKey).mockReturnValue(LIVE_KEY)
+    const license = await createLicenseMiddleware().getLicenseInfo()
+    expect(license?.tier).toBe('team')
+    expect(global.fetch).toHaveBeenCalledTimes(1)
+    expect(JSON.stringify(vi.mocked(global.fetch).mock.calls)).not.toContain('sk_org_')
   })
 })

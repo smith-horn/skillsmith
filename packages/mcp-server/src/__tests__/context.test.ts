@@ -10,10 +10,11 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import { homedir, tmpdir } from 'os'
 import { join } from 'path'
-import { existsSync, rmSync } from 'fs'
+import { existsSync, mkdirSync, rmSync, writeFileSync } from 'fs'
 import {
   getDefaultDbPath,
   closeToolContext,
+  createToolContext,
   createToolContextAsync,
   getToolContextAsync,
   resetAsyncToolContext,
@@ -44,6 +45,42 @@ describe('Context Module', () => {
     vi.unstubAllEnvs()
     vi.restoreAllMocks()
     await resetAsyncToolContext()
+  })
+
+  describe('SMI-7372: options.apiKey holding an org credential', () => {
+    const LIVE = 'sk_live_' + 'C'.repeat(43)
+    let home: string
+
+    beforeEach(() => {
+      home = join(tmpdir(), `smi7372-ctx-${Date.now()}-${Math.random().toString(36).slice(2)}`)
+      mkdirSync(join(home, '.skillsmith'), { recursive: true })
+      writeFileSync(join(home, '.skillsmith', 'config.json'), JSON.stringify({ apiKey: LIVE }))
+      vi.stubEnv('HOME', home)
+      vi.stubEnv('SKILLSMITH_API_KEY', '')
+      vi.spyOn(console, 'warn').mockImplementation(() => {})
+    })
+    afterEach(() => rmSync(home, { recursive: true, force: true }))
+
+    it('falls through to the personal key in config.json', async () => {
+      const ctx = createToolContext({
+        dbPath: ':memory:',
+        apiKey: 'sk_org_' + 'Ab3_-xY9' + 'q'.repeat(35),
+      })
+      try {
+        expect(ctx.apiClient.hasPersonalApiKey()).toBe(true)
+      } finally {
+        await closeToolContext(ctx)
+      }
+    })
+
+    it('control: with no options.apiKey the config key is used', async () => {
+      const ctx = createToolContext({ dbPath: ':memory:' })
+      try {
+        expect(ctx.apiClient.hasPersonalApiKey()).toBe(true)
+      } finally {
+        await closeToolContext(ctx)
+      }
+    })
   })
 
   describe('getDefaultDbPath', () => {

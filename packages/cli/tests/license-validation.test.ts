@@ -5,11 +5,12 @@
  * No mocking of enterprise package — tests only the pure/legacy paths.
  */
 
-import { describe, it, expect, beforeEach, afterEach } from 'vitest'
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import {
   decodeLicenseKey,
   isExpired,
   getLicenseStatusLegacy,
+  getLicenseStatus,
   _resetEnterpriseValidatorCache,
 } from '../src/utils/license-validation.js'
 import { TIER_FEATURES } from '../src/utils/license-types.js'
@@ -212,5 +213,48 @@ describe('getLicenseStatusLegacy', () => {
     const status = await getLicenseStatusLegacy()
     expect(status.expiresAt).toBeInstanceOf(Date)
     expect(status.error).toContain('2020-06-15')
+  })
+})
+
+// SMI-7372 fixtures: built from parts so no complete credential literal sits in source.
+const ORG_KEY = 'sk_org_' + 'Ab3_-xY9' + 'q'.repeat(35)
+
+describe('SMI-7372: an org credential in SKILLSMITH_LICENSE_KEY is treated as no license key', () => {
+  const originalEnv = process.env['SKILLSMITH_LICENSE_KEY']
+
+  beforeEach(() => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {})
+  })
+
+  afterEach(() => {
+    if (originalEnv !== undefined) process.env['SKILLSMITH_LICENSE_KEY'] = originalEnv
+    else delete process.env['SKILLSMITH_LICENSE_KEY']
+    _resetEnterpriseValidatorCache()
+    vi.restoreAllMocks()
+  })
+
+  it('control: a valid encoded key still resolves to its tier (legacy path)', async () => {
+    process.env['SKILLSMITH_LICENSE_KEY'] = Buffer.from(
+      JSON.stringify({ tier: 'individual', expiresAt: '2099-12-31T00:00:00Z' })
+    ).toString('base64')
+    expect((await getLicenseStatusLegacy()).tier).toBe('individual')
+  })
+
+  it('legacy path: an org credential is community, never decoded', async () => {
+    process.env['SKILLSMITH_LICENSE_KEY'] = ORG_KEY
+    const status = await getLicenseStatusLegacy()
+    expect(status).toEqual({ valid: true, tier: 'community', features: TIER_FEATURES.community })
+  })
+
+  it('current path: an org credential is community, not a failed validation (see the control below)', async () => {
+    process.env['SKILLSMITH_LICENSE_KEY'] = ORG_KEY
+    const status = await getLicenseStatus()
+    expect(status).toEqual({ valid: true, tier: 'community', features: TIER_FEATURES.community })
+  })
+
+  it('current path control: a non-org key is NOT short-circuited to a valid community result', async () => {
+    process.env['SKILLSMITH_LICENSE_KEY'] = 'not-a-real-license'
+    const status = await getLicenseStatus()
+    expect(status.valid).toBe(false)
   })
 })

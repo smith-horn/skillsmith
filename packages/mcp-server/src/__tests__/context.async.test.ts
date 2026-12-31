@@ -64,6 +64,11 @@ vi.mock('@skillsmith/core', async (importOriginal) => {
   class MockSearchService {}
   class MockSkillRepository {}
   class MockSkillsmithApiClient {
+    // SMI-7372: records the constructor config so tests can see which apiKey was chosen.
+    static lastConfig: { apiKey?: string } | undefined
+    constructor(config?: { apiKey?: string }) {
+      MockSkillsmithApiClient.lastConfig = config
+    }
     isOffline() {
       return true
     }
@@ -145,6 +150,27 @@ describe('context.async', () => {
       expect(ctx.searchService).toBeDefined()
       expect(ctx.skillRepository).toBeDefined()
       expect(ctx.apiClient).toBeDefined()
+    })
+
+    it('SMI-7372: an org credential in options.apiKey falls through to getApiKey()', async () => {
+      const core = await import('@skillsmith/core')
+      const LIVE = 'sk_live_' + 'A'.repeat(43)
+      vi.mocked(core.getApiKey).mockReturnValueOnce(LIVE)
+      vi.spyOn(console, 'warn').mockImplementation(() => {})
+      await createToolContextAsync({
+        dbPath: ':memory:',
+        apiKey: 'sk_org_' + 'Ab3_-xY9' + 'q'.repeat(35),
+      })
+      const Client = core.SkillsmithApiClient as unknown as { lastConfig?: { apiKey?: string } }
+      expect(Client.lastConfig?.apiKey).toBe(LIVE)
+    })
+
+    it('SMI-7372 control: a personal options.apiKey is used as is', async () => {
+      const core = await import('@skillsmith/core')
+      const LIVE2 = 'sk_live_' + 'B'.repeat(43)
+      await createToolContextAsync({ dbPath: ':memory:', apiKey: LIVE2 })
+      const Client = core.SkillsmithApiClient as unknown as { lastConfig?: { apiKey?: string } }
+      expect(Client.lastConfig?.apiKey).toBe(LIVE2)
     })
 
     it('throws for path traversal in dbPath', async () => {

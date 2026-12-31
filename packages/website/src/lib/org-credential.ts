@@ -1,10 +1,12 @@
 /**
  * Org credential predicate and strict Bearer parser for website routes
- * (SMI-7372, D1/D2). Local copy until PR 1b replaces it with the
- * @skillsmith/core import. Kept in lock-step with
+ * (SMI-7372, D1/D2). A twin, not an import: the website does not depend on
+ * @skillsmith/core, and adding that dependency for three small predicates would
+ * pull core's build into every website deploy (SMI-7372 PR 1b decision). Kept in
+ * lock-step with packages/core/src/security/org-credential.ts and
  * supabase/functions/_shared/org-credential.ts by
  * scripts/tests/org-credential-parity.test.ts, which runs one case table through
- * both modules.
+ * all three.
  */
 
 /**
@@ -33,8 +35,7 @@ export function headerCarriesOrgCredential(value: unknown): boolean {
  * outside `A-Za-z0-9_-`).
  *
  * No production caller in the website yet: it is kept as the twin of the edge
- * body/free-text predicate, the parity test pins it, and PR 1b replaces this
- * local copy with the @skillsmith/core import.
+ * and core body/free-text predicate, and the parity test pins it.
  */
 export function carriesOrgCredential(value: unknown): boolean {
   return typeof value === 'string' && /(?:^|[^A-Za-z0-9_-])sk_org_/i.test(value)

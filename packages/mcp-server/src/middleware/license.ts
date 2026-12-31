@@ -5,7 +5,7 @@
  * @see SMI-1055: Add license middleware to MCP server
  */
 
-import { getApiKey, loadCredentials } from '@skillsmith/core'
+import { getApiKey, loadCredentials, personalCredentialOrUndefined } from '@skillsmith/core'
 import {
   TOOL_FEATURES,
   FEATURE_DISPLAY_NAMES,
@@ -209,7 +209,8 @@ export function createLicenseMiddleware(options?: {
 
   const context: LicenseMiddlewareContext = {
     validator: null,
-    licenseKey: process.env[envVar],
+    // SMI-7372: an org credential in the license-key slot is treated as absent.
+    licenseKey: personalCredentialOrUndefined(process.env[envVar], envVar),
     cachedLicense: null,
     cacheExpiry: 0,
   }
