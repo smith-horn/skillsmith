@@ -51,6 +51,12 @@ describe('verifyReport (the CI fixture verdict)', () => {
       'disk-org-identifier: reported under'
     )
   })
+  it('fails when the org rule reports a file outside the case table', () => {
+    const stray = { RuleID: ORG, File: '/t/not-a-case.txt', Secret: 'REDACTED', Match: 'REDACTED' }
+    expect(verifyReport([...goodReport(cases), stray], cases, '', secrets).join('\n')).toContain(
+      'unexpected file'
+    )
+  })
   it('fails when the live-key control is missing (engine not running that rule)', () => {
     const report = goodReport(cases).filter((r) => r.RuleID !== 'skillsmith-api-key')
     expect(verifyReport(report, cases, '', secrets).join('\n')).toContain('live-key: expected')
@@ -139,8 +145,13 @@ describe('D3: canary wiring between vercel build and vercel deploy', () => {
     expect(s).toBeLessThan(d)
     expect(text).toContain("- 'scripts/check-website-ssr-key-leak.mjs'")
     expect(text).toContain("- '.github/workflows/website-preview-pr.yml'")
-    expect(
-      read('.github/workflows/website-deploy-staging.yml').split('\n').slice(0, 30).join('\n')
-    ).not.toContain(CANARY)
+    // The staging push filter is left alone (a canary-only change must not deploy staging).
+    // Positive control: the same slice really is the paths filter.
+    const head = read('.github/workflows/website-deploy-staging.yml')
+      .split('\n')
+      .slice(0, 30)
+      .join('\n')
+    expect(head).toContain("- 'packages/website/**'")
+    expect(head).not.toContain(CANARY)
   })
 })

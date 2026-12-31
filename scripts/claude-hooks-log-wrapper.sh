@@ -83,6 +83,7 @@ redact() {
   printf '%s' "$1" | sed -E \
     -e 's/[Bb]earer [A-Za-z0-9._-]+/Bearer [REDACTED]/g' \
     -e 's/(^|[^A-Za-z0-9])(sk|pk|rk)_(live|test|org)_[A-Za-z0-9_-]+/\1[REDACTED]/g' \
+    -e 's/(sk|pk|rk)_(live|test|org)_[A-Za-z0-9_-]{32,}/[REDACTED]/g' \
     -e 's/sk-(proj|ant|live|test)-[A-Za-z0-9_-]+/[REDACTED]/g' \
     -e 's/gh[pousr]_[A-Za-z0-9]{20,}/[REDACTED]/g' \
     -e 's/github_pat_[A-Za-z0-9_]+/[REDACTED]/g' \

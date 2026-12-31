@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 /**
  * SMI-6190 / SMI-7372 build-artifact scan: confirms neither the dedicated SSR
- * API key nor any Skillsmith credential reaches the client-shipped bundle.
+ * API key's env var name, nor a live key (`sk_live_` + 20 or more key characters),
+ * nor an org credential (`sk_org_` + 32 or more), reaches the client-shipped bundle.
  *
  * `packages/website/src/lib/supabase-config.server.ts` reads
  * `SKILLSMITH_WEBSITE_SSR_API_KEY` and is only ever imported from
@@ -142,7 +143,7 @@ function main() {
     process.exit(1)
   }
 
-  console.log(`[check-website-ssr-key-leak] OK — no SSR key leak found in ${shown}`)
+  console.log(`[check-website-ssr-key-leak] OK — no SSR key or credential leak found in ${shown}`)
   process.exit(0)
 }
 

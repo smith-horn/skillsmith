@@ -185,6 +185,11 @@ jobs:
             gitleaks detect --source . --config .gitleaks.toml --verbose --redact
           fi
 
+      - name: Setup Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
       # SMI-7372 D9: prove the rules against the CI-pinned gitleaks with random-body fixtures.
       - name: Verify gitleaks rules against fixtures
         run: node scripts/ci/verify-gitleaks-fixtures.mjs

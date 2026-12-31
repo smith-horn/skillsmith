@@ -101,6 +101,14 @@ describe('D7/D9: S6 hook-log redactor (real sed -E)', () => {
       expect(redact(s)).toBe(s)
     }
   })
+  it('redacts a full-length key glued after a letter, digit or literal escape', () => {
+    // The left-bounded arm skips these (a letter or digit precedes the prefix); the full-length
+    // arm catches them. A logged command often holds a literal \n or \t before a key.
+    const org = table.find((x) => x.name === 'issued-43')!.text.slice('KEY='.length)
+    expect(redact(`printf "a\\n${org}"`)).toBe('printf "a\\n[REDACTED]"')
+    expect(redact(`id1${org}`)).toBe('id1[REDACTED]')
+    expect(redact(`echo -e "x\\t${org}"`)).toBe('echo -e "x\\t[REDACTED]"')
+  })
   it('redacts a live key with - and _ inside its body in full', () => {
     const body = `${randomAlnum(4)}-${randomAlnum(4)}_${randomAlnum(4)}`
     const out = redact(`x sk_live_${body} y`)
