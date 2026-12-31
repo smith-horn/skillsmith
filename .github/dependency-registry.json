@@ -694,11 +694,11 @@
       "severity": "high",
       "scope": "dev",
       "tier": "R2",
-      "basis": "No patched release exists (2.0.1 is latest); only extracts chromedriver archives fetched over HTTPS from storage.googleapis.com/chrome-for-testing-public in vscode-e2e.yml (read-only token, no secrets)",
+      "basis": "No patched release exists (2.0.1 is latest; both advisories' first_patched_version is null, re-checked 2026-12-31). Only reached via @wdio/utils setupChromedriver -> @puppeteer/browsers 2.x, which unzips chromedriver archives fetched over HTTPS from storage.googleapis.com/chrome-for-testing-public (CHROMEDRIVER_CDNURL unset), in vscode-e2e.yml (read-only token, no secrets) or a local test:e2e run. @puppeteer/browsers 3.x drops extract-zip but is a major above @wdio/utils 9.x's ^2.2.0, and wdio 10 is peer-blocked by wdio-vscode-service 8.0.0 (webdriverio ^9).",
       "owner": "wrsmith108",
-      "accepted": "2026-10-03",
-      "expires": "2027-01-01",
-      "tracking": null
+      "accepted": "2026-12-31",
+      "expires": "2027-03-31",
+      "tracking": "SMI-7373"
     },
     {
       "advisory": "GHSA-7pqw-9j4j-h8q3",
@@ -706,11 +706,11 @@
       "severity": "high",
       "scope": "dev",
       "tier": "R2",
-      "basis": "No patched release exists (2.0.1 is latest); only extracts chromedriver archives fetched over HTTPS from storage.googleapis.com/chrome-for-testing-public in vscode-e2e.yml (read-only token, no secrets)",
+      "basis": "No patched release exists (2.0.1 is latest; both advisories' first_patched_version is null, re-checked 2026-12-31). Only reached via @wdio/utils setupChromedriver -> @puppeteer/browsers 2.x, which unzips chromedriver archives fetched over HTTPS from storage.googleapis.com/chrome-for-testing-public (CHROMEDRIVER_CDNURL unset), in vscode-e2e.yml (read-only token, no secrets) or a local test:e2e run. @puppeteer/browsers 3.x drops extract-zip but is a major above @wdio/utils 9.x's ^2.2.0, and wdio 10 is peer-blocked by wdio-vscode-service 8.0.0 (webdriverio ^9).",
       "owner": "wrsmith108",
-      "accepted": "2026-10-03",
-      "expires": "2027-01-01",
-      "tracking": null
+      "accepted": "2026-12-31",
+      "expires": "2027-03-31",
+      "tracking": "SMI-7373"
     }
   ],
   "seeds": {
