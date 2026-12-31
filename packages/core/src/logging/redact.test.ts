@@ -362,18 +362,16 @@ MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEA
       expect(stripAnsi('')).toBe('')
     })
 
-    it('closes the leading word-boundary redaction gap: a secret immediately after an SGR code is still redacted once ANSI is stripped first', () => {
-      // \x1b[31m ends in 'm' (a word char) directly followed by the secret's
-      // 's' (also a word char) — no \b between them, so redactSensitiveData
-      // alone would miss this. stripAnsi-then-redact is the fix (see
-      // `redactForDisk` in logger.ts).
+    it('redacts a secret immediately after an SGR code, with or without stripping ANSI first', () => {
+      // \x1b[31m ends in 'm' (a word char) directly followed by the secret's 's'. The SMI-6840
+      // rule had a leading \b and missed this unless ANSI was stripped first. SMI-7372 PR 1b's
+      // rule also matches a prefix glued inside a word when its tail is 16+ chars, so the raw
+      // text is redacted too; stripAnsi-then-redact (`redactForDisk` in logger.ts) still works.
       const secret = 'sk_live_' + 'c'.repeat(24)
       const chalkWrapped = `\x1b[31m${secret}\x1b[39m`
 
-      // Demonstrates the gap exists when redacting the raw (un-stripped) text:
-      expect(redactSensitiveData(chalkWrapped)).toContain(secret)
-
-      // ...and that stripping ANSI first closes it:
+      expect(redactSensitiveData(chalkWrapped)).not.toContain(secret)
+      expect(redactSensitiveData(chalkWrapped)).toContain('sk_live_[REDACTED]')
       expect(redactSensitiveData(stripAnsi(chalkWrapped))).not.toContain(secret)
       expect(redactSensitiveData(stripAnsi(chalkWrapped))).toContain('sk_live_[REDACTED]')
     })
@@ -472,34 +470,44 @@ describe('SMI-6840: sk_live_ redaction covers the real key alphabet', () => {
     expect(out).toBe('key=sk_live_[REDACTED]')
   })
 
-  it('leaves a short sk_live_-prefixed string alone (known-negative control)', () => {
-    // Below the 24-character minimum: not key-shaped, must pass through untouched.
+  // SMI-7372 PR 1b replaced the SMI-6840 `\b(sk_live_...{24,})` rule with the edge's D8 rule.
+  // A standalone prefix (not preceded by an alphanumeric) is now redacted at any body length,
+  // because a truncated key is still a key in intent. A prefix glued inside a word is redacted
+  // only with a 16+ char tail, so ordinary identifiers that merely contain the prefix survive.
+  // The negative controls below are therefore glued runs, and the boundary pair pins the 16.
+
+  it('leaves a glued short run alone (known-negative control)', () => {
     // Without this, a pattern that redacted everything would satisfy every test above.
-    const notAKey = 'sk_live_tooshort'
-    expect(redactSensitiveData(`key=${notAKey}`)).toBe('key=sk_live_tooshort')
+    expect(redactSensitiveData('id=foosk_live_tooshort')).toBe('id=foosk_live_tooshort')
   })
 
-  // The two cases below pin the {24,} minimum itself, which nothing else here constrains.
-  //
-  // Found by a cross-family reviewer (GPT-5.6-Sol, PR #2936 pre-merge gate), and it is exactly
-  // the class the author of a fix cannot find in their own work: replacing {24,} with {9,}
-  // passed every other test in this block. The negative control above has an eight-character
-  // body, so it cannot distinguish a 24-character threshold from any threshold below nine —
-  // it proves only that SOMETHING short is left alone, not that the boundary sits where the
-  // pattern claims. Verified before writing these: at a 23-character body the two patterns
-  // diverge, at an eight-character body they do not.
-  //
-  // A too-low threshold is a real defect, not a harmless over-match: it would redact ordinary
-  // short `sk_live_`-prefixed identifiers out of logs, destroying diagnostic content on the
-  // strength of a prefix alone.
-
-  it('does NOT redact a body one character below the minimum (lower boundary)', () => {
-    const below = `sk_live_${'a'.repeat(23)}`
-    expect(redactSensitiveData(`key=${below}`)).toBe(`key=${below}`)
+  it('does NOT redact a glued tail one character below the 16 minimum (lower boundary)', () => {
+    const below = `xsk_live_${'a'.repeat(15)}`
+    expect(redactSensitiveData(`id=${below}`)).toBe(`id=${below}`)
   })
 
-  it('DOES redact a body exactly at the minimum (upper boundary)', () => {
-    const atMin = `sk_live_${'a'.repeat(24)}`
-    expect(redactSensitiveData(`key=${atMin}`)).toBe('key=sk_live_[REDACTED]')
+  it('DOES redact a glued tail exactly at the 16 minimum (upper boundary)', () => {
+    const atMin = `xsk_live_${'a'.repeat(16)}`
+    expect(redactSensitiveData(`id=${atMin}`)).toBe('id=xsk_live_[REDACTED]')
+  })
+
+  it('DOES redact a standalone short sk_live_ value (truncated key)', () => {
+    expect(redactSensitiveData('key=sk_live_tooshort')).toBe('key=sk_live_[REDACTED]')
+  })
+
+  it('redacts a full key glued to a word (the SMI-6840 leading-\\b gap)', () => {
+    const key = `sk_live_${'Ab-_9'.repeat(8)}xyz`
+    expect(redactSensitiveData(`prefix=foo${key}`)).toBe('prefix=foosk_live_[REDACTED]')
+  })
+
+  it('is idempotent: redacting twice never stacks markers', () => {
+    const once = redactSensitiveData(`key=sk_live_${'a'.repeat(43)}`)
+    expect(redactSensitiveData(once)).toBe(once)
+    expect(once).toBe('key=sk_live_[REDACTED]')
+  })
+
+  it('stays case-exact for sk_live_ (SK_LIVE_ is never a valid key)', () => {
+    const upper = `SK_LIVE_${'a'.repeat(43)}`
+    expect(redactSensitiveData(`v=${upper}`)).toBe(`v=${upper}`)
   })
 })

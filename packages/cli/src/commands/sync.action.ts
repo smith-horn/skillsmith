@@ -26,6 +26,7 @@ import chalk from 'chalk'
 import ora from 'ora'
 import {
   SyncConfigRepository,
+  personalCredentialOrUndefined,
   resolveSessionTier,
   SessionTierAuthError,
   SessionTierTransientError,
@@ -96,7 +97,7 @@ async function requireSyncTier(): Promise<void> {
     }
   }
 
-  if (process.env['SKILLSMITH_API_KEY']) {
+  if (personalCredentialOrUndefined(process.env['SKILLSMITH_API_KEY'], 'SKILLSMITH_API_KEY')) {
     return // Cannot resolve offline; rely on the server's 403.
   }
 

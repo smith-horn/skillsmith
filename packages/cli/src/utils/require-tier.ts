@@ -32,6 +32,7 @@ import {
   getApiBaseUrl,
   getApiKey,
   loadCredentials,
+  personalCredentialOrUndefined,
   resolveSessionTier,
   SessionTierAuthError,
   SessionTierTransientError,
@@ -294,7 +295,9 @@ async function resolveViaSession(): Promise<EffectiveTierResult> {
  * `requireTier()` below for the fail-closed default).
  */
 export async function resolveEffectiveTier(): Promise<EffectiveTierResult> {
-  if (process.env['SKILLSMITH_LICENSE_KEY']) {
+  if (
+    personalCredentialOrUndefined(process.env['SKILLSMITH_LICENSE_KEY'], 'SKILLSMITH_LICENSE_KEY')
+  ) {
     return definitiveResult('license-key', await getLicenseStatus())
   }
 
@@ -366,7 +369,9 @@ export async function requireTier(minimumTier: LicenseTier): Promise<void> {
   // Fail-secure (SKILLSMITH_LICENSE_KEY path, unchanged): key present +
   // validation failure → block. Never silently fall back to community when a
   // key was supplied.
-  const hasLicenseKey = Boolean(process.env['SKILLSMITH_LICENSE_KEY'])
+  const hasLicenseKey = Boolean(
+    personalCredentialOrUndefined(process.env['SKILLSMITH_LICENSE_KEY'], 'SKILLSMITH_LICENSE_KEY')
+  )
   if (hasLicenseKey && !status.valid) {
     throw new Error(
       `License validation failed. ` +

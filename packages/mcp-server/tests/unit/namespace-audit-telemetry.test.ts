@@ -274,3 +274,67 @@ describe('emitAuditCompleteEvent — negative-space (decision #7)', () => {
     expect(rawBody).toContain('"audit_mode":"preventative"')
   })
 })
+
+// SMI-7372 fixtures: built from parts so no complete credential literal sits in source.
+const ORG_KEY = 'sk_org_' + 'Ab3_-xY9' + 'q'.repeat(35)
+const LIVE_KEY = 'sk_live_' + 'A'.repeat(43)
+
+describe('emitAuditCompleteEvent — org credential (SMI-7372)', () => {
+  const ctx: AuditCompleteContext = {
+    tier: 'team',
+    audit_mode: 'preventative',
+    resolved_auto: 0,
+    resolved_manual: 0,
+    resolved_skipped: 0,
+  } as AuditCompleteContext
+  const empty = {
+    exactCollisions: [],
+    genericFlags: [],
+    semanticCollisions: [],
+  } as unknown as InventoryAuditResult
+  const origTelemetry = process.env.SKILLSMITH_TELEMETRY
+  const origKey = process.env.SKILLSMITH_API_KEY
+
+  beforeEach(() => {
+    delete process.env.SKILLSMITH_TELEMETRY
+    delete process.env.SKILLSMITH_API_KEY
+    vi.spyOn(console, 'warn').mockImplementation(() => {})
+  })
+
+  afterEach(() => {
+    if (origTelemetry === undefined) delete process.env.SKILLSMITH_TELEMETRY
+    else process.env.SKILLSMITH_TELEMETRY = origTelemetry
+    if (origKey === undefined) delete process.env.SKILLSMITH_API_KEY
+    else process.env.SKILLSMITH_API_KEY = origKey
+    vi.restoreAllMocks()
+  })
+
+  it('control: a personal key yields a hashed anonymous_id', async () => {
+    const fetchImpl = vi.fn().mockResolvedValue(new Response('{}'))
+    const body = await emitAuditCompleteEvent(empty, ctx, {
+      apiKey: LIVE_KEY,
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+    })
+    expect(JSON.parse(body as string).anonymous_id).toMatch(/^[0-9a-f]{64}$/)
+    expect(fetchImpl).toHaveBeenCalledTimes(1)
+  })
+
+  it('an org credential in opts.apiKey produces no actor hash and is never sent', async () => {
+    const fetchImpl = vi.fn().mockResolvedValue(new Response('{}'))
+    const body = await emitAuditCompleteEvent(empty, ctx, {
+      apiKey: ORG_KEY,
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+    })
+    expect(JSON.parse(body as string).anonymous_id).toBeNull()
+    expect(JSON.stringify(fetchImpl.mock.calls)).not.toContain('sk_org_')
+  })
+
+  it('an org credential in SKILLSMITH_API_KEY produces no actor hash', async () => {
+    process.env.SKILLSMITH_API_KEY = ORG_KEY
+    const fetchImpl = vi.fn().mockResolvedValue(new Response('{}'))
+    const body = await emitAuditCompleteEvent(empty, ctx, {
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+    })
+    expect(JSON.parse(body as string).anonymous_id).toBeNull()
+  })
+})

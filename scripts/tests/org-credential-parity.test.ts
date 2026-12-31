@@ -1,19 +1,22 @@
 /**
- * SMI-7372 (D1/D2): twin parity. One shared case table runs through the
- * website copy (src/lib/org-credential.ts) and the edge copy
+ * SMI-7372 (D1/D2): three-way twin parity. One shared case table runs through
+ * the core copy (packages/core/src/security/org-credential.ts, PR 1b), the
+ * website copy (packages/website/src/lib/org-credential.ts; the website does not
+ * depend on @skillsmith/core) and the edge copy
  * (supabase/functions/_shared/org-credential.ts, no Deno imports). Every case
- * must give identical results from both, and the table must match the
- * expected value, so two copies drifting together still fail.
+ * must match the expected value in every copy, so copies drifting together
+ * still fail. Core and website always run; edge skips when git-crypt is locked.
  */
 
 import { describe, it, expect } from 'vitest'
 import { fileURLToPath } from 'node:url'
 import { importDecrypted } from './lib/git-crypt-lock.ts'
 import * as web from '../../packages/website/src/lib/org-credential.ts'
+import * as core from '../../packages/core/src/security/org-credential.ts'
 
 // SMI-7298 / audit Check 80: the edge copy lives under git-crypt-encrypted supabase/functions, so it
 // is loaded through importDecrypted, never a static import (a locked lane must skip, not fail).
-const SUITE = 'org-credential twin parity (web vs edge)'
+const SUITE = 'org-credential twin parity (core, web, edge)'
 const edge = await importDecrypted(
   fileURLToPath(new URL('../../supabase/functions/_shared/org-credential.ts', import.meta.url)),
   SUITE,
@@ -104,26 +107,42 @@ const H: Array<[string, unknown, boolean]> = [
   ['number', 42, false],
 ]
 
+describe('carriesOrgCredential parity, core and web (D1)', () => {
+  it.each(D1)('%s', (_name, value, expected) => {
+    expect(core.carriesOrgCredential(value)).toBe(expected)
+    expect(web.carriesOrgCredential(value)).toBe(expected)
+  })
+})
+
+describe('headerCarriesOrgCredential parity, core and web (header-only)', () => {
+  it.each(H)('%s', (_name, value, expected) => {
+    expect(core.headerCarriesOrgCredential(value)).toBe(expected)
+    expect(web.headerCarriesOrgCredential(value)).toBe(expected)
+  })
+})
+
+describe('parseBearer parity, core and web (D2)', () => {
+  it.each(D2)('%s', (_name, header, expected) => {
+    expect(core.parseBearer(header)).toBe(expected)
+    expect(web.parseBearer(header)).toBe(expected)
+  })
+})
+
 if (edge) {
-  describe('carriesOrgCredential parity (D1)', () => {
+  describe('carriesOrgCredential parity, edge (D1)', () => {
     it.each(D1)('%s', (_name, value, expected) => {
-      expect(web.carriesOrgCredential(value)).toBe(expected)
       expect(edge.carriesOrgCredential(value)).toBe(expected)
-      expect(web.carriesOrgCredential(value)).toBe(edge.carriesOrgCredential(value))
     })
   })
 
-  describe('headerCarriesOrgCredential parity (header-only)', () => {
+  describe('headerCarriesOrgCredential parity, edge (header-only)', () => {
     it.each(H)('%s', (_name, value, expected) => {
-      expect(web.headerCarriesOrgCredential(value)).toBe(expected)
       expect(edge.headerCarriesOrgCredential(value)).toBe(expected)
-      expect(web.headerCarriesOrgCredential(value)).toBe(edge.headerCarriesOrgCredential(value))
     })
   })
 
-  describe('parseBearer parity (D2)', () => {
+  describe('parseBearer parity, edge (D2)', () => {
     it.each(D2)('%s', (_name, header, expected) => {
-      expect(web.parseBearer(header)).toBe(expected)
       expect(edge.parseBearer(header)).toBe(expected)
     })
   })

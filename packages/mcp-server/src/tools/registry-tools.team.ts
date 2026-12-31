@@ -53,7 +53,7 @@
  * file's own header comment for why RLS, not this module, is the enforcement point.
  */
 
-import { getApiKey } from '@skillsmith/core'
+import { getApiKey, personalCredentialOrUndefined } from '@skillsmith/core'
 import { getSupabaseClient } from '../supabase-client.js'
 import { readLicenseKey } from './team-resolver.js'
 
@@ -121,7 +121,12 @@ export function describeCredentialSource(source: RegistryCredentialSource): stri
  * for the VALUE; this only decides which branch of it won, for display purposes.
  */
 function resolveCredentialWithSource(): { key: string; source: RegistryCredentialSource } | null {
-  const licenseEnv = process.env.SKILLSMITH_LICENSE_KEY
+  // SMI-7372: an org credential in the license env slot does not win; readLicenseKey() has
+  // already skipped it, so the label must be derived from the same filtered view.
+  const licenseEnv = personalCredentialOrUndefined(
+    process.env.SKILLSMITH_LICENSE_KEY,
+    'SKILLSMITH_LICENSE_KEY'
+  )
   const envKey = readLicenseKey()
   if (envKey) {
     const source: RegistryCredentialSource =

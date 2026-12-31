@@ -23,7 +23,11 @@ import {
 // SMI-6098: loadCredentials mocked to resolve null (no device session) by
 // default, matching this file's scenarios — none of them exercise the
 // session-token path, covered separately in license.tier.test.ts.
-vi.mock('@skillsmith/core', () => ({
+// SMI-7372: keep the REAL org-credential guard so these suites exercise it; every other export stays mocked.
+vi.mock('@skillsmith/core', async (importOriginal) => ({
+  personalCredentialOrUndefined: (await importOriginal<typeof import('@skillsmith/core')>())
+    .personalCredentialOrUndefined,
+  isOrgCredential: (await importOriginal<typeof import('@skillsmith/core')>()).isOrgCredential,
   getApiKey: vi.fn(),
   getApiBaseUrl: vi.fn(() => 'https://api.test.example/functions/v1'),
   loadCredentials: vi.fn().mockResolvedValue(null),

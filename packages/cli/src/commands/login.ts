@@ -13,6 +13,8 @@ import {
   storeCredentials,
   storeApiKey,
   isValidApiKeyFormat,
+  isOrgCredential,
+  personalCredentialOrUndefined,
   type TokenCredentials,
 } from '@skillsmith/core'
 import { getCliLogger } from '../cli-logger.js'
@@ -116,7 +118,10 @@ async function tryOpenBrowser(url: string): Promise<boolean> {
 
 // Returns the legacy sk_live_* key from env or config file, or null.
 function detectLegacyKey(): string | null {
-  const envKey = process.env['SKILLSMITH_API_KEY']
+  const envKey = personalCredentialOrUndefined(
+    process.env['SKILLSMITH_API_KEY'],
+    'SKILLSMITH_API_KEY'
+  )
   if (envKey && /^sk_live_/.test(envKey)) return envKey
   const cfgKey = getApiKey()
   if (cfgKey && /^sk_live_/.test(cfgKey)) return cfgKey
@@ -337,6 +342,18 @@ async function runPasteLegacyFlow(): Promise<void> {
         mask: '*',
       })
       console.log(chalk.dim(`  Received ${raw.length} characters — validating…`))
+      // SMI-7372: an organization credential is for the org admin API only. Refuse it
+      // before storing, never echo it, and do not retry (re-pasting would not help).
+      if (isOrgCredential(raw)) {
+        logger.error(
+          chalk.red(
+            'That is an organization credential (sk_org_), which only the organization admin ' +
+              'API accepts. Use a personal API key (sk_live_) from ' +
+              'https://skillsmith.app/account/cli-token or run `skillsmith login` for device login.'
+          )
+        )
+        process.exit(EXIT.generic)
+      }
       if (!isValidApiKeyFormat(raw)) {
         attempts++
         if (attempts < 3) {

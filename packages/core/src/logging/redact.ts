@@ -44,10 +44,8 @@ const SENSITIVE_PATTERNS: Array<{ pattern: RegExp; replacement: string }> = [
   { pattern: /\b(ghr_[a-zA-Z0-9]{36})\b/g, replacement: 'ghr_[REDACTED]' },
   // Linear API keys
   { pattern: /\b(lin_api_[a-zA-Z0-9]{32,})\b/g, replacement: 'lin_api_[REDACTED]' },
-  // Skillsmith's own `sk_live_` keys are base64url, so this class must include `-` and `_` and
-  // must NOT end in `\b`. Do not narrow it back to `[a-zA-Z0-9]` and do not re-add a trailing
-  // boundary; `redact.test.ts` pins both, and the `{24,}` minimum at each side. Why: SMI-6840.
-  { pattern: /\b(sk_live_[A-Za-z0-9_-]{24,})/g, replacement: 'sk_live_[REDACTED]' },
+  // Skillsmith's own `sk_live_` and `sk_org_` keys are handled by `redactSkillsmithKeys` below,
+  // which runs first (SMI-7372 PR 1b; it replaced the SMI-6840 `\b(sk_live_...{24,})` rule).
   // Stripe's own prefixes. Left untouched and unexamined -- their real key alphabet is not known
   // here, so these are neither vouched for nor safe to widen without checking. See SMI-6840.
   { pattern: /\b(sk_test_[a-zA-Z0-9]{24,})\b/g, replacement: 'sk_test_[REDACTED]' },
@@ -100,12 +98,52 @@ const SENSITIVE_PATTERNS: Array<{ pattern: RegExp; replacement: string }> = [
 ]
 
 /**
+ * SMI-7372 PR 1b (D8): the edge rule from supabase/functions/_shared/redact-credentials.ts,
+ * ported unchanged. Per prefix P: a standalone P (not preceded by an alphanumeric) is redacted
+ * at any body length; a P glued inside a word only with a 16+ char tail (real keys have 43).
+ * The SMI-6840 rule it replaced had a leading `\b` and a 24-char minimum, so `foosk_live_<43>`
+ * leaked and `sk_live_short` passed. The body class is base64url (`-` and `_` included), with no
+ * trailing boundary, so a key is never cut short at a hyphen (SMI-6840).
+ *
+ * Org keys: lowercase `sk_org_` matches as above; any other casing matches when not preceded by
+ * a base64url character, or anywhere with exactly a 43-char body, so `Disk_Org_Cleanup` is left
+ * alone. Accepted residual: a non-lowercase prefix glued on both sides (`keySK_ORG_<43>more`).
+ * The marker is always lowercase `<prefix>[REDACTED]`. `sk_live_` stays case-exact.
+ */
+const KEY_RUN = '[A-Za-z0-9_-]'
+const ORG_ANY_CASE = '[sS][kK]_[oO][rR][gG]_'
+const ORG_KEY_PATTERN = new RegExp(
+  `(?<!${KEY_RUN})${ORG_ANY_CASE}${KEY_RUN}*|${ORG_ANY_CASE}${KEY_RUN}{43}(?!${KEY_RUN})` +
+    `|(?<![A-Za-z0-9])sk_org_${KEY_RUN}*|sk_org_${KEY_RUN}{16,}`,
+  'g'
+)
+const LIVE_KEY_PATTERN = new RegExp(
+  `(?<![A-Za-z0-9])sk_live_${KEY_RUN}*|sk_live_${KEY_RUN}{16,}`,
+  'g'
+)
+const KEY_MARK = '[REDACTED]'
+
+/**
+ * Idempotent: a bare prefix already followed by the marker is left alone, so redacting twice
+ * never stacks markers. A match with any body is always rewritten.
+ */
+function redactSkillsmithKeys(text: string): string {
+  const apply = (input: string, pattern: RegExp, prefix: string): string =>
+    input.replace(pattern, (match: string, offset: number) =>
+      match.toLowerCase() === prefix && input.startsWith(KEY_MARK, offset + match.length)
+        ? match
+        : `${prefix}${KEY_MARK}`
+    )
+  return apply(apply(text, ORG_KEY_PATTERN, 'sk_org_'), LIVE_KEY_PATTERN, 'sk_live_')
+}
+
+/**
  * SMI-883: Redact sensitive data from text before logging
  * Exported for testing purposes
  */
 export function redactSensitiveData(text: string): string {
   if (!text) return text
-  let redacted = text
+  let redacted = redactSkillsmithKeys(text)
   for (const { pattern, replacement } of SENSITIVE_PATTERNS) {
     // Reset lastIndex for global regex patterns to ensure all matches are found
     pattern.lastIndex = 0

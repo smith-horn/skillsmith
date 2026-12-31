@@ -160,7 +160,11 @@ vi.mock('../src/utils/open-database.js', () => ({
 // tests below can assert `enable()`/`disable()` were (not) reached, without
 // exercising the real SQLite-backed repository against the fake `db` object
 // the `openCliDatabase` mock above returns.
-vi.mock('@skillsmith/core', () => ({
+// SMI-7372: keep the REAL org-credential guard so these suites exercise it; every other export stays mocked.
+vi.mock('@skillsmith/core', async (importOriginal) => ({
+  personalCredentialOrUndefined: (await importOriginal<typeof import('@skillsmith/core')>())
+    .personalCredentialOrUndefined,
+  isOrgCredential: (await importOriginal<typeof import('@skillsmith/core')>()).isOrgCredential,
   SyncConfigRepository: function SyncConfigRepository(this: unknown, _db: unknown) {
     ;(this as { enable: () => void }).enable = mocks.syncConfigEnable
     ;(this as { disable: () => void }).disable = mocks.syncConfigDisable
@@ -549,6 +553,55 @@ describe('SMI-6236 F-2: requireSyncTier() credential resolution', () => {
       'process.exit called'
     )
 
+    expect(mocks.requireTier).toHaveBeenCalledWith('team')
+    expect(mocks.runRegistrySync).not.toHaveBeenCalled()
+  })
+})
+
+// SMI-7372 fixtures: built from parts so no complete credential literal sits in source.
+const ORG_KEY = 'sk_org_' + 'Ab3_-xY9' + 'q'.repeat(35)
+const LIVE_KEY = 'sk_live_' + 'A'.repeat(43)
+
+describe('SMI-7372: requireSyncTier() ignores an org credential in SKILLSMITH_API_KEY', () => {
+  let exitSpy: ReturnType<typeof vi.spyOn>
+
+  beforeEach(() => {
+    vi.clearAllMocks()
+    console.log = mockConsoleLog
+    console.error = mockConsoleError
+    process.exitCode = undefined
+    vi.spyOn(console, 'warn').mockImplementation(() => {})
+    exitSpy = vi.spyOn(process, 'exit').mockImplementation((() => {
+      throw new Error('process.exit called')
+    }) as never)
+  })
+
+  afterEach(() => {
+    console.log = originalConsoleLog
+    console.error = originalConsoleError
+    process.exitCode = undefined
+    delete process.env['SKILLSMITH_API_KEY']
+    exitSpy.mockRestore()
+  })
+
+  it('control: a personal key skips the offline requireTier check', async () => {
+    process.env['SKILLSMITH_API_KEY'] = LIVE_KEY
+    mocks.requireTier.mockRejectedValue(new Error('requireTier must not be called'))
+    mocks.runRegistrySync.mockResolvedValue(
+      makeResult({ success: true, totalProcessed: 1, skillsAdded: 1 })
+    )
+    const { createSyncCommand } = await import('../src/commands/sync.js')
+    await createSyncCommand().parseAsync(['node', 'test', '--yes'])
+    expect(mocks.requireTier).not.toHaveBeenCalled()
+  })
+
+  it('an org credential is treated as no key: falls back to the offline requireTier(team) check', async () => {
+    process.env['SKILLSMITH_API_KEY'] = ORG_KEY
+    mocks.requireTier.mockRejectedValue(new Error('This feature requires team tier or higher'))
+    const { createSyncCommand } = await import('../src/commands/sync.js')
+    await expect(createSyncCommand().parseAsync(['node', 'test'])).rejects.toThrow(
+      'process.exit called'
+    )
     expect(mocks.requireTier).toHaveBeenCalledWith('team')
     expect(mocks.runRegistrySync).not.toHaveBeenCalled()
   })

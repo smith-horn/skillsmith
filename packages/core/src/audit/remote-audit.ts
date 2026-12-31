@@ -1,6 +1,7 @@
 import { createHmac } from 'node:crypto'
 import { getApiKey } from '../config/index.js'
 import { getOrCreateInstallId } from '../config/device-identity.js'
+import { isOrgCredential } from '../security/org-credential.js'
 
 export interface InstallEventPayload {
   skillId: string
@@ -345,7 +346,8 @@ export function emitToolCallEvent(payload: ToolCallEventPayload): void {
   if (isDisabled()) return
 
   const identity = telemetryIdentityProvider?.()
-  if (!identity) {
+  // SMI-7372 PR 1b: an org credential is never sent as the telemetry bearer; skip as unidentified.
+  if (!identity || isOrgCredential(identity.accessToken)) {
     emitStats.skippedNoIdentity++
     return
   }

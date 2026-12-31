@@ -14,6 +14,7 @@
  * key shape ever reaches the client-shipped bundle.
  */
 import { getSupabaseConfig } from './supabase-config'
+import { headerCarriesOrgCredential } from './org-credential'
 
 /**
  * Returns the dedicated internal API key used to authenticate the website's
@@ -63,5 +64,9 @@ import { getSupabaseConfig } from './supabase-config'
  * lookup in the compiled output instead of a build-time-frozen constant.
  */
 export function getWebsiteSsrApiKey(): string {
-  return process.env.SKILLSMITH_WEBSITE_SSR_API_KEY || getSupabaseConfig().anonKey
+  const ssrKey = process.env.SKILLSMITH_WEBSITE_SSR_API_KEY
+  // SMI-7372 PR 1b (D9): an org credential is never sent as the SSR personal key; the anon
+  // key is used instead, exactly as when the secret is unset. The value is never logged.
+  if (ssrKey && headerCarriesOrgCredential(ssrKey)) return getSupabaseConfig().anonKey
+  return ssrKey || getSupabaseConfig().anonKey
 }

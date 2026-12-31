@@ -238,6 +238,20 @@ describe('emitToolCallEvent', () => {
     expect(getTelemetryEmitStats().skippedNoIdentity).toBe(1)
   })
 
+  it('SMI-7372: never sends an org credential as the bearer; skips as unidentified', async () => {
+    setTelemetryIdentityProvider(() => ({ accessToken: 'sk_org_' + 'Ab3_-xY9' + 'q'.repeat(35) }))
+    emitToolCallEvent(basePayload)
+    await flush()
+    expect(fetchSpy).not.toHaveBeenCalled()
+    expect(getTelemetryEmitStats().skippedNoIdentity).toBe(1)
+
+    // Positive control through the same path: a normal access token is sent.
+    setTelemetryIdentityProvider(() => ({ accessToken: 'eyJ.a.b' }))
+    emitToolCallEvent(basePayload)
+    await flush()
+    expect(fetchSpy).toHaveBeenCalledTimes(1)
+  })
+
   it('skips entirely when the provider returns null (no cached credential yet)', async () => {
     setTelemetryIdentityProvider(() => null)
     emitToolCallEvent(basePayload)

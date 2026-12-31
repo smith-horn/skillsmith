@@ -73,3 +73,35 @@ describe('licenseKeyFingerprint() — credential source (SMI-6622 round 2)', () 
     expect(licenseKeyFingerprint()).toBeNull()
   })
 })
+
+// SMI-7372 fixtures: built from parts so no complete credential literal sits in source.
+const ORG_KEY = 'sk_org_' + 'Ab3_-xY9' + 'q'.repeat(35)
+const LIVE_KEY = 'sk_live_' + 'A'.repeat(43)
+
+describe('licenseKeyFingerprint() — org credential (SMI-7372)', () => {
+  const origLicense = process.env.SKILLSMITH_LICENSE_KEY
+  const origApiKey = process.env.SKILLSMITH_API_KEY
+
+  afterEach(() => {
+    if (origLicense === undefined) delete process.env.SKILLSMITH_LICENSE_KEY
+    else process.env.SKILLSMITH_LICENSE_KEY = origLicense
+    if (origApiKey === undefined) delete process.env.SKILLSMITH_API_KEY
+    else process.env.SKILLSMITH_API_KEY = origApiKey
+    rmSync(configPath(), { force: true })
+  })
+
+  it('control: a personal key passed as the argument is fingerprinted', () => {
+    expect(licenseKeyFingerprint(LIVE_KEY)).toMatch(/^[0-9a-f]{12}$/)
+  })
+
+  it('an org credential passed as the argument is never fingerprinted', () => {
+    expect(licenseKeyFingerprint(ORG_KEY)).toBeNull()
+  })
+
+  it('an org credential in the env chain is never fingerprinted', () => {
+    delete process.env.SKILLSMITH_LICENSE_KEY
+    process.env.SKILLSMITH_API_KEY = ORG_KEY
+    rmSync(configPath(), { force: true })
+    expect(licenseKeyFingerprint()).toBeNull()
+  })
+})

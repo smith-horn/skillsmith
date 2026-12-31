@@ -45,7 +45,7 @@
  *    own Supabase JWT, stored by `skillsmith login` (SMI-4402) and refreshed on expiry.
  */
 
-import { resolveFreshAccessToken } from '@skillsmith/core'
+import { resolveFreshAccessToken, personalCredentialOrUndefined } from '@skillsmith/core'
 import { getSupabaseClient, isSupabaseConfigured } from '../supabase-client.js'
 
 /**
@@ -73,12 +73,18 @@ interface MinimalSupabaseClient {
  * call sites pass `licenseKey ?? ''` and rely on that.
  */
 export function readLicenseKey(explicit?: string): string | null {
-  const licenseEnv = process.env.SKILLSMITH_LICENSE_KEY
-  const fromEnv =
-    licenseEnv !== undefined && licenseEnv.length > 0
-      ? licenseEnv
-      : (process.env.SKILLSMITH_API_KEY ?? '')
-  const raw = explicit ?? fromEnv
+  // SMI-7372: an org credential (sk_org_) in any slot is treated as absent, so the chain
+  // falls through to the next source exactly as if the slot were empty.
+  const licenseEnv = personalCredentialOrUndefined(
+    process.env.SKILLSMITH_LICENSE_KEY,
+    'SKILLSMITH_LICENSE_KEY'
+  )
+  const apiKeyEnv = personalCredentialOrUndefined(
+    process.env.SKILLSMITH_API_KEY,
+    'SKILLSMITH_API_KEY'
+  )
+  const fromEnv = licenseEnv !== undefined && licenseEnv.length > 0 ? licenseEnv : (apiKeyEnv ?? '')
+  const raw = personalCredentialOrUndefined(explicit, 'explicit license key') ?? fromEnv
   return raw.length > 0 ? raw : null
 }
 
