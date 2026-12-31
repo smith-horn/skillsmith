@@ -103,8 +103,12 @@ export function errCode(err: unknown): string {
 /**
  * SIGKILL a timed-out tool's whole process group. Tools run `detached`, so
  * each is its own group leader and every descendant it forked shares the
- * group, even after it is reparented. Only called for a child that did not
- * finish: a finished child's group id is never signalled.
+ * group, even after it is reparented. Only called for a child that timed out.
+ * In the sync path spawnSync has already SIGKILLed and reaped the leader, so
+ * this reaches the descendants it left behind. POSIX does not reuse a PID
+ * while a process group with that ID still has members, so if any remain
+ * the signal can only reach them. If none remain, the call is ESRCH unless
+ * the PID was reused, in those few microseconds, by a new group leader.
  */
 export function killGroup(pid: number | undefined): void {
   if (!pid || pid <= 0) return

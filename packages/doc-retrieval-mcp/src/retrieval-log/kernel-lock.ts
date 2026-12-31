@@ -94,6 +94,12 @@ export function kernelLockDetection(deps?: Partial<KernelLockDeps>): KernelLockD
 
 type Step = KernelLockResult | 'retry'
 
+/** Pause between identity retries, so a file replaced over and over does not spawn a tool per loop. */
+export const RETRY_PAUSE_MS = 25
+const pauseFor = (deadline: number): number =>
+  Math.max(0, Math.min(RETRY_PAUSE_MS, deadline - Date.now()))
+const PAUSE_CELL = new Int32Array(new SharedArrayBuffer(4))
+
 /** After exit 0: keep the fd only if it is still the file at `file`. */
 function afterLocked(fd: number, file: string, d: KernelLockDeps): Step {
   const same = compareIdentity(fd, file, d)
@@ -175,6 +181,7 @@ export function acquireKernelLockSync(
     const step = attemptSync(tool, file, deadline, d)
     if (step !== 'retry') return step
     if (Date.now() >= deadline) return BUSY
+    Atomics.wait(PAUSE_CELL, 0, 0, pauseFor(deadline))
   }
 }
 
@@ -196,6 +203,7 @@ export async function acquireKernelLock(
     const step = await attemptAsync(tool, file, deadline, d)
     if (step !== 'retry') return step
     if (Date.now() >= deadline) return BUSY
+    await new Promise((r) => setTimeout(r, pauseFor(deadline)))
   }
 }
 

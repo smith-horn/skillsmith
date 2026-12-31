@@ -27,6 +27,7 @@ import { join } from 'node:path'
 
 import {
   busyStatus,
+  defaultKernelLockDeps,
   errCode,
   runToolSync,
   safeClose,
@@ -148,6 +149,17 @@ export function probeTool(tool: KernelLockTool, deps: KernelLockDeps): ProbeResu
 let cache: { key: string; tool: KernelLockTool | null; detail: string } | null = null
 
 /**
+ * True when every dep is Node's own. Only such a probe may write the cache:
+ * a verdict reached through injected fakes describes the fakes, not this host,
+ * and caching it would hand it to every later caller on the same PATH.
+ */
+function usesDefaultDeps(deps: KernelLockDeps): boolean {
+  return (Object.keys(defaultKernelLockDeps) as (keyof KernelLockDeps)[]).every(
+    (k) => deps[k] === defaultKernelLockDeps[k]
+  )
+}
+
+/**
  * Which kernel lock tool works on this host, probed once per process (per
  * seam and PATH) and cached when conclusive.
  *
@@ -167,12 +179,13 @@ export function detectKernelLockTool(deps: KernelLockDeps): KernelLockDetection 
   if (cache && cache.key === key) {
     return { tool: cache.tool, conclusive: true, detail: cache.detail }
   }
+  const cacheable = usesDefaultDeps(deps)
   const candidates: KernelLockTool[] = force === 'lockf' ? ['lockf'] : ['flock', 'lockf']
   const notes: string[] = []
   for (const candidate of candidates) {
     const probe = probeTool(candidate, deps)
     if (probe.verdict === 'accepted') {
-      cache = { key, tool: candidate, detail: probe.detail }
+      if (cacheable) cache = { key, tool: candidate, detail: probe.detail }
       return { tool: candidate, conclusive: true, detail: probe.detail }
     }
     if (probe.verdict === 'inconclusive') {
@@ -181,6 +194,6 @@ export function detectKernelLockTool(deps: KernelLockDeps): KernelLockDetection 
     notes.push(probe.detail)
   }
   const detail = `no kernel lock tool (flock or lockf fd form): ${notes.join('; ')}`
-  cache = { key, tool: null, detail }
+  if (cacheable) cache = { key, tool: null, detail }
   return { tool: null, conclusive: true, detail }
 }

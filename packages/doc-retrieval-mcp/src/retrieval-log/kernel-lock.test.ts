@@ -45,6 +45,7 @@ import {
   kernelLockStillHeld,
   kernelLockTool,
   releaseKernelLock,
+  RETRY_PAUSE_MS,
   type KernelLockDeps,
   type KernelLockResult,
 } from './kernel-lock.js'
@@ -651,25 +652,22 @@ describe('N15 probe hardening', () => {
     const state = newDir()
     withPath(
       fakeRealBin(
-        `if [ ! -e '${state}/called' ]; then : > '${state}/called'; kill -9 $$; fi\nexec "$REAL" "$@"`
+        `echo x >> '${state}/runs'\nif [ ! -e '${state}/called' ]; then : > '${state}/called'; kill -9 $$; fi\nexec "$REAL" "$@"`
       )
     )
+    // The fake tool counts its own runs, so every probe here uses Node's own
+    // deps: only those may write the cache (N16).
+    const runs = (): number => readFileSync(join(state, 'runs'), 'utf8').split('\n').length - 1
     const first = kernelLockDetection()
     expect(first.detail).toContain('killed by SIGKILL')
     expect([first.tool, first.conclusive]).toEqual([null, false])
-    let calls = 0
-    const counting: Partial<KernelLockDeps> = {
-      spawnSync: (c, a, o) => {
-        calls++
-        return spawnSync(c, [...a], o)
-      },
-    }
-    const second = kernelLockDetection(counting)
+    const afterFirst = runs()
+    const second = kernelLockDetection()
     expect([second.tool, second.conclusive]).toEqual([HOST_TOOL, true])
-    expect(calls).toBeGreaterThan(0) // probed again: the failure was not cached
-    calls = 0
-    expect(kernelLockDetection(counting).tool).toBe(HOST_TOOL)
-    expect(calls).toBe(0) // the accepted result is cached
+    const afterSecond = runs()
+    expect(afterSecond).toBeGreaterThan(afterFirst) // probed again: the failure was not cached
+    expect(kernelLockDetection().tool).toBe(HOST_TOOL)
+    expect(runs()).toBe(afterSecond) // the accepted result is cached
   })
 
   it('H18 no temp dir: inconclusive, not cached; once the cause is gone the tool is accepted', () => {
@@ -689,4 +687,68 @@ describe('N15 probe hardening', () => {
     const det = kernelLockDetection()
     expect([det.tool, det.conclusive]).toEqual([HOST_TOOL, true])
   }, 20_000)
+})
+
+describe('N16 a probe through injected deps never writes the detection cache (governance L1)', () => {
+  const always0: KernelLockDeps['spawnSync'] = () => ({ pid: 0, status: 0, signal: null })
+
+  it('a fake-driven verdict is not handed to a later default caller on the same PATH', () => {
+    expect(HOST_TOOL).not.toBeNull()
+    withPath(newDir()) // a fresh cache key
+    const faked = kernelLockDetection({ spawnSync: always0 })
+    // Positive control: the fakes really drove the probe (an always-0 tool is rejected).
+    expect([faked.tool, faked.conclusive]).toEqual([null, true])
+    expect(kernelLockTool()).toBe(HOST_TOOL)
+  })
+
+  it('control: a default probe does cache, and injected deps still read that verdict', () => {
+    withPath(newDir())
+    expect(kernelLockTool()).toBe(HOST_TOOL)
+    const throwing: Partial<KernelLockDeps> = {
+      spawnSync: () => {
+        throw new Error('the probe must not run again')
+      },
+    }
+    expect(kernelLockDetection(throwing).tool).toBe(HOST_TOOL)
+  })
+})
+
+describe('N17 identity retries pause between attempts (governance L3)', () => {
+  const WAIT_MS = 300
+  const CEILING = Math.ceil(WAIT_MS / RETRY_PAUSE_MS) + 2
+  let ino = 0n
+  // Every stat sees a different file, so each locked attempt fails the identity check.
+  const movingStat: KernelLockDeps['statSync'] = () => ({ dev: 1n, ino: ++ino })
+
+  it('sync: a file that keeps changing gets a bounded number of attempts, then busy', () => {
+    expect(kernelLockTool()).toBe(HOST_TOOL) // cached, so the fakes reach acquire only
+    let calls = 0
+    const r = acquireKernelLockSync(join(newDir(), 'l'), WAIT_MS, {
+      statSync: movingStat,
+      spawnSync: () => {
+        calls++
+        return { pid: 0, status: 0, signal: null }
+      },
+    })
+    expect(r).toEqual({ ok: false, reason: 'busy' })
+    expect(calls).toBeGreaterThanOrEqual(3) // it did retry
+    expect(calls).toBeLessThanOrEqual(CEILING)
+  })
+
+  it('async: the same bound holds without blocking the event loop', async () => {
+    expect(kernelLockTool()).toBe(HOST_TOOL)
+    let calls = 0
+    const r = await acquireKernelLock(join(newDir(), 'l'), WAIT_MS, {
+      statSync: movingStat,
+      spawn: () => {
+        calls++
+        const e = new EventEmitter()
+        setImmediate(() => e.emit('exit', 0, null))
+        return e as unknown as ReturnType<KernelLockDeps['spawn']>
+      },
+    })
+    expect(r).toEqual({ ok: false, reason: 'busy' })
+    expect(calls).toBeGreaterThanOrEqual(3)
+    expect(calls).toBeLessThanOrEqual(CEILING)
+  })
 })
