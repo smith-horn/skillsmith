@@ -12,6 +12,8 @@ on:
       - 'packages/website/**'
       - 'scripts/ci/use-lockfile-vercel.sh'
       - 'scripts/ci/vercel-cli-digest.cjs'
+      - 'scripts/check-website-ssr-key-leak.mjs'
+      - '.github/workflows/website-preview-pr.yml'
 
 concurrency:
   group: website-preview-${{ github.ref }}
@@ -77,6 +79,8 @@ jobs:
           "$GITHUB_WORKSPACE/node_modules/.bin/vercel" pull --yes --environment=preview --token "$VERCEL_TOKEN"
           ( set -o pipefail; "$GITHUB_WORKSPACE/node_modules/.bin/vercel" build --token "$VERCEL_TOKEN" 2>&1 | tee "$RUNNER_TEMP/vercel-build.log" )
           bash "$GITHUB_WORKSPACE/scripts/ci/use-lockfile-vercel.sh" --check-build-log "$RUNNER_TEMP/vercel-build.log"
+          # SMI-7372 D3: fail before anything is deployed if a credential reached the static output.
+          node "$GITHUB_WORKSPACE/scripts/check-website-ssr-key-leak.mjs" "$GITHUB_WORKSPACE/packages/website/.vercel/output/static"
           bash "$GITHUB_WORKSPACE/scripts/ci/use-lockfile-vercel.sh" --verify-only
           URL=$("$GITHUB_WORKSPACE/node_modules/.bin/vercel" deploy --prebuilt --yes --token "$VERCEL_TOKEN" 2>/dev/null | grep -E '^https://' | tail -1)
           echo "url=$URL" >> "$GITHUB_OUTPUT"
