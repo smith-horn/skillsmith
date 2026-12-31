@@ -91,11 +91,12 @@ async function main(): Promise<void> {
   waitForFile(goFile)
 
   if (mode === 'correct') {
-    const handle = await acquireBridgeLock(5000)
-    if (!handle) {
+    const lock = await acquireBridgeLock(5000)
+    if (!lock.ok) {
       writeFileSync(resultFile, 'NO-LOCK')
       return
     }
+    const handle = lock.handle
     const prior = readState()[key] ?? null
     if (!shouldProbe(prior, Date.now())) {
       releaseBridgeLock(handle)
@@ -106,7 +107,7 @@ async function main(): Promise<void> {
     await sleep(probeDelayMs) // simulated probe latency, held under the lock
     const wrote = writeEntryIfOwned(key, buildEntry(verdict), handle)
     releaseBridgeLock(handle)
-    writeFileSync(resultFile, wrote ? 'WROTE' : 'TOKEN-LOST')
+    writeFileSync(resultFile, wrote ? 'WROTE' : 'LOCK-LOST')
     return
   }
 
@@ -120,14 +121,14 @@ async function main(): Promise<void> {
       writeFileSync(resultFile, 'DECLINED')
       return
     }
-    const handle = await acquireBridgeLock(5000) // lock wraps ONLY the write
-    if (!handle) {
+    const lock = await acquireBridgeLock(5000) // lock wraps ONLY the write
+    if (!lock.ok) {
       writeFileSync(resultFile, 'NO-LOCK')
       return
     }
-    const wrote = writeEntryIfOwned(key, buildEntry(verdict), handle)
-    releaseBridgeLock(handle)
-    writeFileSync(resultFile, wrote ? 'WROTE' : 'TOKEN-LOST')
+    const wrote = writeEntryIfOwned(key, buildEntry(verdict), lock.handle)
+    releaseBridgeLock(lock.handle)
+    writeFileSync(resultFile, wrote ? 'WROTE' : 'LOCK-LOST')
     return
   }
 

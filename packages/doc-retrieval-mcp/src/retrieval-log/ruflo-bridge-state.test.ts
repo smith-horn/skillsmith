@@ -12,25 +12,25 @@
  */
 
 import { describe, it, expect, afterEach, beforeEach } from 'vitest'
-import { execFileSync, spawn, spawnSync } from 'node:child_process'
+import { execFileSync, spawn, spawnSync, type ChildProcess } from 'node:child_process'
 import {
   existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
   rmSync,
+  unlinkSync,
   utimesSync,
   writeFileSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 
 import { makeFixtureEnv, makeFixtureTempDir } from '../_lib/git-fixture-env.js'
 
 import {
   BRIDGE_VERDICT_DISABLE_VAR,
-  LOCK_STALE_MS,
   PROBE_COMMAND,
   acquireBridgeLock,
   bridgeLockStillHeld,
@@ -72,6 +72,9 @@ beforeEach(() => {
 afterEach(() => {
   if (originalOverride === undefined) delete process.env.SKILLSMITH_STATE_DIR_OVERRIDE
   else process.env.SKILLSMITH_STATE_DIR_OVERRIDE = originalOverride
+  delete process.env.SKILLSMITH_KERNEL_LOCK_TEST
+  delete process.env.SKILLSMITH_KERNEL_LOCK_FORCE_TOOL
+  for (const kid of holders.splice(0)) kid.kill('SIGKILL')
   for (const d of tmpDirs.splice(0)) {
     try {
       rmSync(d, { recursive: true, force: true })
@@ -125,14 +128,41 @@ async function waitForFileAsync(path: string, timeoutMs = 10_000): Promise<void>
   }
 }
 
-/** Spawns a trivial, short-lived child and returns a PID guaranteed dead by the time this resolves. */
-function spawnDeadPid(): Promise<number> {
-  return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, ['-e', '1'])
-    child.on('exit', () => resolve(child.pid as number))
-    child.on('error', reject)
-  })
+/** The kernel lock file, by the module's own path (`<state>.flock`). */
+function lockFilePath(): string {
+  return `${resolveBridgeStatePath()}.flock`
 }
+
+/** True when acquireBridgeLock handed back a held lock (the new result or, on old code, a handle). */
+function acquired(r: unknown): boolean {
+  return r !== null && typeof r === 'object' && (r as { ok?: boolean }).ok !== false
+}
+
+/** The handle out of an acquired result. */
+function handleOf(r: unknown): Parameters<typeof releaseBridgeLock>[0] {
+  const o = r as { handle?: unknown }
+  return (o.handle ?? r) as Parameters<typeof releaseBridgeLock>[0]
+}
+
+const TSX_LOADER = pathToFileURL(join(REPO_ROOT, 'node_modules', 'tsx', 'dist', 'loader.mjs')).href
+const KL_HOLDER = join(HERE, '..', '_lib', 'kernel-lock-holder.ts')
+
+/** Start a separate-process holder on `file`; resolves once it holds the lock. */
+async function holdFile(file: string): Promise<ChildProcess> {
+  const ready = `${file}.ready`
+  const kid = spawn(
+    process.execPath,
+    ['--import', TSX_LOADER, KL_HOLDER, 'hold', file, ready, '0'],
+    {
+      stdio: ['ignore', 'ignore', 'inherit'],
+    }
+  )
+  holders.push(kid)
+  await waitForFileAsync(ready)
+  expect(readFileSync(ready, 'utf8')).toBe('ok')
+  return kid
+}
+const holders: ChildProcess[] = []
 
 // ── Reader: two-axis result (ok / missing / malformed / unreadable) ───────
 
@@ -886,90 +916,105 @@ describe('shouldProbe', () => {
   })
 })
 
-// ── Lock: basic mechanics ───────────────────────────────────────────────
+// ── Lock: kernel lock mechanics (SMI-7368, B1-B6) ──────────────────────────
 
 describe('bridge lock — basic mechanics', () => {
   it('acquires when uncontended and releases cleanly', async () => {
     freshHome()
-    const handle = await acquireBridgeLock(1000)
-    expect(handle).not.toBeNull()
-    expect(bridgeLockStillHeld(handle!)).toBe(true)
-    releaseBridgeLock(handle!)
-    expect(bridgeLockStillHeld(handle!)).toBe(false)
+    const r = await acquireBridgeLock(1000)
+    expect(acquired(r)).toBe(true)
+    const handle = handleOf(r)
+    expect(bridgeLockStillHeld(handle)).toBe(true)
+    releaseBridgeLock(handle)
+    // The fd is closed: the real fstat now fails, so the check says not held.
+    expect(bridgeLockStillHeld(handle)).toBe(false)
   })
 
-  it('a second acquire times out while the first is held (no PID-liveness confusion within one process)', async () => {
+  it('B-busy: a second acquire reports busy (not an error) while the first is held', async () => {
     freshHome()
-    const handle = await acquireBridgeLock(1000)
-    expect(handle).not.toBeNull()
-    const second = await acquireBridgeLock(300, 20, LOCK_STALE_MS) // short timeout, real stale threshold
-    expect(second).toBeNull()
-    releaseBridgeLock(handle!)
+    const first = await acquireBridgeLock(1000)
+    expect(acquired(first)).toBe(true)
+    const second = await acquireBridgeLock(300)
+    expect(second).toEqual({ ok: false, reason: 'busy' })
+    releaseBridgeLock(handleOf(first))
   })
 
-  it('writeEntryIfOwned refuses and leaves the state untouched once the token no longer holds', () => {
+  it('B3: a SIGKILLed holder in another process frees the lock', async () => {
+    freshHome()
+    mkdirSync(dirname(lockFilePath()), { recursive: true })
+    const kid = await holdFile(lockFilePath())
+    expect(await acquireBridgeLock(300)).toEqual({ ok: false, reason: 'busy' })
+    const gone = new Promise<void>((r) => kid.once('exit', () => r()))
+    kid.kill('SIGKILL')
+    await gone
+    const after = await acquireBridgeLock(2000)
+    expect(acquired(after)).toBe(true)
+    releaseBridgeLock(handleOf(after))
+  })
+
+  it('B4: the none seam reports no-tool, and the state file is not touched', async () => {
+    freshHome()
+    process.env.SKILLSMITH_KERNEL_LOCK_TEST = '1'
+    process.env.SKILLSMITH_KERNEL_LOCK_FORCE_TOOL = 'none'
+    expect(await acquireBridgeLock(300)).toEqual({ ok: false, reason: 'no-tool' })
+    expect(existsSync(resolveBridgeStatePath())).toBe(false)
+  })
+
+  it('an injected open failure reports error with a detail, and nothing is held', async () => {
+    freshHome()
+    const r = await acquireBridgeLock(300, {
+      openSync: () => {
+        throw Object.assign(new Error('x'), { code: 'EACCES' })
+      },
+    })
+    expect(r.ok).toBe(false)
+    if (!r.ok) {
+      expect(r.reason).toBe('error')
+      expect(r.reason === 'error' && r.detail).toContain('EACCES')
+    }
+  })
+
+  it('writeEntryIfOwned refuses and leaves the state untouched once the lock file was replaced (B6)', async () => {
     freshHome()
     const key = 'k'
-    const handleA = {
-      token: 'tok-a',
-      lockDir: join(process.env.SKILLSMITH_STATE_DIR_OVERRIDE!, 'ruflo-bridge.state.lock'),
-    }
-    mkdirSync(handleA.lockDir, { recursive: true })
-    writeFileSync(join(handleA.lockDir, 'owner'), '999999 tok-a')
-    // A different token now "owns" the lock (simulating a takeover).
-    writeFileSync(join(handleA.lockDir, 'owner'), '999999 tok-b')
-    const wrote = writeEntryIfOwned(key, makeEntry({ verdict: 'healthy' }), handleA)
+    const r = await acquireBridgeLock(1000)
+    expect(acquired(r)).toBe(true)
+    const handle = handleOf(r)
+    // Another process unlinks the lock file and creates its own at the path.
+    unlinkSync(lockFilePath())
+    writeFileSync(lockFilePath(), '')
+    expect(bridgeLockStillHeld(handle)).toBe(false)
+    const wrote = writeEntryIfOwned(key, makeEntry({ verdict: 'healthy' }), handle)
     expect(wrote).toBe(false)
     expect(readState()[key]).toBeUndefined()
-  })
-
-  it('a live holder is never reclaimed by age alone', async () => {
-    freshHome()
-    const handle = await acquireBridgeLock(1000)
-    expect(handle).not.toBeNull()
-    // Make the lock dir LOOK stale (age > staleMs) while the owner (THIS
-    // process) is still alive — must NOT be reclaimed.
-    const past = new Date(Date.now() - 1000)
-    utimesSync(handle!.lockDir, past, past)
-    const attempt = await acquireBridgeLock(300, 20, 1) // staleMs=1ms: age check alone would reclaim
-    expect(attempt).toBeNull() // liveness check still refuses it
-    releaseBridgeLock(handle!)
+    expect(existsSync(`${resolveBridgeStatePath()}.tmp.${process.pid}`)).toBe(false)
+    releaseBridgeLock(handle)
   })
 })
 
-// ── Arm 5, sub-arm 3: takeover — a resumed stale holder must be forbidden to write ──
+// ── B2: the four stranding states from the investigation, as legacy directories ──
 
-describe('arm 5 (part 3) — takeover: a resumed paused holder cannot overwrite the replacement', () => {
-  it('reclaims a stale lock whose owner PID is confirmed dead, and forbids the old token from writing afterward', async () => {
-    freshHome()
-    const deadPid = await spawnDeadPid()
-    const lockDir = `${resolveBridgeStatePath()}.lock`
-    mkdirSync(lockDir, { recursive: true })
-    writeFileSync(join(lockDir, 'owner'), `${deadPid} original-token`)
-    const past = new Date(Date.now() - (LOCK_STALE_MS + 5000))
-    utimesSync(lockDir, past, past)
-
-    const originalHandle = { token: 'original-token', lockDir }
-    expect(bridgeLockStillHeld(originalHandle)).toBe(true) // still recorded as the owner, pre-reclaim
-
-    const replacement = await acquireBridgeLock(5000)
-    expect(replacement).not.toBeNull()
-    expect(replacement!.token).not.toBe('original-token')
-
-    // The replacement writes successfully.
-    const wroteReplacement = writeEntryIfOwned('k', makeEntry({ verdict: 'healthy' }), replacement!)
-    expect(wroteReplacement).toBe(true)
-
-    // Mutation under test: drop the ownership-token check before rename —
-    // simulated here by attempting the write with the STALE handle directly,
-    // which is exactly what a resumed original holder would do.
-    expect(bridgeLockStillHeld(originalHandle)).toBe(false)
-    const wroteResumed = writeEntryIfOwned('k', makeEntry({ verdict: 'degraded' }), originalHandle)
-    expect(wroteResumed).toBe(false)
-    expect(readState()['k']?.verdict).toBe('healthy') // the replacement's write stands, unclobbered
-
-    releaseBridgeLock(replacement!)
-  })
+describe('B2 — a legacy lock directory, in any of the four stranding states, does not block', () => {
+  const seeds: Record<string, (dir: string) => void> = {
+    ownerless: () => {},
+    'empty owner file': (dir) => writeFileSync(join(dir, 'owner'), ''),
+    'malformed owner (no token)': (dir) => writeFileSync(join(dir, 'owner'), '123'),
+    'live-PID owner': (dir) => writeFileSync(join(dir, 'owner'), `${process.pid} some-token`),
+  }
+  for (const [name, seed] of Object.entries(seeds)) {
+    it(`${name}: acquire succeeds, and the legacy directory is left in place`, async () => {
+      freshHome()
+      const legacy = `${resolveBridgeStatePath()}.lock`
+      mkdirSync(legacy, { recursive: true })
+      seed(legacy)
+      const old = new Date(Date.now() - 300_000)
+      utimesSync(legacy, old, old)
+      const r = await acquireBridgeLock(1500)
+      expect(acquired(r), 'a legacy lock directory must not strand the new lock').toBe(true)
+      if (acquired(r)) releaseBridgeLock(handleOf(r))
+      expect(existsSync(legacy)).toBe(true)
+    }, 10_000)
+  }
 })
 
 // ── Arm 5, sub-arm 2: clearing — healthy must be able to overwrite a prior degraded ──
@@ -983,13 +1028,14 @@ describe('arm 5 (part 2) — clearing: no verdict is sticky', () => {
       resolveBridgeStatePath(),
       `${JSON.stringify({ [key]: makeEntry({ verdict: 'degraded', evaluatedAt: stale }) })}\n`
     )
-    const handle = await acquireBridgeLock(1000)
-    expect(handle).not.toBeNull()
+    const r = await acquireBridgeLock(1000)
+    expect(acquired(r)).toBe(true)
+    const handle = handleOf(r)
     const prior = readState()[key] ?? null
     expect(shouldProbe(prior, Date.now())).toBe(true)
-    const wrote = writeEntryIfOwned(key, makeEntry({ verdict: 'healthy' }), handle!)
+    const wrote = writeEntryIfOwned(key, makeEntry({ verdict: 'healthy' }), handle)
     expect(wrote).toBe(true)
-    releaseBridgeLock(handle!)
+    releaseBridgeLock(handle)
     expect(readState()[key].verdict).toBe('healthy')
   })
 })
