@@ -2438,34 +2438,47 @@ _resolve_worktree_port_offset() {
 
 #######################################
 # Concurrency lock guarding worktree port-bucket resolution + override write
-# (SMI-5661; mechanism replaced in SMI-7362). A kernel flock on a lock file,
-# held on fd 8 for the caller's life: the kernel frees it when the last
-# descriptor on that open file closes, on any exit including SIGKILL, so
-# there is no PID file and no stale-owner reclaim. flock(1) where present
-# (Linux). Stock macOS has no flock(1), so there Perl's flock() locks the
-# SAME open fd: the lock belongs to the open file description, so it stays
-# held by this shell after Perl exits (measured; SMI-7362 plan, What Changes
-# 2). A child that inherits fd 8 keeps the lock until it exits (plan P-2).
-# This replaced a mkdir + PID-file fallback whose reclaim path is the class
-# SMI-7362 removed.
+# (SMI-5661; mechanism replaced in SMI-7362, then moved onto the shared helper
+# scripts/lib/kernel-lock.sh in SMI-7367/SMI-7368). A kernel file lock held on
+# fd 8 for the caller's life: the kernel frees it when the last descriptor on
+# that open file closes, on any exit including SIGKILL, so there is no PID file
+# and no stale-owner reclaim. The helper uses flock(1) where present (Linux)
+# and lockf's fd form on stock macOS; there is no Perl branch. A child that
+# inherits fd 8 keeps the lock until it exits (SMI-7362 plan P-2).
 #
 # One lock per MAIN-REPO checkout (key = `cksum` of repo_root, so all
 # worktrees of the same repo — which all read/write each other's override
 # files — serialize against each other; different repos never contend).
 # Test-isolated via SKILLSMITH_WORKTREE_PORT_LOCK_HOME.
 #
-# Best-effort: on timeout, or when neither flock(1) nor perl exists, WARN
-# and return non-zero; the caller proceeds UNLOCKED rather than refusing to
-# create/repair a worktree over lock contention — Docker's own EADDRINUSE at
-# `up` time is the final backstop, same as the host-port-bound check above.
+# Best-effort: on timeout, or when no lock tool works, WARN and return
+# non-zero; the caller proceeds UNLOCKED rather than refusing to create/repair
+# a worktree over lock contention — Docker's own EADDRINUSE at `up` time is the
+# final backstop, same as the host-port-bound check above. That includes a
+# lock file replaced while held (worktree_port_lock_check_held): warn and
+# proceed (residual R7 of the SMI-7368 plan).
 #
-# Test seams: SKILLSMITH_WORKTREE_PORT_FORCE_PERL_LOCK=1 skips flock(1) so
-# the Perl path runs on Linux CI; SKILLSMITH_WORKTREE_PORT_FORCE_NO_LOCK_TOOL=1
-# behaves as if neither tool existed.
+# Test seam: SKILLSMITH_KERNEL_LOCK_FORCE_TOOL=none|lockf (with
+# SKILLSMITH_KERNEL_LOCK_TEST=1), read by the helper.
 #######################################
 WORKTREE_PORT_LOCK_MODE=""
 _WORKTREE_PORT_LOCK_FD=8
+_WORKTREE_PORT_LOCK_FILE=""
 WORKTREE_PORT_LOCK_WAIT="${SKILLSMITH_WORKTREE_PORT_LOCK_WAIT:-10}"
+
+#######################################
+# Load the shared kernel-lock helper on first use. Loaded here, not at the top
+# of this file, so the many scripts and test fixtures that source _lib.sh
+# without the port lock don't depend on scripts/lib/kernel-lock.sh existing
+# beside it (SMI-7368). Returns 1 if the helper is missing or unreadable.
+#######################################
+_worktree_port_lock_load_helper() {
+    declare -F kernel_lock_acquire >/dev/null 2>&1 && return 0
+    [ -r "$_LIB_SH_DIR/lib/kernel-lock.sh" ] || return 1
+    # shellcheck source=./lib/kernel-lock.sh
+    . "$_LIB_SH_DIR/lib/kernel-lock.sh" || return 1
+    declare -F kernel_lock_acquire >/dev/null 2>&1
+}
 
 #######################################
 # Acquire the worktree port-bucket lock. See the block comment above.
@@ -2474,74 +2487,59 @@ WORKTREE_PORT_LOCK_WAIT="${SKILLSMITH_WORKTREE_PORT_LOCK_WAIT:-10}"
 #   $1 - repo_root   Main repository root (used to derive the lock key)
 # Returns:
 #   0 if the lock was acquired (or locking is disabled); 1 if it timed out or
-#   no lock tool exists (caller proceeds unlocked; a warning was printed)
+#   no lock tool works (caller proceeds unlocked; a warning was printed)
 #######################################
 acquire_worktree_port_lock() {
     local repo_root="$1"
     [ "${SKILLSMITH_WORKTREE_PORT_LOCK_DISABLE:-}" = "1" ] && { WORKTREE_PORT_LOCK_MODE="disabled"; return 0; }
+    if ! _worktree_port_lock_load_helper; then
+        warn "  Worktree port lock helper scripts/lib/kernel-lock.sh not found beside _lib.sh — proceeding best-effort (SMI-5661/SMI-7368)"
+        return 1
+    fi
 
-    local home key state_dir flock_file tool=""
+    local home key state_dir rc=0
     home="${SKILLSMITH_WORKTREE_PORT_LOCK_HOME:-$HOME}"
     key="$(printf '%s' "$repo_root" | cksum | awk '{print $1}')"
     state_dir="$home/.skillsmith"
     mkdir -p "$state_dir" 2>/dev/null || true
-    flock_file="$state_dir/worktree-ports-$key.flock"
+    _WORKTREE_PORT_LOCK_FILE="$state_dir/worktree-ports-$key.flock"
 
-    if [ "${SKILLSMITH_WORKTREE_PORT_FORCE_NO_LOCK_TOOL:-}" != "1" ]; then
-        if [ "${SKILLSMITH_WORKTREE_PORT_FORCE_PERL_LOCK:-}" != "1" ] && command -v flock >/dev/null 2>&1; then
-            tool="flock"
-        elif command -v perl >/dev/null 2>&1; then
-            tool="perl"
-        fi
-    fi
-    if [ -z "$tool" ]; then
-        warn "  Worktree port lock unavailable (no flock or perl on PATH) — proceeding best-effort (SMI-5661/SMI-7362)"
-        return 1
-    fi
-    if ! eval "exec ${_WORKTREE_PORT_LOCK_FD}>>\"$flock_file\"" 2>/dev/null; then
-        warn "  Worktree port lock file $flock_file not writable — proceeding best-effort (SMI-5661/SMI-7362)"
-        return 1
-    fi
-
-    local rc=1
-    case "$tool" in
-        flock)
-            flock -w "$WORKTREE_PORT_LOCK_WAIT" "$_WORKTREE_PORT_LOCK_FD" && rc=0
+    kernel_lock_acquire "$_WORKTREE_PORT_LOCK_FD" "$_WORKTREE_PORT_LOCK_FILE" "$WORKTREE_PORT_LOCK_WAIT" || rc=$?
+    case "$rc" in
+        0)
+            WORKTREE_PORT_LOCK_MODE="$(kernel_lock_tool)"
+            [ -n "$WORKTREE_PORT_LOCK_MODE" ] || WORKTREE_PORT_LOCK_MODE="kernel"
+            return 0
             ;;
-        perl)
-            # Polls a non-blocking lock on the shell's own fd until the
-            # deadline. Perl's handle is a dup of fd 8 (">&="), so the lock
-            # outlives Perl and stays with this shell's open file description.
-            perl -MFcntl=:flock -e '
-                open(my $fh, ">&=", $ARGV[0]) or exit 2;
-                my $end = time + $ARGV[1];
-                while (1) {
-                    exit 0 if flock($fh, LOCK_EX | LOCK_NB);
-                    exit 1 if time >= $end;
-                    select(undef, undef, undef, 0.1);
-                }
-            ' "$_WORKTREE_PORT_LOCK_FD" "$WORKTREE_PORT_LOCK_WAIT" && rc=0
-            ;;
+        1) warn "  Worktree port lock busy after ${WORKTREE_PORT_LOCK_WAIT}s — proceeding best-effort (SMI-5661)" ;;
+        2) warn "  Worktree port lock unavailable (no flock or lockf fd form on PATH${KERNEL_LOCK_DETAIL:+; $KERNEL_LOCK_DETAIL}) — proceeding best-effort (SMI-5661/SMI-7362)" ;;
+        3) warn "  Worktree port lock file $_WORKTREE_PORT_LOCK_FILE not writable — proceeding best-effort (SMI-5661/SMI-7362)" ;;
+        *) warn "  Worktree port lock tool failed (status $rc) — proceeding best-effort (SMI-5661/SMI-7362)" ;;
     esac
-    if [ "$rc" -ne 0 ]; then
-        eval "exec ${_WORKTREE_PORT_LOCK_FD}>&-" 2>/dev/null || true
-        warn "  Worktree port lock busy after ${WORKTREE_PORT_LOCK_WAIT}s — proceeding best-effort (SMI-5661)"
-        return 1
-    fi
-    WORKTREE_PORT_LOCK_MODE="$tool"
-    return 0
+    return 1
+}
+
+#######################################
+# Revalidate the held port lock immediately before the protected write: warn
+# if the lock file was replaced while held (the caller still proceeds, R7).
+# No-op when no lock is held.
+#######################################
+worktree_port_lock_check_held() {
+    [ -n "$WORKTREE_PORT_LOCK_MODE" ] || return 0
+    [ "$WORKTREE_PORT_LOCK_MODE" = "disabled" ] && return 0
+    kernel_lock_still_held "$_WORKTREE_PORT_LOCK_FD" "$_WORKTREE_PORT_LOCK_FILE" && return 0
+    warn "  Worktree port lock lock-lost (lock file replaced while held) — proceeding best-effort (SMI-7368)"
+    return 1
 }
 
 #######################################
 # Release the worktree port-bucket lock acquired by acquire_worktree_port_lock:
-# closing fd 8 drops the kernel lock (both modes).
+# closing fd 8 drops the kernel lock.
 #######################################
 release_worktree_port_lock() {
-    case "$WORKTREE_PORT_LOCK_MODE" in
-        flock|perl)
-            eval "exec ${_WORKTREE_PORT_LOCK_FD}>&-" 2>/dev/null || true
-            ;;
-    esac
+    if [ -n "$WORKTREE_PORT_LOCK_MODE" ] && [ "$WORKTREE_PORT_LOCK_MODE" != "disabled" ]; then
+        kernel_lock_release "$_WORKTREE_PORT_LOCK_FD"
+    fi
     WORKTREE_PORT_LOCK_MODE=""
 }
 
@@ -2694,6 +2692,7 @@ generate_docker_override() {
     local rc=0
 
     acquire_worktree_port_lock "$repo_root" || true
+    worktree_port_lock_check_held || true
     generate_docker_override_to_stdout "$worktree_path" "$branch_name" "$repo_root" \
         > "$worktree_path/docker-compose.override.yml" || rc=$?
     release_worktree_port_lock
@@ -2802,6 +2801,7 @@ repair_worktrees_compose_override() {
             continue
         fi
 
+        worktree_port_lock_check_held || true
         mv "$tmp" "$override"
         modified=$((modified + 1))
     done < <(git -C "$repo_root" worktree list --porcelain | awk '/^worktree / { print $2 }')
