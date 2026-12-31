@@ -180,7 +180,7 @@
   },
   "devDependencies": {
     "@types/better-sqlite3": "7.6.13",
-    "vitest": "4.1.11"
+    "vitest": "4.1.12"
   },
   "files": [
     "dist",

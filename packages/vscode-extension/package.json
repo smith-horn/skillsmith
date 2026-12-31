@@ -384,7 +384,7 @@
   "dependencies": {
     "cross-spawn": "7.1.2",
     "marked": "15.0.7",
-    "sanitize-html": "2.18.1"
+    "sanitize-html": "2.18.2"
   },
   "devDependencies": {
     "@types/cross-spawn": "6.0.6",
@@ -400,7 +400,7 @@
     "@wdio/spec-reporter": "9.32.0",
     "esbuild": "0.28.1",
     "typescript": "5.9.3",
-    "vitest": "4.1.11",
+    "vitest": "4.1.12",
     "wdio-vscode-service": "8.0.0"
   }
 }
