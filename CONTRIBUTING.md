@@ -53,7 +53,7 @@ docker exec -w /app skillsmith-dev-1 sh -c 'sh scripts/lib/node-modules-mount-ga
 docker exec skillsmith-dev-1 npm test
 ```
 
-`.env.example` is the docker-compose onboarding minimum — it defines just the three variables
+`.env.example` is the docker-compose onboarding minimum — it defines just the two variables
 `docker-compose.yml` interpolates, so step 2 alone keeps `docker compose up` warning-free. It is
 not a complete environment; the authoritative, full variable set (types, `@required`,
 `@sensitive`) lives in `.env.schema`. `.env` is gitignored — never commit it.
