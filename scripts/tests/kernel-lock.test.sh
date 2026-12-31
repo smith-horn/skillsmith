@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# SMI-7368 Wave 1: tests for scripts/lib/kernel-lock.sh (H1-H22, H17b, H20b, H20c).
+# SMI-7368 Wave 1: tests for scripts/lib/kernel-lock.sh (H1-H23, H17b, H20b, H20c, H21b).
 #
 # Run on Linux (CI, the dev container: the flock(1) path) and on a macOS host
 # (the lockf fd-form path). Under bash 3.2 and bash 5 alike; H8 also drives dash.
@@ -21,7 +21,9 @@
 #   H20b ...nor turn a timed-out probe into a cached result or leave a survivor
 #   H20c a caller's `set -f` does not stop cleanup reaping a hung tool's children
 #   H21 a caller IFS without a space neither hangs nor breaks the probe
+#   H21b a caller's set IFS comes back unchanged (sh, dash, bash)
 #   H22 an unset IFS under `set -u` does not abort detection
+#   H23 probe cleanup kills no finished child; it does kill a hung one
 #
 # No `-e`: cases inspect non-zero statuses on purpose.
 set -uo pipefail
@@ -415,6 +417,41 @@ BGPIDS="$BGPIDS $H21P"
 wait_file "$d/rc" || { echo "FAIL H21 acquire did not return within 10 s (hung)"; kill -9 "$H21P" 2>/dev/null; }
 assert_eq "H21 a no-space IFS: acquire returns 0 within the bound" "rc=0" "$(cat "$d/rc" 2>/dev/null || true)"
 reap "$H21P"
+
+# H21b: a caller's IFS, when set, comes back unchanged (H21 checks only the
+# return code; H22 only the unset case). A restore that loses a set IFS leaves
+# the caller splitting on space-tab-newline with no error.
+d=$(newdir)
+for sh_cmd in sh dash "${BASH:-bash}"; do
+  command -v "$sh_cmd" >/dev/null 2>&1 || { skip "H21b $sh_cmd not installed"; continue; }
+  for ifs_name in colon newline-tab; do
+    out=$("$sh_cmd" -c 'if [ "$2" = colon ]; then w=":"; else w=$(printf "\n\tx"); w=${w%x}; fi
+IFS=$w; . "$LIB"; rc=0; kernel_lock_acquire 9 "$1/l-$2" 1 2>/dev/null || rc=$?
+if [ "$IFS" = "$w" ]; then k=kept; else k=lost; fi; echo "rc=$rc ifs=$k"' _ "$d" "$ifs_name" 2>&1)
+    assert_eq "H21b ($sh_cmd, IFS=$ifs_name) acquire succeeds and the caller's IFS is kept" "rc=0 ifs=kept" "$out"
+  done
+done
+
+# H23 (PR 3408 confirmation round): probe cleanup kills a child only when the
+# child has not finished (its marker is absent). On the success path every child
+# has finished, so cleanup must kill none; the hung-tool control must kill one.
+eval "$(declare -f _kl_kill_tree | sed '1s/^_kl_kill_tree/_h23_real_kill_tree/')"
+_kl_kill_tree() { echo "$1" >> "$H23_LOG"; _h23_real_kill_tree "$1"; }
+d=$(newdir); mkdir "$d/tmp"
+H23_LOG="$d/kills"; : > "$H23_LOG"
+reset_cache
+_kl_detect 2>/dev/null; rc=$?
+assert_eq "H23 a working tool: detection succeeds" "0:$HOST_TOOL" "$rc:$_KL_TOOL"
+assert_eq "H23 ...and cleanup kills no finished child" "0" "$(grep -c . "$H23_LOG")"
+fakes_for "$d/bin" 'exec sleep "$FAKE_MARK"'
+: > "$H23_LOG"
+reset_cache
+PATH="$d/bin:$ORIG_PATH" TMPDIR="$d/tmp" FAKE_MARK="${MARK}5" _kl_detect 2>/dev/null; rc=$?
+assert_eq "H23 control: a hung tool is inconclusive (2)" "2" "$rc"
+assert_eq "H23 control: ...and cleanup does kill the unfinished child" "yes" "$([ "$(grep -c . "$H23_LOG")" -ge 1 ] && echo yes || echo no)"
+kill_survivors "sleep ${MARK}5"
+eval "$(declare -f _h23_real_kill_tree | sed '1s/^_h23_real_kill_tree/_kl_kill_tree/')"
+reset_cache
 
 echo ""
 echo "===== Results: $pass passed, $fail failed ====="

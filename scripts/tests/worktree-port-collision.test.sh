@@ -566,6 +566,9 @@ WT_E11=$(add_worktree "$ROOT_E11" "smi-7368-e11")
 SKILLSMITH_WORKTREE_PORT_LOCK_HOME=$(new_lock_home)
 E11_SWAP=""
 E11_CTL="$( generate_docker_override "$WT_E11" "smi-7368-e11" "$ROOT_E11" 2>&1; echo "rc=$?" )"
+# Remove the control's output, so the "override file exists" check below can
+# only be satisfied by the lock-lost run (PR 3408 confirmation round).
+rm -f "$WT_E11/docker-compose.override.yml"
 E11_SWAP=1
 E11_LOST="$( generate_docker_override "$WT_E11" "smi-7368-e11" "$ROOT_E11" 2>&1; echo "rc=$?" )"
 assert_not_contains "groupE11 control: no replacement, no lock-lost warning" "lock-lost" "$E11_CTL"

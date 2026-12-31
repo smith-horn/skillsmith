@@ -698,13 +698,22 @@ describe('kernel lock', () => {
   it('A5c: a lock file replaced before the double-check records nothing', () => {
     const home = makeHome()
     const marker = join(home, 'probe-called')
+    const calls = join(home, 'probe-calls')
     // Probe 1 (pre-lock) reports broken. Probe 2 (the double-check) swaps the
     // lock file and reports healthy, which would record ok without the check.
     const probe =
+      `echo call >> ${calls}; ` +
       `if [ ! -e ${marker} ]; then : > ${marker}; exit 1; fi; ` +
       `rm -f ${flockPath(home)}; : > ${flockPath(home)}; exit 0`
-    const { log } = runHeal(home, { SKILLSMITH_AUTOHEAL_PROBE_CMD: probe })
-    expect(existsSync(marker)).toBe(true) // control: the probe ran twice
+    const rebuilt = join(home, 'REBUILT')
+    const { log } = runHeal(home, {
+      SKILLSMITH_AUTOHEAL_PROBE_CMD: probe,
+      SKILLSMITH_AUTOHEAL_REPAIR_CMD: `touch ${rebuilt}`,
+    })
+    // control: the probe ran twice and no rebuild ran, so the second probe was
+    // the double-check (a skipped double-check also probes twice, after a rebuild)
+    expect(readFileSync(calls, 'utf8').split('\n').filter(Boolean)).toHaveLength(2)
+    expect(existsSync(rebuilt)).toBe(false)
     expect(log).toContain('defer: lock-lost')
     expect(log).not.toContain('double-check')
     expect(existsSync(statePath(home))).toBe(false)
