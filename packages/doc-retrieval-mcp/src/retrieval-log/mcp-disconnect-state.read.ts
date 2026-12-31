@@ -15,11 +15,12 @@
  * for the full "odd one out" framing)
  *
  * `readAndAck` (the legacy accessor, unchanged, still in the main file)
- * collapses FOUR outcomes into one `null`: no state file, a corrupt state
- * file, a fully-acknowledged entry, and a lock-acquisition timeout. This
- * module adds {@link readAndAckResult}, which reports all four as distinct
- * statuses, PLUS {@link renderDisconnectBannerResult}, the banner that
- * renders three of them (silent only on genuine absence). Two rules govern
+ * collapses every outcome but a fresh entry into one `null`: no state file,
+ * a corrupt state file, a fully-acknowledged entry, and any failure to take
+ * or keep the lock (busy, no-tool, error, lock-lost). This module adds
+ * {@link readAndAckResult}, which reports each as a distinct status, PLUS
+ * {@link renderDisconnectBannerResult}, the banner that renders all but
+ * genuine absence. Two rules govern
  * this, both from adversarial review rather than the original ticket:
  *
  * **RULE 1 — a `malformed` or `unreadable` read must NEVER ack.** Acking
@@ -38,12 +39,15 @@
  * **RULE 2 — a lock-acquisition timeout is its own status, never folded
  * into `missing`.** "Another process holds the lock" is not "nothing has
  * happened": a caller that treats the two alike will tell a developer there
- * is no disconnect when in truth it could not look. `withLock`'s own
- * `{ acquired: false }` outcome — reached only when
- * `lockAcquireTimeoutMs()`'s budget expires — maps to `{ status:
- * 'lock-timeout' }` here, a fifth value outside the four-status
- * {@link StateReadResult} union `state-read.ts` defines for every OTHER
- * sibling reader (those are pure reads with no lock to time out on).
+ * is no disconnect when in truth it could not look. `withLock`'s
+ * `{ acquired: false }` carries a reason (SMI-7368). `busy` — another
+ * process held the kernel lock for all of `lockAcquireTimeoutMs()` — maps
+ * to `{ status: 'lock-timeout' }`: contention, nothing broken. `no-tool`,
+ * `error` and `lock-lost` map to `{ status: 'lock-unavailable', cause }`
+ * (cause `no-tool`, or `error` for the other two), because a missing lock
+ * tool is permanent and must not read like contention. Both are values
+ * outside the four-status {@link StateReadResult} union `state-read.ts`
+ * defines for every OTHER sibling reader (those are pure reads with no lock).
  */
 
 import { homedir } from 'node:os'
