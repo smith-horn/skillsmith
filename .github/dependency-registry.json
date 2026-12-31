@@ -94,7 +94,7 @@
     },
     "tar": {
       "pin": "^7.5.24",
-      "reason": "Floor for the two dev tools that keep tar 7 (@vercel/fun exact-pins 7.5.7; @mapbox/node-pre-gyp declares ^7.4.0). GHSA-ph3c-p786-j4rp is fixed in 7.5.24. They cannot take tar 8: its t/x/extract return a Promise without a file, and both pipe into them (SMI-7307). Their 7.x advisories fixed only in 8.0.0 stay open in dev scope, which the production gate does not scan.",
+      "reason": "Floor for the two dev tools that keep tar 7 (@vercel/fun exact-pins 7.5.7; @mapbox/node-pre-gyp declares ^7.4.0). GHSA-ph3c-p786-j4rp is fixed in 7.5.24. They cannot take tar 8: its t/x/extract return a Promise without a file, and both pipe into them (SMI-7307). Their 7.x advisories fixed only in tar 8 stay open in dev scope, which the production gate does not scan.",
       "advisories": [
         "GHSA-8qq5-rm4j-mr97",
         "GHSA-83g3-92jg-28cx",
@@ -107,8 +107,8 @@
       "removeWhen": "@vercel/fun and @mapbox/node-pre-gyp both declare a patched tar range, or move to tar 8."
     },
     "onnxruntime-node > tar": {
-      "pin": "^8.1.9",
-      "reason": "onnxruntime-node (production, via @skillsmith/core's optional @huggingface/transformers) declares tar ^7.0.1; 18 advisories published 2026-12-01 and 2026-12-02 are fixed only in tar 8 (GHSA-25mm-r35j-6hgm and others). Scoped to onnxruntime-node because tar 8 changes its stream API. onnxruntime-node calls tar only in script/install.js for the optional CUDA download, which pipes into tar.t and so breaks on 8; that download already returns 404 upstream on tar 7 and 8 alike (measured 2026-12-02). Consumers of our published packages still resolve tar 7: root overrides do not reach them. Floor raised to 8.1.9 (SMI-7377): seven more advisories published by 2026-12-29 reach tar 8, the last (GHSA-4fq2-59rh-c7cw) fixed only in 8.1.9.",
+      "pin": "^8.2.1",
+      "reason": "onnxruntime-node (production, via @skillsmith/core's optional @huggingface/transformers) declares tar ^7.0.1; 18 advisories published 2026-12-01 and 2026-12-02 are fixed only in tar 8 (GHSA-25mm-r35j-6hgm and others). Scoped to onnxruntime-node because tar 8 changes its stream API. onnxruntime-node calls tar only in script/install.js for the optional CUDA download, which pipes into tar.t and so breaks on 8; that download already returns 404 upstream on tar 7 and 8 alike (measured 2026-12-02). Consumers of our published packages still resolve tar 7: root overrides do not reach them. Floor raised to 8.2.1 (SMI-7377): eight more advisories published by 2026-12-30 reach tar 8; GHSA-4fq2-59rh-c7cw is fixed in 8.1.9 and GHSA-q375-c72j-q2hj only in 8.2.1.",
       "advisories": [
         "GHSA-25mm-r35j-6hgm",
         "GHSA-72fp-85cc-g945",
@@ -120,7 +120,8 @@
         "GHSA-5vw7-xqq4-x9hg",
         "GHSA-q6pp-gp3x-fc7h",
         "GHSA-qxp6-2fh7-hvwj",
-        "GHSA-4fq2-59rh-c7cw"
+        "GHSA-4fq2-59rh-c7cw",
+        "GHSA-q375-c72j-q2hj"
       ],
       "introducedBy": ["SMI-7307", "SMI-7377"],
       "crossesMajor": "forces onnxruntime-node (^7.0.1) up to tar 8; its CUDA install path breaks (already 404s upstream)",
