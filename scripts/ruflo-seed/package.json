@@ -4,7 +4,7 @@
   "version": "1.0.0",
   "description": "SMI-6744 ADR-170 -- harness-owned, lockfile-pinned ruflo (@claude-flow/cli) seed baked into the ruflo image stage at /opt/ruflo-seed. Not a repo workspace member; never installed on the host or in the dev container. See docs/internal/adr/170-ruflo-mcp-server-tree-store-and-topology.md section 1. The explicit @metaharness/router 0.4.0 satisfies @claude-flow/cli's declared peerDependency (^0.4.0) at the root. The explicit agentdb 3.0.0-alpha.20 pin of the 3.56.1 bump was removed at 3.84.0 (SMI-7320 D-3): @claude-flow/memory 3.4.2 hard-depends on agentdb ^3.10.0.",
   "dependencies": {
-    "@claude-flow/cli": "3.84.0",
+    "@claude-flow/cli": "3.88.10",
     "@metaharness/router": "0.4.0"
   },
   "overrides": {
