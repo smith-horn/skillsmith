@@ -337,7 +337,7 @@ run_race() {
 }
 
 # --- E1: lock active (kernel lock via scripts/lib/kernel-lock.sh: flock where
-# present, lockf fd form on macOS -- see file header).
+# present, otherwise lockf in fd form, as on stock macOS -- see file header).
 SKILLSMITH_WORKTREE_PORT_LOCK_HOME=$(new_lock_home)
 unset SKILLSMITH_WORKTREE_PORT_LOCK_DISABLE SKILLSMITH_KERNEL_LOCK_TEST SKILLSMITH_KERNEL_LOCK_FORCE_TOOL 2>/dev/null || true
 RESULT_E1="$(run_race)"
