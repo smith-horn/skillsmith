@@ -336,8 +336,8 @@ run_race() {
   printf '%s|%s|%s|%s\n' "$p1" "$p2" "$rc1" "$rc2"
 }
 
-# --- E1: lock active (flock if available, else the mkdir fallback -- both
-# are the real production path depending on host; see file header).
+# --- E1: lock active (kernel lock via scripts/lib/kernel-lock.sh: flock where
+# present, otherwise lockf in fd form, as on stock macOS -- see file header).
 SKILLSMITH_WORKTREE_PORT_LOCK_HOME=$(new_lock_home)
 unset SKILLSMITH_WORKTREE_PORT_LOCK_DISABLE SKILLSMITH_KERNEL_LOCK_TEST SKILLSMITH_KERNEL_LOCK_FORCE_TOOL 2>/dev/null || true
 RESULT_E1="$(run_race)"
