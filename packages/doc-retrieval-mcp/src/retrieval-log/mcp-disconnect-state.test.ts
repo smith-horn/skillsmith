@@ -10,11 +10,22 @@
  */
 
 import { describe, it, expect, afterEach } from 'vitest'
-import { spawn } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { spawn, spawnSync, type ChildProcess } from 'node:child_process'
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  openSync as openSyncReal,
+  readFileSync,
+  rmSync,
+  statSync as statSyncReal,
+  utimesSync,
+  writeFileSync,
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 
 import {
   MCP_DISCONNECT_DISABLE_VAR,
@@ -25,33 +36,21 @@ import {
   recordDisconnect,
   renderDisconnectBanner,
   renderDisconnectBannerResult,
+  resolveMcpDisconnectLogPath,
   resolveMcpDisconnectStatePath,
   resolveServerName,
   withLock,
   type McpDisconnectEntry,
 } from './mcp-disconnect-state.js'
+import type { KernelLockDeps } from './kernel-lock.js'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const WORKER = join(HERE, '..', '_lib', 'mcp-disconnect-worker.ts')
-const TSX_BIN = join(HERE, '..', '..', '..', '..', 'node_modules', '.bin', 'tsx')
-
-// The reclaim-safety tests specifically need a worker process with NO
-// intermediary — `tsx <script>.ts` always forks a real Node child to do the
-// actual work (confirmed empirically: the PID recorded by the worker's own
-// `process.pid` differs from the `spawn()`-returned wrapper PID). Killing
-// the wrapper only orphans that child to this container's PID 1 (a bare
-// `tail` keep-alive process, not an init/reaper) — the orphan becomes an
-// unreapable zombie that still answers `kill(pid, 0)` as "alive" forever,
-// which would make the reclaim-dead-process test unable to ever observe a
-// real death. Running the already-`tsc`-compiled `dist/` output via plain
-// `node` avoids the fork entirely: the spawned process IS the one holding
-// the lock, so a direct kill is reaped normally by this test as its actual
-// parent. Requires the workspace to have been built (`npm run build`) —
-// true for the standard `npm run preflight` sequence this repo's CI runs
-// before tests. The other tests below intentionally keep exercising the
-// real tsx-invocation path (that's how the production hook script actually
-// spawns the state CLI), since they don't need to kill anything.
-const DIST_WORKER = join(HERE, '..', '..', 'dist', 'src', '_lib', 'mcp-disconnect-worker.js')
+// Workers run through `node --import <tsx loader>` (no wrapper fork), so a
+// SIGKILL from a test reaches the very process that holds the kernel lock.
+const TSX_LOADER = pathToFileURL(
+  join(HERE, '..', '..', '..', '..', 'node_modules', 'tsx', 'dist', 'loader.mjs')
+).href
 
 // ── Helpers ────────────────────────────────────────────────────────────────────
 
@@ -66,9 +65,13 @@ afterEach(() => {
     }
   }
   delete process.env.SKILLSMITH_MCP_DISCONNECT_HOME
-  delete process.env.SKILLSMITH_MCP_DISCONNECT_LOCK_STALE_MS
   delete process.env.SKILLSMITH_MCP_DISCONNECT_LOCK_ACQUIRE_TIMEOUT_MS
+  delete process.env.SKILLSMITH_KERNEL_LOCK_TEST
+  delete process.env.SKILLSMITH_KERNEL_LOCK_FORCE_TOOL
+  process.env.PATH = savedPath
 })
+
+const savedPath = process.env.PATH ?? ''
 
 function tmpDir(prefix: string): string {
   const d = mkdtempSync(join(tmpdir(), `${prefix}-`))
@@ -94,6 +97,21 @@ async function waitForAsync(pred: () => boolean, timeoutMs = 10_000): Promise<vo
 }
 
 /** Spawns the worker as a real OS process; resolves with its captured stdout on a clean exit. */
+function startWorker(
+  mode: string,
+  readyFile: string,
+  goFile: string,
+  repoKey: string,
+  server: string,
+  extra: string[] = []
+): ChildProcess {
+  return spawn(
+    process.execPath,
+    ['--import', TSX_LOADER, WORKER, mode, readyFile, goFile, repoKey, server, ...extra],
+    { env: process.env }
+  )
+}
+
 function spawnWorker(
   mode: string,
   readyFile: string,
@@ -103,13 +121,11 @@ function spawnWorker(
   extra: string[] = []
 ): Promise<{ stdout: string }> {
   return new Promise((resolve, reject) => {
-    const child = spawn(TSX_BIN, [WORKER, mode, readyFile, goFile, repoKey, server, ...extra], {
-      env: process.env,
-    })
+    const child = startWorker(mode, readyFile, goFile, repoKey, server, extra)
     let stdout = ''
     let stderr = ''
-    child.stdout.on('data', (d) => (stdout += d))
-    child.stderr.on('data', (d) => (stderr += d))
+    child.stdout?.on('data', (d) => (stdout += d))
+    child.stderr?.on('data', (d) => (stderr += d))
     child.on('exit', (code) =>
       code === 0 ? resolve({ stdout }) : reject(new Error(`worker exited ${code}: ${stderr}`))
     )
@@ -344,7 +360,7 @@ describe('RULE 2 — a lock-acquisition timeout reports lock-timeout, never miss
     const dir = tmpDir('mcp-disconnect-timeout-result-reader')
     const ready = join(dir, 'ready')
     const go = join(dir, 'go')
-    const holder = spawnWorker('hold-lock', ready, go, repoKey, 'skillsmith', ['1000'])
+    const holder = spawnWorker('hold-lock', ready, go, repoKey, 'skillsmith', ['3000'])
     await waitForAsync(() => existsSync(ready))
     writeFileSync(go, '1')
     await sleep(50) // let the holder acquire before we contend
@@ -364,6 +380,9 @@ describe('RULE 2 — a lock-acquisition timeout reports lock-timeout, never miss
     expect(readState()[repoKey]?.skillsmith?.sinceAckCount).toBe(1)
   }, 10_000)
 })
+
+// Hold times below are 3 s on purpose: macOS `lockf -t` waits whole seconds (a
+// 150 ms budget waits 1 s), so a shorter hold lets the contender win on release.
 
 // ── Real-concurrency tests (pass-3 C1/C2) ──────────────────────────────────────
 
@@ -450,7 +469,7 @@ describe('lock-acquisition timeout — fail-soft (the durable write may be skipp
     const dir = tmpDir('mcp-disconnect-timeout-producer')
     const ready = join(dir, 'ready')
     const go = join(dir, 'go')
-    const holder = spawnWorker('hold-lock', ready, go, '/fake/repo', 'skillsmith', ['1000'])
+    const holder = spawnWorker('hold-lock', ready, go, '/fake/repo', 'skillsmith', ['3000'])
     await waitForAsync(() => existsSync(ready))
     writeFileSync(go, '1')
     await sleep(50) // let the holder acquire before we contend
@@ -479,7 +498,7 @@ describe('lock-acquisition timeout — fail-soft (the durable write may be skipp
     const dir = tmpDir('mcp-disconnect-timeout-consumer')
     const ready = join(dir, 'ready')
     const go = join(dir, 'go')
-    const holder = spawnWorker('hold-lock', ready, go, '/fake/repo', 'skillsmith', ['1000'])
+    const holder = spawnWorker('hold-lock', ready, go, '/fake/repo', 'skillsmith', ['3000'])
     await waitForAsync(() => existsSync(ready))
     writeFileSync(go, '1')
     await sleep(50)
@@ -492,59 +511,224 @@ describe('lock-acquisition timeout — fail-soft (the durable write may be skipp
   }, 10_000)
 })
 
-describe('lock reclaim safety (pass-3 C1 — the actual bug this design fixes)', () => {
-  it('never reclaims a lock held by a live-but-slow process', async () => {
+// ── SMI-7368 Wave 2: kernel lock (M1-M6) ───────────────────────────────────────
+
+const lockFilePath = (): string => `${resolveMcpDisconnectStatePath()}.flock`
+const legacyLockDir = (): string => `${resolveMcpDisconnectStatePath()}.lock`
+const readSkipLog = (): string => {
+  try {
+    return readFileSync(resolveMcpDisconnectLogPath(new Date()), 'utf8')
+  } catch {
+    return ''
+  }
+}
+const EVENT = (): {
+  tool: string
+  errorExcerpt: string
+  timestamp: string
+} => ({ tool: 'mcp__skillsmith__search', errorExcerpt: 'transport closed', timestamp: 'now' })
+
+/** Start `hold-lock` for holdMs and wait until it holds the kernel lock. */
+async function holdLockFor(holdMs: number, label: string): Promise<ChildProcess> {
+  const dir = tmpDir(label)
+  const ready = join(dir, 'ready')
+  const go = join(dir, 'go')
+  const holder = startWorker('hold-lock', ready, go, '/fake/repo', 'skillsmith', [String(holdMs)])
+  await waitForAsync(() => existsSync(ready))
+  writeFileSync(go, '1')
+  await sleep(250) // past go: the holder has acquired the lock
+  return holder
+}
+
+describe('M1 two writers never overlap (interval log)', () => {
+  it('four concurrent processes take turns: every enter is followed by its own exit', async () => {
     freshHome()
-    process.env.SKILLSMITH_MCP_DISCONNECT_LOCK_STALE_MS = '150'
-    // Deliberately shorter than the holder's hold time, so a failed
-    // acquisition attempt here proves the reclaim was correctly refused
-    // while the holder was still alive — not that we just got unlucky with
-    // timing and happened to time out before the holder's natural release.
-    process.env.SKILLSMITH_MCP_DISCONNECT_LOCK_ACQUIRE_TIMEOUT_MS = '400'
-
-    const dir = tmpDir('mcp-disconnect-reclaim-live')
-    const ready = join(dir, 'ready')
-    const go = join(dir, 'go')
-    const holder = spawnWorker('hold-lock', ready, go, '/fake/repo', 'skillsmith', ['900'])
-    await waitForAsync(() => existsSync(ready))
-    writeFileSync(go, '1')
-    await sleep(50) // let the holder actually acquire before we contend
-
-    const attemptWhileAlive = withLock(() => 'stolen')
-    expect(attemptWhileAlive.acquired).toBe(false)
-
-    await holder // holder releases naturally at ~900ms
-
-    const attemptAfterRelease = withLock(() => 'ok')
-    expect(attemptAfterRelease.acquired).toBe(true)
-  }, 10_000)
-
-  it('can reclaim a lock left behind by a genuinely dead process', async () => {
-    freshHome()
-    process.env.SKILLSMITH_MCP_DISCONNECT_LOCK_STALE_MS = '150'
-    process.env.SKILLSMITH_MCP_DISCONNECT_LOCK_ACQUIRE_TIMEOUT_MS = '2000'
-
-    const dir = tmpDir('mcp-disconnect-reclaim-dead')
-    const ready = join(dir, 'ready')
-    const go = join(dir, 'go')
-    // Long hold time — but this process gets SIGKILLed mid-hold, simulating a
-    // real crash. Spawns the compiled dist/ worker directly (see DIST_WORKER's
-    // comment above) so the killed PID is the actual lock holder with no
-    // intermediary process for the OS to orphan into an unreapable zombie.
-    const holder = spawn(
-      'node',
-      [DIST_WORKER, 'hold-lock', ready, go, '/fake/repo', 'skillsmith', '5000'],
-      {
-        env: process.env,
+    process.env.SKILLSMITH_MCP_DISCONNECT_LOCK_ACQUIRE_TIMEOUT_MS = '15000'
+    const ITERATIONS = 3
+    const WORKERS = 4
+    for (let i = 0; i < ITERATIONS; i++) {
+      const dir = tmpDir('mcp-disconnect-m1')
+      const log = join(dir, 'intervals.log')
+      const go = join(dir, 'go')
+      const readies = Array.from({ length: WORKERS }, (_, w) => join(dir, `ready${w}`))
+      const kids = readies.map((r) =>
+        spawnWorker('interval', r, go, '/fake/repo', 'skillsmith', [log, '40'])
+      )
+      await waitForAsync(() => readies.every((r) => existsSync(r)))
+      writeFileSync(go, '1')
+      await Promise.all(kids)
+      const lines = readFileSync(log, 'utf8').trim().split('\n')
+      // presence: all four took the lock; absence: no interleaving
+      expect(lines).toHaveLength(WORKERS * 2)
+      for (let k = 0; k < lines.length; k += 2) {
+        const [enterWord, pid] = lines[k]!.split(' ')
+        expect(enterWord).toBe('enter')
+        expect(lines[k + 1]).toBe(`exit ${pid}`)
       }
-    )
-    await waitForAsync(() => existsSync(ready))
-    writeFileSync(go, '1')
-    await sleep(100) // let it acquire the lock
-    holder.kill('SIGKILL')
-    await sleep(400) // past the 150ms stale threshold, with margin for the kill to land
+    }
+  }, 60_000)
+})
 
-    const outcome = withLock(() => 'ok')
-    expect(outcome.acquired).toBe(true)
-  }, 10_000)
+describe('M2 legacy .lock directories no longer block a write (the stranding states, plus a reclaimable one)', () => {
+  const deadPid = (): number => spawnSync(process.execPath, ['-e', '']).pid
+  const states: Array<[string, (dir: string) => void]> = [
+    ['ownerless', () => {}],
+    ['ownerless with a subdirectory', (d) => mkdirSync(join(d, '.reclaiming'))],
+    ['empty owner file', (d) => writeFileSync(join(d, 'owner'), '')],
+    ['unparseable owner file', (d) => writeFileSync(join(d, 'owner'), 'not-a-pid')],
+    [
+      'dead owner with a subdirectory',
+      (d) => {
+        writeFileSync(join(d, 'owner'), String(deadPid()))
+        mkdirSync(join(d, '.reclaiming'))
+      },
+    ],
+  ]
+  it.each(states)('%s', (_name, seed) => {
+    freshHome()
+    process.env.SKILLSMITH_MCP_DISCONNECT_LOCK_ACQUIRE_TIMEOUT_MS = '300'
+    const legacy = legacyLockDir()
+    mkdirSync(legacy, { recursive: true })
+    seed(legacy)
+    const old = new Date(Date.now() - 60_000)
+    utimesSync(legacy, old, old) // past the old 10 s stale threshold
+    const before = readdirSyncSafe(legacy)
+
+    expect(recordDisconnect('/fake/repo', 'skillsmith', EVENT())).toBe(true)
+    expect(readState()['/fake/repo']?.skillsmith?.totalCount).toBe(1)
+    // the legacy directory is ignored, never removed or altered
+    expect(existsSync(legacy)).toBe(true)
+    expect(readdirSyncSafe(legacy)).toEqual(before)
+  })
+})
+
+function readdirSyncSafe(dir: string): string[] {
+  return spawnSync('ls', ['-A', dir], { encoding: 'utf8' }).stdout.split('\n').filter(Boolean)
+}
+
+describe('M3 a SIGKILLed writer frees the lock', () => {
+  it('a contender is refused (busy) while the holder lives and acquires at once after SIGKILL', async () => {
+    freshHome()
+    process.env.SKILLSMITH_MCP_DISCONNECT_LOCK_ACQUIRE_TIMEOUT_MS = '150'
+    const holder = await holdLockFor(30_000, 'mcp-disconnect-m3')
+    const exited = new Promise((r) => holder.once('exit', r))
+    const during = withLock(() => 'x')
+    expect(during).toMatchObject({ acquired: false, reason: 'busy' })
+
+    holder.kill('SIGKILL')
+    await exited
+    process.env.SKILLSMITH_MCP_DISCONNECT_LOCK_ACQUIRE_TIMEOUT_MS = '2000'
+    expect(withLock(() => 'ok')).toMatchObject({ acquired: true, result: 'ok' })
+  }, 20_000)
+})
+
+describe('M4 no kernel lock tool: the write is skipped and the log says why', () => {
+  it('the none seam makes recordDisconnect skip and log "no kernel lock tool"', () => {
+    freshHome()
+    process.env.SKILLSMITH_KERNEL_LOCK_TEST = '1'
+    process.env.SKILLSMITH_KERNEL_LOCK_FORCE_TOOL = 'none'
+    expect(recordDisconnect('/fake/repo', 'skillsmith', EVENT())).toBe(false)
+    expect(existsSync(resolveMcpDisconnectStatePath())).toBe(false)
+    expect(readSkipLog()).toContain('no kernel lock tool')
+    expect(withLock(() => 'x')).toMatchObject({ acquired: false, reason: 'no-tool' })
+  })
+})
+
+describe('M5 readAndAckResult reports each failure as itself; the state file is untouched', () => {
+  const seed = (): Buffer => {
+    recordDisconnect('/fake/repo', 'skillsmith', EVENT())
+    return readFileSync(resolveMcpDisconnectStatePath())
+  }
+
+  it('M5a busy: another process holds the kernel lock -> lock-timeout, "held the lock"', async () => {
+    freshHome()
+    const before = seed()
+    process.env.SKILLSMITH_MCP_DISCONNECT_LOCK_ACQUIRE_TIMEOUT_MS = '150'
+    const holder = await holdLockFor(3000, 'mcp-disconnect-m5a')
+    const result = readAndAckResult('/fake/repo', 'skillsmith')
+    expect(result.status).toBe('lock-timeout')
+    expect(renderDisconnectBannerResult('skillsmith', result)).toContain('held the lock')
+    expect(readFileSync(resolveMcpDisconnectStatePath()).equals(before)).toBe(true)
+    await new Promise((r) => holder.once('exit', r))
+  }, 15_000)
+
+  it('M5b no tool -> lock-unavailable/no-tool with its own wording, not "held the lock"', () => {
+    freshHome()
+    const before = seed()
+    process.env.SKILLSMITH_KERNEL_LOCK_TEST = '1'
+    process.env.SKILLSMITH_KERNEL_LOCK_FORCE_TOOL = 'none'
+    const result = readAndAckResult('/fake/repo', 'skillsmith')
+    expect(result).toMatchObject({ status: 'lock-unavailable', cause: 'no-tool' })
+    const banner = renderDisconnectBannerResult('skillsmith', result)
+    expect(banner).toContain('flock')
+    expect(banner).toContain('lockf')
+    expect(banner).toContain('cannot be recorded')
+    expect(banner).not.toContain('held the lock')
+    expect(readFileSync(resolveMcpDisconnectStatePath()).equals(before)).toBe(true)
+  })
+
+  it('M5c tool failure (injected through deps) -> lock-unavailable/error carrying the detail', () => {
+    freshHome()
+    const before = seed()
+    const failOpen: Partial<KernelLockDeps> = {
+      openSync: (path, flags, mode) => {
+        if (path.endsWith('.flock')) throw Object.assign(new Error('injected'), { code: 'EACCES' })
+        return openSyncReal(path, flags, mode)
+      },
+    }
+    const result = readAndAckResult('/fake/repo', 'skillsmith', failOpen)
+    expect(result).toMatchObject({ status: 'lock-unavailable', cause: 'error' })
+    const banner = renderDisconnectBannerResult('skillsmith', result)
+    expect(banner).toContain('EACCES')
+    expect(banner).not.toContain('held the lock')
+    expect(readFileSync(resolveMcpDisconnectStatePath()).equals(before)).toBe(true)
+  })
+})
+
+describe('M6 the lock file is replaced after acquire and before the write', () => {
+  it('the write is skipped, the result is lock-lost, and the reader maps it to lock-unavailable/error', () => {
+    freshHome()
+    const state = resolveMcpDisconnectStatePath()
+    // A `docker` shim runs inside the lock (recordDisconnect's container probe)
+    // and swaps the lock file for a new one, as an unlink-and-recreate would.
+    const bin = join(tmpDir('mcp-disconnect-m6-bin'), 'bin')
+    mkdirSync(bin)
+    const shim = join(bin, 'docker')
+    writeFileSync(shim, `#!/bin/sh\nrm -f '${lockFilePath()}'\n: > '${lockFilePath()}'\n`)
+    chmodSync(shim, 0o755)
+    process.env.PATH = `${bin}:${savedPath}`
+
+    expect(recordDisconnect('/fake/repo', 'skillsmith', EVENT())).toBe(false)
+    expect(existsSync(state)).toBe(false)
+    expect(readSkipLog()).toContain('lock-lost')
+
+    // Reader: seed the file while the shim is off, then lose the lock during the ack.
+    process.env.PATH = savedPath
+    expect(recordDisconnect('/fake/repo', 'skillsmith', EVENT())).toBe(true)
+    const before = readFileSync(state)
+    const swapAtStat: Partial<KernelLockDeps> = {
+      statSync: (path) => {
+        const real = statSyncReal(path, { bigint: true })
+        if (path.endsWith('.flock')) {
+          rmSync(path)
+          writeFileSync(path, '')
+        }
+        return real
+      },
+    }
+    const result = readAndAckResult('/fake/repo', 'skillsmith', swapAtStat)
+    expect(result).toMatchObject({ status: 'lock-unavailable', cause: 'error' })
+    expect(readFileSync(state).equals(before)).toBe(true)
+  })
+})
+
+describe('contention keeps its meaning with a real held kernel lock', () => {
+  it('a live holder is never displaced, however long the lock is held', async () => {
+    freshHome()
+    process.env.SKILLSMITH_MCP_DISCONNECT_LOCK_ACQUIRE_TIMEOUT_MS = '400'
+    const holder = await holdLockFor(3000, 'mcp-disconnect-live')
+    expect(withLock(() => 'stolen')).toMatchObject({ acquired: false, reason: 'busy' })
+    await new Promise((r) => holder.once('exit', r))
+    expect(withLock(() => 'ok').acquired).toBe(true)
+  }, 15_000)
 })

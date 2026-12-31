@@ -225,21 +225,30 @@ done
 
 # ----------------------------------------------------------------------
 # Test 12 (pr-reviewer PR-12 finding): fail-soft on a genuine lock-acquisition
-# timeout, distinct from Test 11's directory-creation failure -- here the lock
-# dir already exists with a live owner (our own PID, guaranteed alive), so
-# the guard's underlying `record` call cannot acquire it within the timeout
-# and must skip persistence while still emitting systemMessage.
+# timeout, distinct from Test 11's directory-creation failure -- here another
+# process holds the kernel lock on the lock file (SMI-7368: `lockf`/`flock
+# <file> <cmd>` holds it while <cmd> runs), so the guard's underlying `record`
+# call cannot acquire it within the timeout and must skip persistence while
+# still emitting systemMessage.
 # ----------------------------------------------------------------------
 {
   HOME_DIR=$(tmp_home)
-  mkdir -p "$HOME_DIR/.skillsmith/mcp-disconnect.state.lock"
-  echo "$$" > "$HOME_DIR/.skillsmith/mcp-disconnect.state.lock/owner"
+  mkdir -p "$HOME_DIR/.skillsmith"
+  if command -v flock >/dev/null 2>&1; then
+    flock "$HOME_DIR/.skillsmith/mcp-disconnect.state.flock" sleep 3 &
+  else
+    lockf -k "$HOME_DIR/.skillsmith/mcp-disconnect.state.flock" sleep 3 &
+  fi
+  HOLDER_PID=$!
+  sleep 1
   OUT=$(run_hook "mcp__skillsmith__search" "transport closed" \
     "SKILLSMITH_MCP_DISCONNECT_HOME=$HOME_DIR" \
     "SKILLSMITH_MCP_DISCONNECT_LOCK_ACQUIRE_TIMEOUT_MS=200")
   assert_contains "lock-timeout-still-warns" '"systemMessage"' "$OUT"
   COUNT=$(state_total_count "$HOME_DIR/.skillsmith/mcp-disconnect.state" "skillsmith")
   assert_eq "lock-timeout-does-not-persist" "0" "$COUNT"
+  kill "$HOLDER_PID" 2>/dev/null || true
+  wait "$HOLDER_PID" 2>/dev/null || true
   rm -rf "$HOME_DIR"
 }
 

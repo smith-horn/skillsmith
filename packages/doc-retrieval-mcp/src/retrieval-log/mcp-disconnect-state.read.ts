@@ -48,8 +48,10 @@
 
 import { homedir } from 'node:os'
 
+import type { KernelLockDeps } from './kernel-lock.js'
 import {
   MCP_DISCONNECT_DISABLE_VAR,
+  describeLockFailure,
   logSkippedWrite,
   renderDisconnectBanner,
   resolveMcpDisconnectLogPath,
@@ -63,15 +65,19 @@ import {
 import { readRawState, type StateReadResult } from './state-read.js'
 
 /**
- * The consumer-facing result of {@link readAndAckResult}. Four of the five
- * values are the shared {@link StateReadResult} shape every sibling reader
- * in this sweep uses; `lock-timeout` is this module's own addition (RULE 2
- * above) — no other state module in this repo takes a lock on its read
- * path, so no other module needs this fifth value.
+ * The consumer-facing result of {@link readAndAckResult}. Four of the values
+ * are the shared {@link StateReadResult} shape every sibling reader in this
+ * sweep uses; the lock statuses are this module's own addition (RULE 2
+ * above) — no other state module in this repo takes a lock on its read path.
+ * `lock-timeout` means contention only (another process holds the lock;
+ * nothing is broken). `lock-unavailable` means the lock could not be used at
+ * all: `no-tool` (no `flock`/`lockf` fd form on this host: permanent) or
+ * `error` (the tool failed, or the lock file was replaced before the ack).
  */
 export type McpDisconnectReadResult =
   | StateReadResult<McpDisconnectEntry>
   | { status: 'lock-timeout' }
+  | { status: 'lock-unavailable'; cause: 'no-tool' | 'error'; detail?: string }
 
 /**
  * Complete field-by-field validator — every field {@link renderDisconnectBanner}
@@ -132,8 +138,12 @@ function validateMcpDisconnectEntry(candidate: unknown): string | null {
  * object belongs) is reported as `malformed` rather than silently treated
  * as "no entry for this server," since that too is corruption worth naming.
  */
-export function readAndAckResult(repoKey: string, server: McpServerName): McpDisconnectReadResult {
-  const outcome = withLock((): McpDisconnectReadResult => {
+export function readAndAckResult(
+  repoKey: string,
+  server: McpServerName,
+  deps?: Partial<KernelLockDeps>
+): McpDisconnectReadResult {
+  const outcome = withLock((lock): McpDisconnectReadResult => {
     const raw = readRawState<Record<string, unknown>>(resolveMcpDisconnectStatePath())
     if (!raw.ok) {
       if (raw.kind === 'missing') return { status: 'missing' }
@@ -164,13 +174,23 @@ export function readAndAckResult(repoKey: string, server: McpServerName): McpDis
     // Cast justified by the field-by-field validation immediately above —
     // `updatedState` is `raw.state` with exactly one already-validated
     // entry replaced, so it is a genuine `McpDisconnectState` at this point.
+    lock.assertHeld() // lock file replaced since acquire -> skip the ack (lock-lost)
     writeState(updatedState as McpDisconnectState)
     return { status: 'ok', entry: snapshot }
-  })
+  }, deps)
   if (!outcome.acquired) {
-    // RULE 2 — reported as its own status below, never as `missing`.
-    logSkippedWrite(`lock timeout reading/acking ${repoKey}/${server} (result reader)`)
-    return { status: 'lock-timeout' }
+    // RULE 2 — each failure is its own status, never `missing`, and none acks.
+    logSkippedWrite(
+      `${describeLockFailure(outcome)} reading/acking ${repoKey}/${server} (result reader)`
+    )
+    if (outcome.reason === 'busy') return { status: 'lock-timeout' }
+    if (outcome.reason === 'no-tool') return { status: 'lock-unavailable', cause: 'no-tool' }
+    // `error`, and `lock-lost` (the lock file was replaced before the ack)
+    return {
+      status: 'lock-unavailable',
+      cause: 'error',
+      detail: outcome.reason === 'lock-lost' ? 'lock-lost' : outcome.detail,
+    }
   }
   return outcome.result
 }
@@ -194,6 +214,9 @@ function displayPath(p: string): string {
  * 2): nothing is broken — another process simply held the lock — so its
  * next action is "retry," never a repair instruction; wording it like a
  * fault would send a developer chasing a problem that doesn't exist.
+ * `lock-unavailable` is the opposite case and is worded as one: `no-tool`
+ * names the missing `flock`/`lockf` fd form (permanent), `error` gives the
+ * detail.
  */
 export function renderDisconnectBannerResult(
   server: McpServerName,
@@ -216,6 +239,23 @@ export function renderDisconnectBannerResult(
     return (
       `**[mcp-disconnect]** \`${server}\` disconnect state could not be read ` +
       `(${result.detail}) — next: inspect ${displayPath(resolveMcpDisconnectStatePath())} — ${log} — ${disable}`
+    )
+  }
+  if (result.status === 'lock-unavailable') {
+    // RULE 2: a lock that cannot be used is not contention. A missing tool is
+    // permanent, so it names the tool and says what is lost; an error gives
+    // the detail.
+    if (result.cause === 'no-tool') {
+      return (
+        `**[mcp-disconnect]** \`${server}\` disconnect state could not be read — ` +
+        `no kernel lock tool (\`flock\` or \`lockf\` with the fd form) is available, so ` +
+        `disconnects cannot be recorded until one is installed — ${log} — ${disable}`
+      )
+    }
+    return (
+      `**[mcp-disconnect]** \`${server}\` disconnect state could not be read — ` +
+      `the lock failed (${result.detail ?? 'unknown error'}) — next: inspect ` +
+      `${displayPath(resolveMcpDisconnectStatePath())} — ${log} — ${disable}`
     )
   }
   // result.status === 'lock-timeout' — RULE 2: nothing is broken, so the
