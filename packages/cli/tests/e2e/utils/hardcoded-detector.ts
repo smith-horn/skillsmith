@@ -70,6 +70,8 @@ const DETECTION_PATTERNS = {
     // Skillsmith's own key also uses the `sk_live_` prefix; its body is base64url, so this
     // class includes `-` and `_`. The Stripe rule below is unexamined. Why: SMI-6840.
     { pattern: /sk_live_[A-Za-z0-9_-]{24,}/g, name: 'Skillsmith API key' },
+    // SMI-7372 D5: organization credential; same 32 floor as .gitleaks.toml (D1).
+    { pattern: /sk_org_[A-Za-z0-9_-]{32,}/g, name: 'Skillsmith organization credential' },
 
     // Payment Processing
     { pattern: /sk_live_[a-zA-Z0-9]{24,}/g, name: 'Stripe secret key (live)' },

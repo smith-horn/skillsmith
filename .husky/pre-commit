@@ -68,7 +68,7 @@ echo ""
 
 # Phase 0: Secret Detection with Gitleaks
 echo "${YELLOW}[0/3] Scanning for secrets...${NC}"
-if gitleaks protect --staged --no-banner 2>/dev/null; then
+if gitleaks protect --staged --no-banner --redact 2>/dev/null; then
     echo "${GREEN}  ✓ No secrets detected${NC}"
 else
     echo ""
@@ -77,7 +77,7 @@ else
     echo "${RED}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
     echo ""
     echo "  ${YELLOW}Details:${NC}"
-    gitleaks protect --staged --no-banner -v 2>/dev/null || true
+    gitleaks protect --staged --no-banner --redact -v 2>/dev/null || true
     echo ""
     echo "  ${YELLOW}How to fix:${NC}"
     echo "    1. Remove the secret from your staged files"

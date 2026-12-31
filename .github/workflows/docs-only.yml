@@ -97,9 +97,9 @@ jobs:
       - name: Run gitleaks
         run: |
           if [ "${{ github.event_name }}" = "pull_request" ]; then
-            gitleaks detect --source . --config .gitleaks.toml --log-opts "${{ github.event.pull_request.base.sha }}..${{ github.event.pull_request.head.sha }}" --verbose
+            gitleaks detect --source . --config .gitleaks.toml --log-opts "${{ github.event.pull_request.base.sha }}..${{ github.event.pull_request.head.sha }}" --verbose --redact
           else
-            gitleaks detect --source . --config .gitleaks.toml --verbose
+            gitleaks detect --source . --config .gitleaks.toml --verbose --redact
           fi
 
   # Markdown linting - ensures documentation quality

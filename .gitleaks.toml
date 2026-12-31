@@ -98,6 +98,17 @@ description = "Skillsmith personal API key (sk_live_, base64url body)"
 regex = '''sk_live_[A-Za-z0-9_-]{32,}'''
 tags = ["api", "skillsmith"]
 
+# SMI-7372 D1/D2: Skillsmith organization credential (sk_org_ + 43 base64url chars).
+# The 32 floor matches skillsmith-api-key and catches every issued key (43-char body)
+# while missing word-embedded identifiers such as disk_org_cleanup_utility_tool.
+# Lowercase on purpose: issued keys are lowercase and the resolver hashes the exact
+# string, so an upper-cased key is unusable. Scanners detect usable keys.
+[[rules]]
+id = "skillsmith-org-credential"
+description = "Skillsmith organization credential (sk_org_, base64url body)"
+regex = '''sk_org_[A-Za-z0-9_-]{32,}'''
+tags = ["api", "skillsmith"]
+
 [[rules]]
 id = "clerk-test-secret"
 description = "Clerk Test Secret Key"

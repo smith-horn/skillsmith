@@ -28,9 +28,16 @@ run_manual_secret_grep() {
   local hit=false
   local matches
 
-  matches="$(grep -rlE 'sk_live_[A-Za-z0-9]+' "$TREE_DIR" 2>/dev/null || true)"
+  matches="$(grep -rlE 'sk_live_[A-Za-z0-9_-]+' "$TREE_DIR" 2>/dev/null || true)"
   if [[ -n "$matches" ]]; then
     warn "Manual grep found an 'sk_live_'-shaped string in the candidate tree:"$'\n'"$matches"
+    hit=true
+  fi
+
+  # SMI-7372 D4: organization credential, same shape as .gitleaks.toml (D1, 32-char floor).
+  matches="$(grep -rlE 'sk_org_[A-Za-z0-9_-]{32,}' "$TREE_DIR" 2>/dev/null || true)"
+  if [[ -n "$matches" ]]; then
+    warn "Manual grep found an 'sk_org_'-shaped string in the candidate tree:"$'\n'"$matches"
     hit=true
   fi
 
@@ -100,7 +107,7 @@ run_leak_audit() {
     # StartLine) via jq instead of printing the report verbatim.
     local report_path="$TMP_ROOT/gitleaks-report.json"
     if ! gitleaks detect --no-git --source "$TREE_DIR" --config "$REPO_ROOT/.gitleaks.toml" \
-        --verbose --report-path "$report_path"; then
+        --verbose --redact --report-path "$report_path"; then
       if [[ -s "$report_path" ]] && command -v jq >/dev/null 2>&1; then
         warn "gitleaks findings (rule/file/line only — secret values redacted):"
         jq -r '.[] | "  - rule=\(.RuleID) file=\(.File) line=\(.StartLine)"' "$report_path" >&2 \
