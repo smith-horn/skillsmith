@@ -143,12 +143,12 @@
       "removeWhen": "Repo decides no dependency may ever bring toml back; confirm by hand with npm explain toml returning nothing for a year."
     },
     "postcss": {
-      "pin": "^8.5.23",
-      "reason": "Floor for the high severity postcss .map file disclosure.",
+      "pin": "^8.5.34",
+      "reason": "Floor for the high severity postcss .map file disclosure. Raised to ^8.5.34 (SMI-7379 gate F2): sanitize-html 2.18.2 (prod, vscode-extension) declares ^8.5.27, and after its hoist the old floor let it dedupe to 8.5.26.",
       "advisories": ["GHSA-r28c-9q8g-f849"],
-      "introducedBy": ["500ee65c4"],
+      "introducedBy": ["500ee65c4", "SMI-7379"],
       "crossesMajor": null,
-      "removeWhen": "It is a floor: remove when a scratch delete and fresh resolve still yields 8.5.23 or higher and the repo adopts npm update as its lock refresh convention."
+      "removeWhen": "It is a floor: remove when a scratch delete and fresh resolve still yields 8.5.34 or higher and the repo adopts npm update as its lock refresh convention."
     },
     "nanoid": {
       "pin": "^3.3.18",
@@ -183,31 +183,37 @@
       "removeWhen": "@huggingface/transformers and miniflare declare sharp 0.35.4 or higher."
     },
     "js-yaml": {
-      "pin": "^4.3.2",
-      "reason": "Floor for js-yaml advisories (quadratic CPU in !!omap and others); raises @vercel/python-analysis which exact-pins 4.1.1.",
+      "pin": "^4.3.3",
+      "reason": "Floor for js-yaml advisories (quadratic CPU in !!omap and others); raises @vercel/python-analysis which exact-pins 4.1.1. Raised to ^4.3.3 (SMI-7379): GHSA-2xrw-5p2q-h55j covers 4.x <4.3.3.",
       "advisories": [
         "CVE-2026-53550",
         "CVE-2026-59870",
         "GHSA-5p4m-2wfm-xmqj",
-        "GHSA-2883-xcg3-v3hh"
+        "GHSA-2883-xcg3-v3hh",
+        "GHSA-2xrw-5p2q-h55j"
       ],
-      "introducedBy": ["SMI-5652", "SMI-5943", "SMI-6478"],
+      "introducedBy": ["SMI-5652", "SMI-5943", "SMI-6478", "SMI-7379"],
       "crossesMajor": null,
-      "removeWhen": "@vercel/python-analysis declares js-yaml 4.3.2 or higher."
+      "removeWhen": "@vercel/python-analysis declares js-yaml 4.3.3 or higher."
     },
     "@yarnpkg/parsers > js-yaml": {
-      "pin": "^3.15.2",
-      "reason": "Shield keeping @yarnpkg/parsers on the patched js-yaml 3.x line.",
-      "advisories": ["CVE-2026-53550", "CVE-2026-59870", "GHSA-2883-xcg3-v3hh"],
-      "introducedBy": ["SMI-5652", "SMI-5943", "SMI-6478"],
+      "pin": "^3.15.3",
+      "reason": "Shield keeping @yarnpkg/parsers on the patched js-yaml 3.x line. Raised to ^3.15.3 (SMI-7379): GHSA-2xrw-5p2q-h55j covers 3.x <3.15.3.",
+      "advisories": [
+        "CVE-2026-53550",
+        "CVE-2026-59870",
+        "GHSA-2883-xcg3-v3hh",
+        "GHSA-2xrw-5p2q-h55j"
+      ],
+      "introducedBy": ["SMI-5652", "SMI-5943", "SMI-6478", "SMI-7379"],
       "crossesMajor": null,
       "removeWhen": "@yarnpkg/parsers declares js-yaml ^4."
     },
     "mocha > serialize-javascript": {
-      "pin": "^7.0.5",
-      "reason": "Forces mocha, whose own release caps serialize-javascript at ^6.0.2, onto the patched 7.x line.",
-      "advisories": ["CVE-2026-34043", "GHSA-5c6j-r48x-rmvq"],
-      "introducedBy": ["SMI-5652", "19948bf1f"],
+      "pin": "^7.1.7",
+      "reason": "Forces mocha, whose own release caps serialize-javascript at ^6.0.2, onto the patched 7.x line. Raised to ^7.1.7 (SMI-7379): GHSA-m5mm-p8h7-m29v covers <7.1.3; pinned at the locked 7.1.7.",
+      "advisories": ["CVE-2026-34043", "GHSA-5c6j-r48x-rmvq", "GHSA-m5mm-p8h7-m29v"],
+      "introducedBy": ["SMI-5652", "19948bf1f", "SMI-7379"],
       "crossesMajor": "forces mocha@10.8.2 (declares ^6.0.2) up from 6.x to 7.x; recorded as verified safe",
       "removeWhen": "The mocha version locked in package-lock.json declares serialize-javascript ^7 or higher. mocha 12.0.3 (latest, checked 2026-10-03) declares ^7.1.1."
     },
@@ -268,17 +274,19 @@
       "removeWhen": "Installed @modelcontextprotocol/sdk declares a @hono/node-server range whose lowest version is outside every advisory listed here: at least 2.1.6 on the 2.x line (GHSA-jpvv-r467-5p4w and GHSA-qv5m-9pm6-hqp3) and 1.19.18 on 1.x."
     },
     "protobufjs": {
-      "pin": "^7.6.5",
-      "reason": "Floor for protobufjs advisories including a critical one.",
+      "pin": "^7.6.6",
+      "reason": "Floor for protobufjs advisories including a critical one. Raised to ^7.6.6 (SMI-7379): GHSA-vr58-973w-rrxh and GHSA-85hq-9rm8-3w8q cover <=7.6.5. The root dependency moves with it (EOVERRIDE).",
       "advisories": [
         "GHSA-xq3m-2v4x-88gg",
         "GHSA-458j-xx4x-4375",
         "GHSA-q6x5-8v7m-xcrf",
-        "GHSA-j3f2-48v5-ccww"
+        "GHSA-j3f2-48v5-ccww",
+        "GHSA-vr58-973w-rrxh",
+        "GHSA-85hq-9rm8-3w8q"
       ],
-      "introducedBy": ["SMI-4248", "SMI-4499", "SMI-4888", "SMI-5282", "SMI-5778"],
+      "introducedBy": ["SMI-4248", "SMI-4499", "SMI-4888", "SMI-5282", "SMI-5778", "SMI-7379"],
       "crossesMajor": null,
-      "removeWhen": "It is a floor: remove when a scratch delete and fresh resolve still yields 7.6.5 or higher."
+      "removeWhen": "It is a floor: remove when a scratch delete and fresh resolve still yields 7.6.6 or higher."
     },
     "uuid": {
       "pin": "^14.0.0",
@@ -349,12 +357,18 @@
       "removeWhen": "It is a floor: remove when a scratch delete and fresh resolve still yields 1.14.7 or higher."
     },
     "ws": {
-      "pin": "^8.21.0",
-      "reason": "Floor for runtime moderate advisories in ws; no advisory id was recorded.",
-      "advisories": [],
-      "introducedBy": ["SMI-5249", "e4b323ab6"],
+      "pin": "^8.23.4",
+      "reason": "Floor for ws advisories (dev only: the single copy is reached through miniflare, which exact-pins 8.21.0). The original floor recorded no advisory id. Raised to ^8.23.4 (SMI-7379): five high advisories (GHSA-8862-65x6-997w and siblings) cover 8.x <8.23.4; this lifts miniflare's exact 8.21.0 pin within 8.x (dev only).",
+      "advisories": [
+        "GHSA-8862-65x6-997w",
+        "GHSA-25qv-j4h4-x525",
+        "GHSA-w7p6-25gg-jppr",
+        "GHSA-rx28-c24h-x234",
+        "GHSA-37g9-w4hg-h9qr"
+      ],
+      "introducedBy": ["SMI-5249", "e4b323ab6", "SMI-7379"],
       "crossesMajor": null,
-      "removeWhen": "It is a floor: remove when a scratch delete and fresh resolve still yields 8.21.0 or higher; advisory id not recorded (SMI-6943)."
+      "removeWhen": "It is a floor: remove when a scratch delete and fresh resolve still yields 8.23.4 or higher."
     },
     "svgo": {
       "pin": "^4.1.0",
@@ -365,8 +379,8 @@
       "removeWhen": "It is a floor: remove when a scratch delete and fresh resolve still yields 4.1.0 or higher."
     },
     "brace-expansion": {
-      "pin": "^5.0.12",
-      "reason": "Floor for brace-expansion advisories; drags older minimatch copies onto the patched 5.x line.",
+      "pin": "^5.1.6",
+      "reason": "Floor for brace-expansion advisories; drags older minimatch copies onto the patched 5.x line. Raised to ^5.1.6 (SMI-7379 gate F3): minimatch 11.0.31 declares ^5.1.6, and the old floor let the prod glob 14.0.9 path dedupe to 5.0.12.",
       "advisories": [
         "GHSA-3jxr-9vmj-r5cp",
         "GHSA-mh99-v99m-4gvg",
@@ -374,7 +388,7 @@
         "GHSA-qhr7-859c-m2p7",
         "GHSA-6j4f-fj2g-mc7p"
       ],
-      "introducedBy": ["SMI-5249", "SMI-5778", "SMI-5912", "SMI-6883", "500ee65c4"],
+      "introducedBy": ["SMI-5249", "SMI-5778", "SMI-5912", "SMI-6883", "500ee65c4", "SMI-7379"],
       "crossesMajor": "forces 11 minimatch consumers (declare ^1.1.7 or ^2.x) up to 5.x (SMI-6891)",
       "removeWhen": "Every minimatch consumer is on minimatch 10 or higher (brace-expansion ^5); npm ls brace-expansion shows no declaring edge below ^5."
     },
@@ -443,10 +457,15 @@
       "removeWhen": "@vercel/backends declares srvx 0.11.13 or higher."
     },
     "@vercel/backends > js-yaml": {
-      "pin": "^3.15.2",
-      "reason": "Shield keeping @vercel/backends on the patched js-yaml 3.x line.",
-      "advisories": ["CVE-2026-53550", "CVE-2026-59870", "GHSA-2883-xcg3-v3hh"],
-      "introducedBy": ["SMI-5652", "SMI-6478", "19948bf1f"],
+      "pin": "^3.15.3",
+      "reason": "Shield keeping @vercel/backends on the patched js-yaml 3.x line. Raised to ^3.15.3 (SMI-7379): GHSA-2xrw-5p2q-h55j covers 3.x <3.15.3.",
+      "advisories": [
+        "CVE-2026-53550",
+        "CVE-2026-59870",
+        "GHSA-2883-xcg3-v3hh",
+        "GHSA-2xrw-5p2q-h55j"
+      ],
+      "introducedBy": ["SMI-5652", "SMI-6478", "19948bf1f", "SMI-7379"],
       "crossesMajor": null,
       "removeWhen": "@vercel/backends declares js-yaml ^4."
     },
@@ -676,19 +695,6 @@
       "expires": "2027-04-01",
       "tracking": "SMI-6945",
       "pinnedBy": "scripts/tests/r4-wdio-desktop-only.test.ts"
-    },
-    {
-      "advisory": "GHSA-c475-qrg2-pj4r",
-      "package": "basic-ftp",
-      "severity": "high",
-      "scope": "dev",
-      "tier": "R4",
-      "basis": "Reached through vercel and through @wdio/utils via @puppeteer/browsers, each via proxy-agent, pac-proxy-agent and get-uri, and only for an ftp: PAC URL. No PAC or proxy variables appear in workflows, the Dockerfile or e2e config. The fix (6.2.1) is outside get-uri's ^5 range.",
-      "owner": "wrsmith108",
-      "accepted": "2026-10-03",
-      "expires": "2027-04-01",
-      "tracking": "SMI-6945",
-      "pinnedBy": "scripts/tests/r4-no-pac-proxy.test.ts"
     },
     {
       "advisory": "GHSA-jmr9-qjv8-65gv",
