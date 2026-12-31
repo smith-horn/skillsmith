@@ -160,7 +160,7 @@
     "rollup": "^4.59.0",
     "qs": "^6.16.0",
     "web-vitals": "5.1.0",
-    "@grpc/grpc-js": "^1.14.5",
+    "@grpc/grpc-js": "^1.14.7",
     "ws": "^8.21.0",
     "svgo": "^4.1.0",
     "brace-expansion": "^5.0.12",
