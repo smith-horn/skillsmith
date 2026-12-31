@@ -21,8 +21,10 @@ vi.mock('./config-atomic-write.js', () => ({
 }))
 vi.mock('../api/utils.js', () => ({ PRODUCTION_ANON_KEY: 'test-anon-key' }))
 
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-const keytarDefault: any = { setPassword: vi.fn(), getPassword: vi.fn(), deletePassword: vi.fn() }
+const keytarDefault: Record<
+  'setPassword' | 'getPassword' | 'deletePassword',
+  ReturnType<typeof vi.fn>
+> = { setPassword: vi.fn(), getPassword: vi.fn(), deletePassword: vi.fn() }
 vi.mock('@isaacs/keytar', () => ({ default: keytarDefault }))
 
 const fetchMock = vi.fn<typeof fetch>()
