@@ -9,7 +9,9 @@ All notable changes to `@skillsmith/core` are documented here.
   absent and fall through to the next source, warning once per source on stderr (the warning
   names the slot, never the value). On write, `saveConfig`, `storeApiKey`, `storeCredentials`
   and `setJwtToken` throw `OrgCredentialNotAcceptedError` (`code: 'org_credential_not_accepted'`)
-  before anything is stored; `refreshAccessToken` never sends one. New exports:
+  before anything is stored; `refreshAccessToken` never sends one. `getAuthStatus` no longer
+  reports such a value as authenticated, and `emitToolCallEvent` skips an event whose bearer is
+  one. New exports:
   `OrgCredentialNotAcceptedError`, `isOrgCredential`, `assertNotOrgCredential` and
   `personalCredentialOrUndefined`. Log redaction now covers `sk_org_` keys, and `sk_live_` keys
   glued to a word (the old rule's leading word boundary let those through). A standalone

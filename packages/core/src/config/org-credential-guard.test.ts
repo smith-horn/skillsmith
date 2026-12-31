@@ -113,6 +113,21 @@ describe('getAuthStatus', () => {
     expect((await getAuthStatus()).authenticated).toBe(false)
   })
 
+  it('does the same for SKILLSMITH_API_KEY', async () => {
+    process.env.SKILLSMITH_API_KEY = LIVE + ORG
+    expect((await getAuthStatus()).authenticated).toBe(false)
+  })
+
+  it('does the same for the OS keyring', async () => {
+    keytar.getPassword.mockResolvedValueOnce(LIVE + ORG)
+    expect((await getAuthStatus()).authenticated).toBe(false)
+  })
+
+  it('reports a personal key in the keyring as authenticated (control)', async () => {
+    keytar.getPassword.mockResolvedValueOnce(LIVE)
+    expect((await getAuthStatus()).source).toBe('keyring')
+  })
+
   it('reports a personal key in the config file as authenticated (control)', async () => {
     writeConfig({ apiKey: LIVE })
     const status = await getAuthStatus()
