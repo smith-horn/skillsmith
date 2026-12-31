@@ -71,11 +71,11 @@ describe('storeCredentials', () => {
     expect(writeFileSync).not.toHaveBeenCalled()
   })
 
-  it('drops an org apiKey already in the file instead of rewriting it', async () => {
+  it('keeps an org apiKey already in the file (never deletes it)', async () => {
     stored({ apiKey: ORG, other: 'kept' })
     await storeCredentials(creds({}))
     const written = JSON.parse(vi.mocked(writeFileSync).mock.calls[0][1] as string)
-    expect(written).not.toHaveProperty('apiKey')
+    expect(written.apiKey).toBe(ORG)
     expect(written.other).toBe('kept')
   })
 

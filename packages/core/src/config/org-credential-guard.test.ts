@@ -84,12 +84,13 @@ describe('saveConfig', () => {
     expect(readFileSync(configPath(), 'utf8')).toBe(before)
   })
 
-  it('drops an org credential already in the file instead of rewriting it', () => {
+  it('keeps an org credential already in the file (never deletes it), and reads still ignore it', () => {
     writeConfig({ apiKey: ORG, debug: true })
     saveConfig({ debug: false })
     const saved = JSON.parse(readFileSync(configPath(), 'utf8'))
-    expect(saved).not.toHaveProperty('apiKey')
+    expect(saved.apiKey).toBe(ORG)
     expect(saved.debug).toBe(false)
+    expect(getApiKey()).toBeUndefined()
   })
 
   it('keeps a personal key already in the file when merging (control)', () => {

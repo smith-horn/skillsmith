@@ -37,7 +37,6 @@ import { existsSync, readFileSync, mkdirSync, chmodSync } from 'fs'
 import { acquireConfigLock, atomicWriteFile } from './config-atomic-write.js'
 import {
   assertNotOrgCredential,
-  isOrgCredential,
   personalCredentialOrUndefined,
 } from '../security/org-credential.js'
 
@@ -208,9 +207,9 @@ export function saveConfig(
     let existingConfig: SkillsmithConfig = {}
 
     if (options.merge && existsSync(configPath)) {
+      // SMI-7372 PR 1b: an org credential already in the file is kept as is. Reads ignore it,
+      // and deleting it silently could destroy a user's only copy of the key.
       existingConfig = loadConfig()
-      // SMI-7372 PR 1b: an org credential already in the file is dropped, not rewritten.
-      if (isOrgCredential(existingConfig.apiKey)) delete existingConfig.apiKey
     }
 
     // Remove undefined values so they are omitted from JSON output

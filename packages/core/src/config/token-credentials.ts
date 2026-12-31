@@ -88,9 +88,9 @@ export async function storeCredentials(creds: TokenCredentials): Promise<void> {
   assertNotOrgCredential(creds.accessToken, 'an access token')
   assertNotOrgCredential(creds.refreshToken, 'a refresh token')
   assertNotOrgCredential(creds.apiKey, 'a personal API key')
+  // SMI-7372 PR 1b: an org apiKey already in the file is kept as is (reads ignore it; a silent
+  // delete could destroy the user's only copy). Only the incoming values are refused above.
   const existing = readConfigFile()
-  // SMI-7372 PR 1b: an org credential already in the file is dropped, not rewritten.
-  if (isOrgCredential(existing.apiKey)) delete existing.apiKey
   const keytar = await getKeytar()
 
   let refreshStoredInKeyring = false
