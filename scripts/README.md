@@ -19,7 +19,7 @@ export LINEAR_PROJECT_TEAM="..."     # Team project UUID
 export GITHUB_TOKEN="ghp_..."        # GitHub token (for CI)
 ```
 
-**Important:** Copy `.env.example` to `.env` and fill in your values. Never commit `.env` to version control.
+**Important:** Copy `.env.example` to `.env` for the Docker Compose onboarding variables. The full variable reference, with types and required markers, is `.env.schema`; add the Linear and project variables the scripts need from there. Never commit `.env` to version control.
 
 ## Linear Integration Scripts
 
@@ -85,7 +85,7 @@ docker exec skillsmith-dev-1 node scripts/audit-standards.mjs
 
 ## Linear Project IDs
 
-Project IDs are stored in environment variables for security. See `.env.example` for the required variables:
+Project IDs are stored in environment variables for security. See `.env.schema` for the required variables (`.env.example` covers only Docker Compose onboarding and does not define these):
 
 | Variable | Description |
 |----------|-------------|
