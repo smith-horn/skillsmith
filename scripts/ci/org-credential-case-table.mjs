@@ -5,15 +5,14 @@
  * silently drops fake-looking bodies (sequential or repeated characters), so a negative built that
  * way would pass for the wrong reason. No literal key is ever committed; each call builds fresh keys.
  */
-import { randomBytes } from 'node:crypto'
+import { randomBytes, randomInt } from 'node:crypto'
 
 const ALNUM = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789'
 
-/** Random `[A-Za-z0-9]` string of exactly `n` characters (from random bytes). */
+/** Random `[A-Za-z0-9]` string of exactly `n` characters (unbiased: `randomInt`, not a modulo). */
 export function randomAlnum(n) {
-  const bytes = randomBytes(n)
   let out = ''
-  for (let i = 0; i < n; i += 1) out += ALNUM[bytes[i] % ALNUM.length]
+  for (let i = 0; i < n; i += 1) out += ALNUM[randomInt(ALNUM.length)]
   return out
 }
 
