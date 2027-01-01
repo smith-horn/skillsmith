@@ -11,33 +11,57 @@
  *
  * - A small shell lexer. It turns the source into words and operators with
  *   line numbers. A word keeps its concatenated parts with the quotes
- *   removed, so `-'q'` is the word `-q`, which is what the program receives.
- *   `'…'`, `"…"` (a backslash escapes only `$`, `` ` ``, `"`, `\` and
- *   newline), `$'…'` and `${…}` (quoted runs skipped while counting braces)
- *   are part of a word. `|`, `|&`, `||`, `&&`, `;`, `&`, `(`, `)`, `$(` and
- *   newline end a word. `#` at the start of a word, outside quotes, starts a
- *   comment. A backslash-newline is removed, even inside a word.
+ *   removed, so `-'q'` is the word `-q`, which is what the program receives,
+ *   and its leading unquoted text separately. `'…'`, `"…"` (a backslash
+ *   escapes only `$`, `` ` ``, `"`, `\` and newline), `$'…'` and `${…}`
+ *   (quoted runs skipped while counting braces) are part of a word. `|`,
+ *   `|&`, `||`, `&&`, `;`, `&`, `(`, `)`, `$(`, a backtick and newline end a
+ *   word; an unquoted `<` or `>` starts one, and `2>&1`, `&>f` and `>|f`
+ *   stay one word. `#` at the start of a word, outside quotes, starts a
+ *   comment. A backslash-newline is removed, even inside a word. A heredoc
+ *   (`<<WORD`, `<<-WORD`, `<<'WORD'`, `<<"WORD"`, `<<\WORD`) becomes one
+ *   redirection word, and its body, from the next line through the
+ *   terminator line (leading tabs stripped for `<<-`), is skipped as data.
  * - A per-pipe parse. After each `|` or `|&` (and any newlines), the next
- *   simple command's wrappers (`command`, `env`, `exec`, `nohup`, `stdbuf`,
- *   `time`, `builtin`) are skipped by their own option grammar, honouring
- *   `--`. The next word's basename is the reader, and a per-reader argv rule
- *   decides whether it exits early: `head` always; `grep -q/-m/-l` as an
- *   option, by position (not `-L`: measured, it never stops early); `sed`
- *   with a `q`/`Q` command; `awk` whose program uses `exit` or `nextfile`
- *   outside strings, regexp literals and comments.
+ *   simple command's redirection words are dropped wherever they appear
+ *   (`2>/dev/null head`, `> out head`), its `NAME=value` and `NAME+=value`
+ *   prefixes are skipped, and its wrappers (`command`, `env`, `exec`,
+ *   `nohup`, `stdbuf`, `time`, `builtin`) are skipped by their own option
+ *   grammar, honouring `--`. The next word's basename is the reader, and a
+ *   per-reader argv rule (`early-exit-readers.ts`) decides whether it exits
+ *   early: `head` always; `grep -q/-m/-l` or a unique prefix of
+ *   `--quiet/--silent/--max-count/--files-with-matches`, by position (not
+ *   `-L`: measured, it never stops early); `sed` whose script has a
+ *   `q`/`Q` command, after its options (`-n`, `-E`, `-l N`, `--quiet`, …);
+ *   `awk` whose program uses `exit` or `nextfile` outside strings, regexp
+ *   literals and comments, after `-F`/`-v`/`-W` options or from `-e`.
  *
- * Residuals (not seen): pipes hidden in strings, heredocs, aliases, functions
- * or `eval`; `env -S '…'`; `xargs head`; `sh -c '…'`; a subshell reader
- * `( head )`; a compound reader (`{ head; }`, `! grep -q`, `if grep -q …`); a
- * pipe inside a double-quoted substitution (`x="$(cat f | head -n1)"`); an awk
- * program read with `-f`; readers outside the list above. Behaviour tests
- * cover with_retry and the skip-marker helper; the other here-string sites
- * rest on measured equivalence (SMI-7365). This guard keeps the known shapes out.
+ * Residuals (not seen): pipes hidden in strings, aliases, functions or
+ * `eval`; pipes in a heredoc body, including real ones inside `$(…)` in an
+ * unquoted heredoc; a heredoc whose delimiter starts with a digit or `$`,
+ * which is not recognised, so its body is lexed as code and can desync the
+ * lexer for everything after it (an apostrophe in it opens a `'…'` run that
+ * may never close); `env -S '…'`; `xargs head`; `sh -c '…'`; a subshell
+ * reader `( head )`; a compound reader (`{ head; }`, `! grep -q`, `if grep
+ * -q …`); a pipe inside a double-quoted substitution (`x="$(cat f | head
+ * -n1)"`, or a backtick one); an awk or sed program read with `-f`; gawk long-option
+ * abbreviations; grep/sed long options GNU resolves but BSD rejects (`grep
+ * --m 1`) or the reverse; readers outside the list above. The real-file test
+ * appends a known pipe to each file to catch a desync that lasts to the end
+ * of the file; one that closes again before the end is not caught. Behaviour
+ * tests cover with_retry and the skip-marker helpers; the other here-string
+ * sites rest on measured equivalence (SMI-7365). This guard keeps the known
+ * shapes out.
  */
+
+import { awkExitsEarly, grepExitsEarly, sedExitsEarly } from './early-exit-readers.js'
 
 export interface Token {
   t: 'w' | 'op'
+  /** A word with its quotes removed, or the operator. */
   v: string
+  /** A word's leading unquoted, unescaped text; redirections and assignments are read from it. */
+  lit: string
   line: number
 }
 
@@ -110,21 +134,101 @@ function braceExpansionEnd(src: string, start: number): number {
   return j
 }
 
+// A heredoc's delimiter word after `<<` at src[start]: `-` strips leading
+// tabs from the body and terminator; quotes are removed. Null when what
+// follows is not a delimiter bash would take here: an arithmetic shift
+// (`$((1<<2))`) or `<<=`. A delimiter must start with a letter, `_`, a quote
+// or a backslash (a digit-led delimiter is a residual).
+function heredocDelimiter(
+  src: string,
+  start: number
+): { delim: string; strip: boolean; end: number } | null {
+  let j = start
+  const strip = src.charAt(j) === '-'
+  if (strip) j++
+  while (src.charAt(j) === ' ' || src.charAt(j) === '\t') j++
+  if (!/^[A-Za-z_'"\\]/.test(src.charAt(j))) return null
+  let delim = ''
+  while (j < src.length && !/[\s;|&()<>`]/.test(src.charAt(j))) {
+    const ch = src.charAt(j)
+    if (ch === "'" || ch === '"') {
+      const e = src.indexOf(ch, j + 1)
+      const end = e < 0 ? src.length : e
+      delim += src.slice(j + 1, end)
+      j = end + 1
+    } else if (ch === '\\') {
+      delim += src.charAt(j + 1)
+      j += 2
+    } else {
+      delim += ch
+      j++
+    }
+  }
+  return { delim, strip, end: j }
+}
+
+// Skip a heredoc body starting at src[i]: through the terminator line, or
+// to the end of src when there is none (as bash reads it). Returns the index
+// after it and the number of lines skipped.
+function skipHeredocBody(
+  src: string,
+  i: number,
+  hd: { delim: string; strip: boolean }
+): { end: number; lines: number } {
+  let lines = 0
+  while (i < src.length) {
+    const nl = src.indexOf('\n', i)
+    const e = nl < 0 ? src.length : nl
+    const text = src.slice(i, e)
+    i = e + 1
+    lines++
+    if ((hd.strip ? text.replace(/^\t+/, '') : text) === hd.delim) break
+  }
+  return { end: Math.min(i, src.length), lines }
+}
+
+interface WordState {
+  v: string
+  lit: string
+  // Nothing quoted, escaped or expanded has been appended yet: lit === v.
+  open: boolean
+  line: number
+}
+
 export function lex(src: string): Token[] {
   const toks: Token[] = []
   let i = 0
   let line = 1
-  let word: { v: string; line: number } | null = null
+  let word: WordState | null = null
+  const heredocs: { delim: string; strip: boolean }[] = []
   const flush = (): void => {
     if (word !== null) {
-      toks.push({ t: 'w', v: word.v, line: word.line })
+      toks.push({ t: 'w', v: word.v, lit: word.lit, line: word.line })
       word = null
     }
   }
   const op = (v: string): void => {
     flush()
-    toks.push({ t: 'op', v, line })
+    toks.push({ t: 'op', v, lit: '', line })
   }
+  const cur = (): WordState => {
+    word = word ?? { v: '', lit: '', open: true, line }
+    return word
+  }
+  const plain = (text: string): void => {
+    const w = cur()
+    w.v += text
+    if (w.open) w.lit += text
+  }
+  const quoted = (text: string): void => {
+    const w = cur()
+    w.v += text
+    w.open = false
+  }
+  // The word so far is only a redirection's start (`2>`, `&`, `>`), so a
+  // following `<`, `>`, `&` or `|` belongs to the same operator.
+  const inRedirection = (): boolean =>
+    word !== null && word.open && /^(\d+|\{[A-Za-z_][A-Za-z0-9_]*\}|&)?[<>]*$/.test(word.v)
   while (i < src.length) {
     const c = src.charAt(i)
     const next = src.charAt(i + 1)
@@ -137,6 +241,13 @@ export function lex(src: string): Token[] {
       op('\n')
       line++
       i++
+      // Heredoc bodies start on the line after their `<<`: data, not code.
+      for (const hd of heredocs) {
+        const body = skipHeredocBody(src, i, hd)
+        i = body.end
+        line += body.lines
+      }
+      heredocs.length = 0
       continue
     }
     if (c === ' ' || c === '\t') {
@@ -146,6 +257,33 @@ export function lex(src: string): Token[] {
     }
     if (c === '#' && word === null) {
       while (i < src.length && src.charAt(i) !== '\n') i++
+      continue
+    }
+    if (c === '<' && next === '<') {
+      if (src.charAt(i + 2) === '<') {
+        if (!inRedirection()) flush()
+        plain('<<<')
+        i += 3
+        continue
+      }
+      const hd = heredocDelimiter(src, i + 2)
+      if (hd) {
+        const text = (hd.strip ? '<<-' : '<<') + hd.delim
+        flush()
+        toks.push({ t: 'w', v: text, lit: text, line })
+        heredocs.push(hd)
+        i = hd.end
+        continue
+      }
+    }
+    // A redirection operator starts a new word (`head>out` is `head` `>out`).
+    if ((c === '<' || c === '>') && word !== null && !inRedirection()) flush()
+    // `2>&1`, `&>log`, `>|file`: the `&` or `|` is part of the redirection.
+    const redirAmp = c === '&' && (next === '>' || (word !== null && inRedirection()))
+    const clobber = c === '|' && word !== null && inRedirection() && word.v.endsWith('>')
+    if (redirAmp || clobber) {
+      plain(c)
+      i++
       continue
     }
     if (c === '|' && (next === '|' || next === '&')) {
@@ -158,7 +296,7 @@ export function lex(src: string): Token[] {
       i += 2
       continue
     }
-    if (c === '|' || c === '&' || c === ';' || c === '(' || c === ')') {
+    if (c === '|' || c === '&' || c === ';' || c === '(' || c === ')' || c === '`') {
       op(c)
       i++
       continue
@@ -168,19 +306,17 @@ export function lex(src: string): Token[] {
       i += 2
       continue
     }
-    const w: { v: string; line: number } = word ?? { v: '', line }
-    word = w
     if (c === "'") {
       const j = src.indexOf("'", i + 1)
       const e = j < 0 ? src.length : j
-      w.v += src.slice(i + 1, e)
+      quoted(src.slice(i + 1, e))
       line += countNewlines(src.slice(i, e))
       i = e + 1
       continue
     }
     if (c === '"') {
       const dq = readDoubleQuoted(src, i)
-      w.v += dq.text
+      quoted(dq.text)
       line += dq.nl
       i = dq.end
       continue
@@ -188,22 +324,22 @@ export function lex(src: string): Token[] {
     if (c === '$' && next === "'") {
       const j = src.indexOf("'", i + 2)
       const e = j < 0 ? src.length : j
-      w.v += src.slice(i + 2, e)
+      quoted(src.slice(i + 2, e))
       i = e + 1
       continue
     }
     if (c === '$' && next === '{') {
       const j = braceExpansionEnd(src, i)
-      w.v += src.slice(i, j + 1)
+      quoted(src.slice(i, j + 1))
       i = j + 1
       continue
     }
     if (c === '\\') {
-      w.v += next
+      quoted(next)
       i += 2
       continue
     }
-    w.v += c
+    plain(c)
     i++
   }
   flush()
@@ -281,94 +417,6 @@ const WRAPPERS: Record<string, Wrapper> = {
   },
 }
 
-// grep: early exit if -q/-m/-l (or --quiet, --silent, --max-count,
-// --files-with-matches) is given as an option, parsed by position. Not -s: in
-// GNU grep it is --no-messages, not quiet. Not -L: measured, it never stops
-// early (SMI-7365 owner decision 4).
-const GREP_TAKES_ARG = new Set(['e', 'f', 'm', 'A', 'B', 'C', 'd', 'D'])
-function grepExitsEarly(args: string[]): boolean {
-  for (let k = 0; k < args.length; k++) {
-    const w = args[k] ?? ''
-    if (w === '--') return false
-    if (/^--(quiet|silent|files-with-matches)$/.test(w) || /^--max-count(=|$)/.test(w)) return true
-    if (/^--(regexp|file|context|after-context|before-context)$/.test(w)) {
-      k++
-      continue
-    }
-    if (w.startsWith('--')) continue
-    if (!/^-[^-]/.test(w)) continue // an operand: the pattern or a file
-    for (let p = 1; p < w.length; p++) {
-      const ch = w.charAt(p)
-      if ('qml'.includes(ch)) return true
-      if (GREP_TAKES_ARG.has(ch)) {
-        if (p === w.length - 1) k++
-        break
-      }
-    }
-  }
-  return false
-}
-
-// sed: early exit if its script (-e arguments, or the first operand) has a
-// q/Q command once s/// and y/// commands and # comments are removed.
-function sedExitsEarly(args: string[]): boolean {
-  const scripts: string[] = []
-  for (let k = 0; k < args.length; k++) {
-    const w = args[k] ?? ''
-    if (w === '-e' || w === '--expression') {
-      scripts.push(args[++k] ?? '')
-      continue
-    }
-    if (w.startsWith('--expression=')) {
-      scripts.push(w.slice('--expression='.length))
-      continue
-    }
-    // A short cluster ending in e: the rest of the word is the script, or the next word.
-    const ce = /^-[nrEsuz]*e(.*)$/.exec(w)
-    if (ce) {
-      const rest = ce[1] ?? ''
-      scripts.push(rest !== '' ? rest : (args[++k] ?? ''))
-      continue
-    }
-    if (/^-[nrEsuz]+$/.test(w) || w.startsWith('-i')) continue
-    if (scripts.length === 0) scripts.push(w)
-  }
-  return scripts.some((s) => {
-    const code = s
-      .replace(/s(.)(?:\\.|(?!\1).)*\1(?:\\.|(?!\1).)*\1[gpIiMme0-9w]*/g, ' ')
-      .replace(/y(.)(?:\\.|(?!\1).)*\1(?:\\.|(?!\1).)*\1/g, ' ')
-      .replace(/(^|[;\n])\s*#[^\n]*/g, '$1')
-    return /(^|[;{}\n\s0-9$/])[qQ]\s*[0-9]*\s*($|[;}\n])/.test(code)
-  })
-}
-
-// awk: early exit if the program (the first operand after -F/-v options) uses
-// exit or nextfile outside string literals, regexp literals and # comments.
-// A program read with -f is invisible, so not flagged.
-function awkExitsEarly(args: string[]): boolean {
-  let prog: string | null = null
-  for (let k = 0; k < args.length; k++) {
-    const w = args[k] ?? ''
-    if (w === '-f') return false
-    if (w === '-F' || w === '-v') {
-      k++
-      continue
-    }
-    if (/^-[Fv]./.test(w)) continue
-    prog = w === '--' ? (args[k + 1] ?? null) : w
-    break
-  }
-  if (prog === null) return false
-  const code = prog
-    .replace(/"(?:\\.|[^"\\])*"/g, '""')
-    .replace(
-      /(^|[(,{;!~&|\n]|\b(?:if|while|return)\b)(\s*)\/(?:\\.|\[(?:\\.|[^\]\\])*\]|[^/\\\n])*\//g,
-      '$1$2//'
-    )
-    .replace(/#[^\n]*/g, '')
-  return /\b(exit|nextfile)\b/.test(code)
-}
-
 const basename = (w: string): string => w.replace(/^.*\//, '')
 
 function readerExitsEarly(reader: string, args: string[]): boolean {
@@ -379,13 +427,32 @@ function readerExitsEarly(reader: string, args: string[]): boolean {
   return false
 }
 
+// A redirection word, read from its unquoted prefix: `2>/dev/null`, `>out`,
+// `<in`, `2>&1`, `&>log`, `<<<"$x"`, a heredoc's `<<EOF`. Bash removes it
+// from the command's words wherever it appears. When the word is the operator
+// alone (`> out`), its target is the next word.
+const REDIRECTION = /^(?:\d+|\{[A-Za-z_][A-Za-z0-9_]*\})?(?:<<<|<<-?|<>|<&|>>|>&|>\||&>>|&>|<|>)/
+
+function withoutRedirections(words: Token[]): Token[] {
+  const out: Token[] = []
+  for (let k = 0; k < words.length; k++) {
+    const w = words[k] as Token
+    const m = REDIRECTION.exec(w.lit)
+    if (!m) out.push(w)
+    else if (m[0] === w.v) k++
+  }
+  return out
+}
+
 // The index of the reader word in a simple command's words, skipping
 // wrappers, or -1 when there is none to see.
-function readerIndex(ws: string[]): number {
+function readerIndex(words: Token[]): number {
+  const ws = words.map((w) => w.v)
   let k = 0
   while (k < ws.length) {
-    // A NAME=value assignment prefix (`LC_ALL=C grep -q`) runs the next word.
-    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(ws[k] ?? '')) {
+    // A NAME=value or NAME+=value assignment prefix (`LC_ALL=C grep -q`) runs
+    // the next word. Only an unquoted name counts: `'A=1' head` runs `A=1`.
+    if (/^[A-Za-z_][A-Za-z0-9_]*\+?=/.test(words[k]?.lit ?? '')) {
       k++
       continue
     }
@@ -407,14 +474,15 @@ export function findEarlyExitPipes(src: string): EarlyExitPipe[] {
     if (!tok || tok.t !== 'op' || (tok.v !== '|' && tok.v !== '|&')) continue
     let j = i + 1
     while (toks[j]?.t === 'op' && toks[j]?.v === '\n') j++
-    const words: Token[] = []
-    for (let k = j; toks[k]?.t === 'w'; k++) words.push(toks[k] as Token)
-    const values = words.map((w) => w.v)
-    const r = readerIndex(values)
+    const all: Token[] = []
+    for (let k = j; toks[k]?.t === 'w'; k++) all.push(toks[k] as Token)
+    const words = withoutRedirections(all)
+    const r = readerIndex(words)
     const readerTok = r < 0 ? undefined : words[r]
     if (!readerTok) continue
     const reader = basename(readerTok.v)
-    if (readerExitsEarly(reader, values.slice(r + 1))) out.push({ line: readerTok.line, reader })
+    const args = words.slice(r + 1).map((w) => w.v)
+    if (readerExitsEarly(reader, args)) out.push({ line: readerTok.line, reader })
   }
   return out
 }

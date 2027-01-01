@@ -65,7 +65,7 @@ if [ -n "${SMOKE_PR_BODY:-}" ] && smoke_skip_marker_present "$SMOKE_PR_BODY"; th
   smoke_log "PR body contains [skip-smoke] — exit 2"
   exit 2
 fi
-msg=$(git log -1 --pretty=%B 2>/dev/null) || msg=""
+msg=$(smoke_head_commit_message)
 if smoke_skip_marker_present "$msg"; then
   smoke_log "merge commit contains [skip-smoke] — exit 2"
   exit 2

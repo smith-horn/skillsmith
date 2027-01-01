@@ -161,6 +161,130 @@ const POSITION_AND_FORMS: Case[] = [
   [`x | ( head -n1 )`, 0], // residual: a subshell reader is not inspected
 ]
 
+// Pre-merge gate F1: a heredoc body is data. Before the lexer skipped it, the
+// apostrophe in `it's` opened a '…' run that never closed and hid every
+// later pipe. Must flag the pipe after the body; must not flag one inside it.
+const HEREDOCS: Case[] = [
+  [`cat <<EOF\nit's\nEOF\nx | head -n1`, 1],
+  [`cat <<-EOF\n\tit's\n\tEOF\nx | head`, 1],
+  [`cat <<'EOF'\nit's\nEOF\nx | head`, 1],
+  [`cat <<"EOF"\nit's\nEOF\nx | head`, 1],
+  [`cat <<\\EOF\nit's\nEOF\nx | head`, 1],
+  [`cat << EOF\nit's\nEOF\nx | head`, 1],
+  [`x=$(cat <<EOF\nit's\nEOF\n); y | head`, 1],
+  [`cat <<A <<B\nit's\nA\nx | head\nB\ny | head`, 1], // both bodies skipped
+  [`cat <<EOF | head\nit's\nEOF`, 1], // the pipe is on the heredoc's own line
+  [`cat <<EOF\nx | head\nEOF`, 0], // inside the body
+  [`cat <<EOF\nx | head`, 0], // no terminator: bash reads the rest as body
+  [`cat <<-EOF\n\tx | head\n\tEOF`, 0],
+  [`cat <<EOF\nEOF2\nx | head\nEOF`, 0], // EOF2 is not the terminator
+  [`cat <<EOF\n  EOF\nx | head\nEOF`, 0], // an indented EOF ends only a <<- body
+  [`y=$((1<<2))\nx | head`, 1], // a shift, not a heredoc: the next line is code
+  [`(( n <<= 1 ))\nx | head`, 1],
+  [`cat <<<'it'; x | head`, 1], // a here-string has no body
+]
+
+// Pre-merge gate F3: redirections, += prefixes and backticks.
+const REDIRECTIONS: Case[] = [
+  [`x | 2>/dev/null head`, 1],
+  [`x | >out head`, 1],
+  [`x | > out head`, 1],
+  [`x | <in head`, 1],
+  [`x | 2>&1 head`, 1],
+  [`x | &>log head`, 1],
+  [`x | >|out head`, 1],
+  [`x | 2>/dev/null grep -q y`, 1],
+  [`x | sed 2>/dev/null q`, 1], // the redirection is not sed's script
+  [`x | head>out`, 1],
+  ['y=`x | head`', 1],
+  ['y=`x | head -n1`; z', 1],
+  [`x | FOO+=1 head`, 1],
+  [`x | A+=b LC_ALL=C grep -q y`, 1],
+  [`x | grep '>' file`, 0], // a quoted > is the pattern
+  [`x | '>out' head`, 0], // quoted: bash runs a command named >out
+  [`x | 2>/dev/null cat`, 0],
+  [`x | >out cat`, 0],
+  [`x | 'A=1' head`, 0], // quoted: bash runs a command named A=1
+  ['y=`x | tail -n1`', 0],
+  [`x 2>&1 | tail -n1`, 0],
+  [`x >&2 | cat`, 0],
+]
+
+// Pre-merge gate F3: unique long-option prefixes (GNU getopt_long). Measured
+// in SMI-7365: each must-flag prefix got 141 on GNU grep 3.8; --files-with and
+// --fi are ambiguous (grep exits 2 before reading), --files-witho and --no-m
+// name other options.
+const GREP_PREFIXES: Case[] = [
+  [`x | grep --qui foo`, 1],
+  [`x | grep --quie foo`, 1],
+  [`x | grep --sil foo`, 1],
+  [`x | grep --max=1 foo`, 1],
+  [`x | grep --max-c=1 foo`, 1],
+  [`x | grep --ma 1 foo`, 1],
+  [`x | grep --m 1 foo`, 1],
+  [`x | grep --files-with-m foo`, 1],
+  [`x | grep --col=never -q foo`, 1], // color/colour: one option
+  [`x | grep --context 3 -q foo`, 1],
+  [`x | grep --files-with foo`, 0],
+  [`x | grep --fi foo`, 0],
+  [`x | grep --files-witho foo`, 0],
+  [`x | grep --no-m foo`, 0],
+  [`x | grep --regexp -q foo`, 0], // -q is --regexp's argument
+  [`x | grep --reg -q foo`, 0],
+]
+
+// Pre-merge gate F3: sed addresses and options. Measured in SMI-7365 on GNU
+// sed 4.9 (141); --s is ambiguous (sandbox/separate/silent) and exits 1.
+const SED_FORMS: Case[] = [
+  [`x | sed '1!q'`, 1],
+  [`x | sed '$!q'`, 1],
+  [`x | sed '/foo/!q'`, 1],
+  [`x | sed '/foo/Iq'`, 1],
+  [`x | sed '/foo/Mq'`, 1],
+  [`x | sed '/foo/I q'`, 1],
+  [`x | sed --quiet q`, 1],
+  [`x | sed --silent q`, 1],
+  [`x | sed --exp=q`, 1],
+  [`x | sed -E q`, 1],
+  [`x | sed -r q`, 1],
+  [`x | sed --regexp-extended q`, 1],
+  [`x | sed -s q`, 1],
+  [`x | sed -u q`, 1],
+  [`x | sed -z q`, 1],
+  [`x | sed -l 5 q`, 1],
+  [`x | sed -l5 q`, 1],
+  [`x | sed --line-length 5 q`, 1],
+  [`x | sed -nE 1q`, 1],
+  [`x | sed -f prog.sed -e q`, 1],
+  [`x | sed -l 5 's/q/x/'`, 0],
+  [`x | sed --quiet 's/q/x/'`, 0],
+  [`x | sed -E 's/(q)/x/'`, 0],
+  [`x | sed -n '/Iq/p'`, 0],
+  [`x | sed '1!d'`, 0],
+  [`x | sed '/a!q/d'`, 0],
+  [`x | sed 's/x/y/I'`, 0],
+  [`x | sed --s q`, 0],
+  [`x | sed -f prog.sed q`, 0], // q is an input file
+]
+
+// Pre-merge gate F3: awk options. Measured in SMI-7365: mawk -W posix and
+// macOS awk -Wposix got 141; gawk was not installed (its -e/--source rule
+// follows the gawk manual).
+const AWK_FORMS: Case[] = [
+  [`x | awk -W posix '{exit}'`, 1],
+  [`x | awk -Wposix '{exit}'`, 1],
+  [`x | gawk -e '{exit}'`, 1],
+  [`x | gawk --source='{exit}'`, 1],
+  [`x | gawk --posix '{exit}'`, 1],
+  [`x | awk -v a=1 '{exit}'`, 1],
+  [`x | awk -W posix '{print}'`, 0],
+  [`x | gawk -f x.awk`, 0],
+  [`x | gawk -e '{print}' -e '{exit}'`, 1], // every -e is program text
+  [`x | gawk -e '{print}' exit.awk`, 0], // with -e, the operand is an input file
+  [`x | gawk -e '{print}' '{exit}'`, 0],
+  [`x | awk -f prog.awk exit.log`, 0], // with -f, likewise
+]
+
 const GROUPS: [string, Case[]][] = [
   ['SMI-7363 shapes', SMI_7363_SHAPES],
   ['separate-word wrapper options', SEPARATE_WORD_OPTIONS],
@@ -170,15 +294,21 @@ const GROUPS: [string, Case[]][] = [
   ['plan-review round 1', REVIEW_ROUND_1],
   ['plan-review round 2', REVIEW_ROUND_2],
   ['option position and program forms', POSITION_AND_FORMS],
+  ['heredocs (gate F1)', HEREDOCS],
+  ['redirections, += and backticks (gate F3)', REDIRECTIONS],
+  ['grep long-option prefixes (gate F3)', GREP_PREFIXES],
+  ['sed addresses and options (gate F3)', SED_FORMS],
+  ['awk options (gate F3)', AWK_FORMS],
 ]
 
 describe('findEarlyExitPipes case table (SMI-7365)', () => {
   it('carries every case of the reviewed prototype table', () => {
     // 63 original cases plus 40 added across the two review rounds, plus 3 pinning
     // the -s / --silent decision (SMI-7365, owner decision 2027-01-01), plus 2
-    // for assignment prefixes.
+    // for assignment prefixes, plus 96 from the pre-merge gate (F1 heredocs 17,
+    // F3 redirections 22, grep prefixes 16, sed 29, awk 12).
     const total = GROUPS.reduce((n, [, cs]) => n + cs.length, 0)
-    expect(total).toBe(108)
+    expect(total).toBe(204)
     // Both verdicts are present, so a scanner that always answers one way fails.
     const all = GROUPS.flatMap(([, cs]) => cs)
     expect(all.some(([, want]) => want === 0)).toBe(true)
@@ -210,6 +340,15 @@ describe('findEarlyExitPipes reports the reader and its line', () => {
     ])
     expect(findEarlyExitPipes(`a=1\nb="two\nlines"\nx | awk '{exit}'`)).toEqual([
       { line: 4, reader: 'awk' },
+    ])
+  })
+
+  it('counts heredoc body lines (gate F1)', () => {
+    expect(findEarlyExitPipes(`cat <<EOF\nit's\nb\nEOF\nx | head`)).toEqual([
+      { line: 5, reader: 'head' },
+    ])
+    expect(findEarlyExitPipes(`cat <<A <<-B\na\nA\n\tb\n\tB\nx |\n sed q`)).toEqual([
+      { line: 7, reader: 'sed' },
     ])
   })
 

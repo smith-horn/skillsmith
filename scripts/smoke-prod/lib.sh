@@ -123,6 +123,13 @@ smoke_skip_marker_present() {
   grep -q '\[skip-smoke\]' <<<"$1"
 }
 
+# smoke_head_commit_message
+# Prints HEAD's full commit message (subject and body: the marker may be in
+# either). Prints nothing, and returns 0, outside a git repository.
+smoke_head_commit_message() {
+  git log -1 --pretty=%B 2>/dev/null || true
+}
+
 # ---- assertions ----------------------------------------------------------
 
 assert_eq() {

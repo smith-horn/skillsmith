@@ -55,15 +55,18 @@
  *     early-exit-pipe-scanner.test.ts) and also bans pipes into `grep -q/-m/-l`,
  *     `sed …q` and `awk …exit`; the 12 sites it found use here-strings. The
  *     `[skip-smoke]` decision moved into lib.sh's smoke_skip_marker_present,
- *     tested here with a fake reader that exits before reading.
+ *     tested here with a fake reader that exits before reading, and the
+ *     commit-message capture into smoke_head_commit_message, tested in
+ *     throwaway git repositories.
  */
 import { describe, it, expect } from 'vitest'
 import { execFileSync, spawnSync } from 'node:child_process'
-import { readFileSync, readdirSync, writeFileSync, rmSync } from 'node:fs'
+import { mkdirSync, readFileSync, readdirSync, writeFileSync, rmSync } from 'node:fs'
 import { dirname, resolve, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { tmpdir } from 'node:os'
 import { findEarlyExitPipes } from './_lib/early-exit-pipe-scanner.js'
+import { makeFixtureEnv, makeFixtureTempDir } from './_lib/git-fixture-env.js'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const SMOKE_PROD_DIR = resolve(__dirname, '..', 'smoke-prod')
@@ -282,6 +285,16 @@ describe('smoke-prod/lib.sh — smoke_trunc_bytes (SMI-7363)', () => {
   })
 })
 
+// A known pipe appended as the file's last line must come back as the only
+// hit, on that line. A lexer desync that lasts to the end of the file (an
+// apostrophe in an unrecognised heredoc opening a '...' run that never
+// closes) swallows it, so the file's own zero count is not trusted blindly.
+const END_PROBE = 'zz | head -n1'
+function endProbe(src: string): { hits: ReturnType<typeof findEarlyExitPipes>; line: number } {
+  const probed = `${src}${src.endsWith('\n') ? '' : '\n'}${END_PROBE}\n`
+  return { hits: findEarlyExitPipes(probed), line: probed.split('\n').length - 1 }
+}
+
 describe('smoke-prod scripts never pipe into an early-exit reader (SMI-7363, SMI-7365)', () => {
   // The scanner is a small shell lexer plus per-reader argv rules; its case
   // table is early-exit-pipe-scanner.test.ts. It is a text scanner, not a
@@ -297,18 +310,54 @@ describe('smoke-prod scripts never pipe into an early-exit reader (SMI-7363, SMI
     ]
     // Presence controls: the scanned set is the whole smoke tree, not an
     // empty or wrong directory, and the scanner flags a known shape in this run.
+    // The floor is the count of smoke files today (smoke-prod.sh plus 13 in
+    // scripts/smoke-prod/): lower it when a smoke file is removed, raise it
+    // when one is added. Every script surfaces.json runs must be scanned too.
     expect(files.length).toBeGreaterThanOrEqual(14)
     expect(files).toContain(SMOKE_PROD_SH)
     expect(files).toContain(LIB_SH)
-    expect(files).toContain(join(SMOKE_PROD_DIR, 'website.sh'))
+    const manifest = JSON.parse(readFileSync(join(SMOKE_PROD_DIR, 'surfaces.json'), 'utf-8')) as {
+      surfaces: { script: string }[]
+    }
+    const surfaceScripts = [...new Set(manifest.surfaces.map((s) => s.script))]
+    expect(surfaceScripts.length).toBeGreaterThan(0)
+    for (const s of surfaceScripts) expect(files).toContain(resolve(__dirname, '..', '..', s))
     expect(findEarlyExitPipes(`x=$(printf '%s' "$b" | grep -q y)`)).toHaveLength(1)
     const offenders = files.flatMap((f) => {
-      const lines = readFileSync(f, 'utf-8').split('\n')
-      return findEarlyExitPipes(lines.join('\n')).map(
-        (h) => `${f}:${h.line}: ${h.reader}: ${(lines[h.line - 1] ?? '').trim()}`
-      )
+      const src = readFileSync(f, 'utf-8')
+      const lines = src.split('\n')
+      const own = findEarlyExitPipes(src)
+      const out = own.map((h) => `${f}:${h.line}: ${h.reader}: ${(lines[h.line - 1] ?? '').trim()}`)
+      // Per-file control (gate F1): the appended pipe is the one extra hit.
+      const probe = endProbe(src)
+      const want = [...own, { line: probe.line, reader: 'head' }]
+      if (JSON.stringify(probe.hits) !== JSON.stringify(want)) {
+        out.push(
+          `${f}: end probe expected ${JSON.stringify(want)}, got ${JSON.stringify(probe.hits)}`
+        )
+      }
+      return out
     })
     expect(offenders.join('\n')).toBe('')
+  })
+
+  it('the end probe catches a lexer desync that lasts to the end of a file', () => {
+    // Known positive: a heredoc whose digit-led delimiter the lexer does not
+    // recognise (a residual), so the apostrophe in its body opens a '...' run
+    // that never closes. The pipe after it is hidden, and so is the probe.
+    const desync = `cat <<1\nit's\n1\nx | head -n1\n`
+    expect(findEarlyExitPipes(desync)).toEqual([])
+    expect(endProbe(desync).hits).toEqual([])
+    // Known negative: the recognised heredoc form keeps both visible.
+    const clean = `cat <<EOF\nit's\nEOF\nx | head -n1\n`
+    expect(findEarlyExitPipes(clean)).toEqual([{ line: 4, reader: 'head' }])
+    expect(endProbe(clean)).toEqual({
+      hits: [
+        { line: 4, reader: 'head' },
+        { line: 5, reader: 'head' },
+      ],
+      line: 5,
+    })
   })
 })
 
@@ -381,6 +430,80 @@ describe('smoke-prod/lib.sh — smoke_skip_marker_present (SMI-7365)', () => {
     expect(src.match(/smoke_skip_marker_present "\$SMOKE_PR_BODY"/g) ?? []).toHaveLength(1)
     expect(src.match(/smoke_skip_marker_present "\$msg"/g) ?? []).toHaveLength(1)
     expect(src).not.toMatch(/skip-smoke\\\]'/)
+    // The commit-message check reads the helper's output, on the line before
+    // it (smoke_head_commit_message's behaviour is tested below; running
+    // smoke-prod.sh itself would reach prod).
+    expect(src).toContain(
+      'msg=$(smoke_head_commit_message)\nif smoke_skip_marker_present "$msg"; then\n'
+    )
+    expect(src.match(/^msg=/gm) ?? []).toHaveLength(1)
+  })
+})
+
+describe('smoke-prod/lib.sh — smoke_head_commit_message (SMI-7365 gate F2)', () => {
+  // Each repository is a fresh temp directory (SMI-4693: makeFixtureTempDir and
+  // makeFixtureEnv, which drop inherited git-discovery and config-injection
+  // variables). GIT_CEILING_DIRECTORIES stops git from finding an enclosing
+  // repository (this checkout) above the temp root.
+  const gitEnv = (ceiling: string): NodeJS.ProcessEnv =>
+    makeFixtureEnv({ LIB_SH, GIT_CEILING_DIRECTORIES: ceiling })
+  // No identity, hooks or signing from the user's global config.
+  const GIT_ISOLATION = [
+    '-c',
+    'user.name=t',
+    '-c',
+    'user.email=t@example.invalid',
+    '-c',
+    'core.hooksPath=/dev/null',
+    '-c',
+    'commit.gpgsign=false',
+  ]
+  // Under set -euo pipefail, as smoke-prod.sh runs: the helper's output, then
+  // the skip decision on it.
+  const decide = `
+    set -euo pipefail
+    . "$LIB_SH"
+    msg=$(smoke_head_commit_message)
+    if smoke_skip_marker_present "$msg"; then printf 'skip'; else printf 'run'; fi
+    printf '|%s' "$msg"
+  `
+  const withRepo = (message: string | null): ReturnType<typeof spawnSync> => {
+    const root = makeFixtureTempDir('smi-7365-head-msg')
+    try {
+      const env = gitEnv(root)
+      const dir = join(root, 'repo')
+      if (message !== null) {
+        const git = (...a: string[]) =>
+          execFileSync('git', [...GIT_ISOLATION, ...a], { cwd: dir, env })
+        execFileSync('git', ['init', '-q', dir], { env })
+        writeFileSync(join(dir, 'f'), 'x')
+        git('add', 'f')
+        git('commit', '-q', '--no-verify', '--no-gpg-sign', '-m', message)
+      } else {
+        mkdirSync(dir)
+      }
+      return spawnSync('bash', ['-c', decide], { cwd: dir, encoding: 'utf-8', env })
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  }
+
+  it('finds the marker in the commit BODY, not only the subject', () => {
+    const r = withRepo('fix: a thing\n\nDocs only.\n[skip-smoke]')
+    expect({ status: r.status, stderr: r.stderr }).toEqual({ status: 0, stderr: '' })
+    expect(r.stdout).toBe('skip|fix: a thing\n\nDocs only.\n[skip-smoke]')
+  })
+
+  it('does not skip when the message has no marker', () => {
+    const r = withRepo('fix: a thing\n\nskip-smoke is not the marker')
+    expect({ status: r.status, stderr: r.stderr }).toEqual({ status: 0, stderr: '' })
+    expect(r.stdout).toBe('run|fix: a thing\n\nskip-smoke is not the marker')
+  })
+
+  it('prints nothing and does not fail outside a git repository', () => {
+    const r = withRepo(null)
+    expect({ status: r.status, stderr: r.stderr }).toEqual({ status: 0, stderr: '' })
+    expect(r.stdout).toBe('run|')
   })
 })
 
