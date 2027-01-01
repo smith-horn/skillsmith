@@ -79,6 +79,8 @@ fi
 # git-diff/repo-scan-shaped, not "scan this string") into a hook-invoked
 # script that must degrade gracefully when tools are missing. A reasonable
 # future hardening if the patterns below prove to under-catch in practice.
+# The pk/rk arms also match pk_org_/rk_org_, which are not credential formats:
+# harmless over-redaction, kept for symmetry with the sk_live/pk_live arms.
 redact() {
   printf '%s' "$1" | sed -E \
     -e 's/[Bb]earer [A-Za-z0-9._-]+/Bearer [REDACTED]/g' \

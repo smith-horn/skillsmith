@@ -43,12 +43,12 @@ describe('verifyReport (the CI fixture verdict)', () => {
   it('fails when a negative case is reported under the org rule', () => {
     const extra = {
       RuleID: ORG,
-      File: '/t/disk-org-identifier.txt',
+      File: '/t/short-body-identifier.txt',
       Secret: 'REDACTED',
       Match: 'REDACTED',
     }
     expect(verifyReport([...goodReport(cases), extra], cases, '', secrets).join('\n')).toContain(
-      'disk-org-identifier: reported under'
+      'short-body-identifier: reported under'
     )
   })
   it('fails when the org rule reports a file outside the case table', () => {
@@ -159,7 +159,13 @@ describe('D3: canary wiring between vercel build and vercel deploy', () => {
     expect(b).toBeLessThan(s)
     expect(s).toBeLessThan(d)
     // Inside a `set -e` block, a failing scan stops before deploy, unless its status is swallowed.
-    expect(lines.slice(0, s).some((l) => /^\s*set -e/.test(l))).toBe(true)
+    let r = s
+    while (r >= 0 && !/^\s*run:\s*[|>]/.test(lines[r])) r -= 1
+    expect(r, 'scan line has no enclosing `run: |` block').toBeGreaterThan(-1)
+    expect(
+      lines.slice(r + 1, s).some((l) => /^\s*set -e/.test(l)),
+      '`set -e` must sit between the enclosing `run:` line and the scan line'
+    ).toBe(true)
     expect(lines[s]).not.toMatch(/\|\||&&|;/)
     expect(text).toContain("- 'scripts/check-website-ssr-key-leak.mjs'")
     expect(text).toContain("- '.github/workflows/website-preview-pr.yml'")

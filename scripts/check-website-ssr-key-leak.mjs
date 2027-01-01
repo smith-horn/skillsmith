@@ -28,7 +28,9 @@
  *   - a forbidden pattern is found (exit 1; file and pattern only, never a value);
  *   - zero files were scanned (exit 1);
  *   - the known marker (a bare `sk_live_`, which the site's own docs show) was
- *     never seen, which means the wrong or an empty directory was read (exit 1).
+ *     never seen, which means the wrong or an empty directory was read (exit 1). The marker
+ *     is satisfied by files copied verbatim from public/ (llms-full.txt, openapi.yaml), so it
+ *     proves public/ reached the static output, not that bundled `_astro/*.js` was scanned.
  * Exit 2: the directory is missing or refused. Exit 0: clean scan.
  */
 import { readdirSync, statSync, readFileSync, existsSync } from 'node:fs'
@@ -53,7 +55,11 @@ const FORBIDDEN_PATTERNS = [
   { label: 'sk_org_ key-shape (organization credential)', re: /sk_org_[A-Za-z0-9_-]{32,}/ },
 ]
 
-/** The marker proving the scan read the real site output (docs show a bare `sk_live_`). */
+/**
+ * The marker proving `public/` was copied into the static output (docs show a bare `sk_live_`).
+ * Files copied verbatim from packages/website/public/ (llms-full.txt, openapi.yaml) satisfy it, so
+ * it does not prove the bundled `_astro/*.js` assets were scanned.
+ */
 const MARKER_RE = /sk_live_/
 
 const MARKER_FAILURE =
@@ -76,7 +82,7 @@ function* walkFiles(dir) {
 function resolveScanDir(arg) {
   if (arg === undefined) return DEFAULT_SCAN_DIR
   const dir = resolve(arg)
-  if (dir !== REQUIRED_SUFFIX && !dir.endsWith(sep + REQUIRED_SUFFIX)) {
+  if (!dir.endsWith(sep + REQUIRED_SUFFIX)) {
     console.error(
       `[check-website-ssr-key-leak] refusing ${relative(REPO_ROOT, dir)}: the directory ` +
         'argument must end in `output/static` (the `vercel build` static output).'

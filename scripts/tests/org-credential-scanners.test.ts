@@ -89,11 +89,13 @@ describe('D7/D9: S6 hook-log redactor (real sed -E)', () => {
   it('redacts every sk_org_/sk_live_ key whole, whatever the length or - and _ placement', () => {
     expect(redact(table[0].text)).toBe('KEY=[REDACTED]')
     for (const c of table.filter((x) => x.org || x.shortOrg || x.live)) {
-      expect({ name: c.name, out: redact(c.text) }).toEqual({ name: c.name, out: 'KEY=[REDACTED]' })
+      // A glued case keeps the letter before the key; the key itself must still go whole.
+      const out = c.glued ? 'KEY=x[REDACTED]' : 'KEY=[REDACTED]'
+      expect({ name: c.name, out: redact(c.text) }).toEqual({ name: c.name, out })
     }
   })
   it('leaves non-keys alone (identifiers, upper-case prefix)', () => {
-    for (const name of ['disk-org-identifier', 'upper-case-prefix']) {
+    for (const name of ['short-body-identifier', 'upper-case-prefix']) {
       const c = table.find((x) => x.name === name)!
       expect({ name, out: redact(c.text) }).toEqual({ name, out: c.text })
     }

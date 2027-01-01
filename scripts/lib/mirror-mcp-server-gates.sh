@@ -113,7 +113,7 @@ run_leak_audit() {
         jq -r '.[] | "  - rule=\(.RuleID) file=\(.File) line=\(.StartLine)"' "$report_path" >&2 \
           || warn "  (could not parse report as JSON — see ${report_path} directly, off-CI)"
       elif [[ -s "$report_path" ]]; then
-        warn "gitleaks wrote a report to ${report_path} (jq unavailable to redact it for CI logs — inspect off-CI, it may contain matched secret text)"
+        warn "gitleaks wrote a report to ${report_path} (jq unavailable to summarise it for CI logs — the report is redacted via --redact, inspect off-CI)"
       fi
       err "gitleaks detected a potential secret in the candidate tree — aborting sync (see rule id/file/line above)"
     fi
