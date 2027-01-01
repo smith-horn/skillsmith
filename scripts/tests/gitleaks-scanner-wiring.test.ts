@@ -30,44 +30,69 @@ const read = (rel: string): string => readFileSync(join(ROOT, rel), 'utf8')
 function previewDeployStep(): {
   run: string
   workingDirectory: string | undefined
+  stepEnvKeys: string[]
   config: Record<string, unknown>
 } {
+  type Step = Record<string, unknown> & { name?: string; run?: string; uses?: string }
   const wf = parseYaml(read('.github/workflows/website-preview-pr.yml')) as {
     defaults?: unknown
     env?: Record<string, unknown>
     jobs: Record<string, { defaults?: unknown; env?: Record<string, unknown>; steps: Step[] }>
   }
-  type Step = Record<string, unknown> & { name?: string; run?: string }
   const job = wf.jobs.preview
-  const step = job.steps.find((x) => x.name === 'Deploy preview (prebuilt)')!
-  const envKeys = [wf.env, job.env, step.env as Record<string, unknown> | undefined].flatMap((e) =>
-    Object.keys(e ?? {})
-  )
+  const at = job.steps.findIndex((x) => x.name === 'Deploy preview (prebuilt)')
+  const step = job.steps[at]
+  const keys = (e: unknown): string[] => Object.keys((e as Record<string, unknown>) ?? {}).sort()
   return {
     run: String(step.run),
     workingDirectory: step['working-directory'] as string | undefined,
-    // Everything that could change the shell, skip the step or swallow its failure. All must be
-    // absent so GitHub runs the block as `bash -e {0}`, which is what runPreviewDeployStep replays.
+    stepEnvKeys: keys(step.env),
+    // Everything that could change the shell, its environment or its commands before the scan, skip
+    // the step or swallow its failure. It is pinned exactly, so any change here fails and whoever
+    // makes it re-checks that a failing scan still stops the deploy. Earlier steps are pinned too,
+    // because they can write $GITHUB_ENV / $GITHUB_PATH (the lockfile helper legitimately appends
+    // its shim dir to $GITHUB_PATH).
     config: {
       workflowDefaults: wf.defaults,
       jobDefaults: job.defaults,
+      workflowEnvKeys: keys(wf.env),
+      jobEnvKeys: keys(job.env),
+      stepEnvKeys: keys(step.env),
       shell: step.shell,
       continueOnError: step['continue-on-error'],
       if: step.if,
-      bashEnv: envKeys.includes('BASH_ENV'),
       expressionInRun: String(step.run).includes('${{'),
+      earlierSteps: job.steps
+        .slice(0, at)
+        .map((x) =>
+          x.uses ? `uses ${String(x.uses).split('@')[0]}` : `run ${String(x.run).trim()}`
+        ),
     },
   }
+}
+
+/** GitHub's default variables for a pull_request job on a Linux runner (subset bash could read). */
+const GITHUB_DEFAULT_ENV = {
+  CI: 'true',
+  GITHUB_ACTIONS: 'true',
+  GITHUB_EVENT_NAME: 'pull_request',
+  GITHUB_REF: 'refs/pull/1/merge',
+  RUNNER_OS: 'Linux',
 }
 
 /**
  * Runs the deploy step's real `run` block the way GitHub runs a step with no `shell:` (`bash -e
  * {0}`), in a temp workspace where the Vercel CLI, the lockfile helper and the key-leak scan are
- * stubs. The scan stub exits `scanExit`; the `vercel deploy` stub drops a marker file. This tests
- * the property itself (a failing scan stops the deploy), so bash, not a text pattern, decides.
+ * stubs. The scan stub exits `scanExit`. The `vercel` stub logs each call's first argument and
+ * fails closed: any call whose first argument is not `pull` or `build` counts as a deploy. The
+ * step's own env keys are set, plus GitHub's default variables when `githubEnv` is true. This
+ * tests the property itself (a failing scan stops the deploy), so bash, not a text pattern, decides.
  */
-function runPreviewDeployStep(scanExit: 0 | 1): { status: number | null; deployed: boolean } {
-  const { run, workingDirectory } = previewDeployStep()
+function runPreviewDeployStep(
+  scanExit: 0 | 1,
+  githubEnv: boolean
+): { status: number | null; deployed: boolean; calls: string[] } {
+  const { run, workingDirectory, stepEnvKeys } = previewDeployStep()
   const tmp = mkdtempSync(join(tmpdir(), 'preview-deploy-step-'))
   try {
     const ws = join(tmp, 'ws')
@@ -82,7 +107,16 @@ function runPreviewDeployStep(scanExit: 0 | 1): { status: number | null; deploye
     mkdirSync(join(ws, workingDirectory ?? '.'), { recursive: true })
     stub(
       'node_modules/.bin/vercel',
-      '#!/bin/sh\nif [ "$1" = deploy ]; then : > "$RUNNER_TEMP/deployed"; echo https://preview.invalid; fi\nexit 0\n'
+      [
+        '#!/bin/sh',
+        'printf "%s\\n" "${1:-}" >> "$RUNNER_TEMP/calls"',
+        'case "${1:-}" in',
+        '  pull|build) ;;',
+        '  *) : > "$RUNNER_TEMP/deployed"; echo https://preview.invalid ;;',
+        'esac',
+        'exit 0',
+        '',
+      ].join('\n')
     )
     stub('scripts/ci/use-lockfile-vercel.sh', 'exit 0\n')
     stub('scripts/check-website-ssr-key-leak.mjs', `process.exit(${scanExit})\n`)
@@ -92,15 +126,18 @@ function runPreviewDeployStep(scanExit: 0 | 1): { status: number | null; deploye
       cwd: join(ws, workingDirectory ?? '.'),
       encoding: 'utf8',
       env: {
+        ...Object.fromEntries(stepEnvKeys.map((k) => [k, 'stub'])),
+        ...(githubEnv ? GITHUB_DEFAULT_ENV : {}),
         PATH: `${dirname(process.execPath)}:/usr/bin:/bin`,
         HOME: tmp,
         GITHUB_WORKSPACE: ws,
         RUNNER_TEMP: runnerTemp,
         GITHUB_OUTPUT: join(tmp, 'github-output'),
-        VERCEL_TOKEN: 'stub',
       },
     })
-    return { status: r.status, deployed: existsSync(join(runnerTemp, 'deployed')) }
+    const callsFile = join(runnerTemp, 'calls')
+    const calls = existsSync(callsFile) ? readFileSync(callsFile, 'utf8').trim().split('\n') : []
+    return { status: r.status, deployed: existsSync(join(runnerTemp, 'deployed')), calls }
   } finally {
     rmSync(tmp, { recursive: true, force: true })
   }
@@ -270,16 +307,36 @@ describe('D3: canary wiring between vercel build and vercel deploy', () => {
     expect(previewDeployStep().config).toEqual({
       workflowDefaults: undefined,
       jobDefaults: undefined,
+      workflowEnvKeys: ['NODE_VERSION'],
+      jobEnvKeys: [],
+      stepEnvKeys: ['VERCEL_CLI_DIGEST', 'VERCEL_ORG_ID', 'VERCEL_PROJECT_ID', 'VERCEL_TOKEN'],
       shell: undefined,
       continueOnError: undefined,
       if: undefined,
-      bashEnv: false,
       expressionInRun: false,
+      earlierSteps: [
+        'uses actions/checkout',
+        'uses actions/setup-node',
+        'uses actions/cache',
+        'uses actions/cache',
+        'run npm ci --ignore-scripts',
+        'run bash scripts/ci/use-lockfile-vercel.sh',
+      ],
     })
-    expect(runPreviewDeployStep(0)).toEqual({ status: 0, deployed: true })
-    const failed = runPreviewDeployStep(1)
-    expect(failed.deployed).toBe(false)
-    expect(failed.status).not.toBe(0)
+    expect(runPreviewDeployStep(0, true)).toEqual({
+      status: 0,
+      deployed: true,
+      calls: ['pull', 'build', 'deploy'],
+    })
+    for (const githubEnv of [true, false]) {
+      const failed = runPreviewDeployStep(1, githubEnv)
+      expect({ githubEnv, deployed: failed.deployed, calls: failed.calls }).toEqual({
+        githubEnv,
+        deployed: false,
+        calls: ['pull', 'build'],
+      })
+      expect(failed.status).not.toBe(0)
+    }
     expect(lines[s]).not.toMatch(/\|\||&&|;/)
     expect(text).toContain("- 'scripts/check-website-ssr-key-leak.mjs'")
     expect(text).toContain("- '.github/workflows/website-preview-pr.yml'")
