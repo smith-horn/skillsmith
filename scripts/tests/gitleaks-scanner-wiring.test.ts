@@ -41,7 +41,14 @@ function previewDeployStep(): {
   }
   const job = wf.jobs.preview
   const at = job.steps.findIndex((x) => x.name === 'Deploy preview (prebuilt)')
+  if (at < 0) {
+    throw new Error(
+      "website-preview-pr.yml has no step named 'Deploy preview (prebuilt)'; " +
+        'if it was renamed, update this test and re-check the deploy guarantee'
+    )
+  }
   const step = job.steps[at]
+  const wfText = read('.github/workflows/website-preview-pr.yml')
   const keys = (e: unknown): string[] => Object.keys((e as Record<string, unknown>) ?? {}).sort()
   return {
     run: String(step.run),
@@ -62,6 +69,9 @@ function previewDeployStep(): {
       continueOnError: step['continue-on-error'],
       if: step.if,
       expressionInRun: String(step.run).includes('${{'),
+      // The PR-comment step reads the preview URL through this step's id; a rename of one
+      // without the other would silently drop the URL.
+      urlOutputConsumed: wfText.includes(`steps.${String(step.id)}.outputs.url`),
       earlierSteps: job.steps
         .slice(0, at)
         .map((x) =>
@@ -314,6 +324,7 @@ describe('D3: canary wiring between vercel build and vercel deploy', () => {
       continueOnError: undefined,
       if: undefined,
       expressionInRun: false,
+      urlOutputConsumed: true,
       earlierSteps: [
         'uses actions/checkout',
         'uses actions/setup-node',
