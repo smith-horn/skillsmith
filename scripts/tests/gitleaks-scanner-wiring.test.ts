@@ -6,52 +6,105 @@
  */
 import { describe, it, expect } from 'vitest'
 import { spawnSync } from 'node:child_process'
-import { readFileSync } from 'node:fs'
-import { join } from 'node:path'
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs'
+import { tmpdir } from 'node:os'
+import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { buildCaseTable, caseSecret } from '../ci/org-credential-case-table.mjs'
 import { verifyReport } from '../ci/verify-gitleaks-fixtures.mjs'
+import { parse as parseYaml } from 'yaml'
 
 const ROOT = fileURLToPath(new URL('../..', import.meta.url))
 
-/**
- * Fail-closed shape check for the scan's own step. It does not emulate bash; it pins a layout simple
- * enough to verify by eye, and rejects every other layout, even a correct one (change the workflow
- * and this check together). Returns 'ok' or the reason it refused:
- * - the scan sits in a literal `run: |` block of its own step (a folded `run: >` joins its lines
- *   into one command; a `- ` list item is a step boundary), and that step has no `shell:` override;
- * - the block's first command is `set -e…` (optionally `pipefail`);
- * - no later line before the scan is a standalone `set`, contains `<<`, leaves a bracket
- *   unbalanced, starts with a control keyword, or continues onto the next line;
- * - the scan is a plain `node …` command with no `| & ; ! ( ) { } < >` or backtick.
- */
-function scanStepShape(lines: string[], s: number): string {
-  let r = s - 1
-  while (r >= 0 && !/^\s*run:\s*\|[-+]?\s*$/.test(lines[r]) && !/^\s*-\s/.test(lines[r])) r -= 1
-  if (r < 0 || !/^\s*run:\s*\|/.test(lines[r])) return 'no literal run block'
-  let step = r - 1
-  while (step >= 0 && !/^\s*-\s/.test(lines[step])) step -= 1
-  if (lines.slice(Math.max(step, 0), r).some((l) => /^\s*shell:/.test(l))) return 'shell override'
-  const body = lines
-    .slice(r + 1, s)
-    .map((l) => l.trim())
-    .filter((l) => l !== '' && !l.startsWith('#'))
-  if (body.length === 0 || !/^set\s+-[A-Za-z]*e[A-Za-z]*(\s+pipefail)?$/.test(body[0]))
-    return 'first command is not set -e'
-  const count = (l: string, ch: string): number => l.split(ch).length - 1
-  for (const l of body.slice(1)) {
-    if (/^set\b/.test(l)) return `standalone set: ${l}`
-    if (l.includes('<<')) return `heredoc/here-string/shift: ${l}`
-    if (count(l, '(') !== count(l, ')') || count(l, '{') !== count(l, '}'))
-      return `unbalanced bracket: ${l}`
-    if (/^(if|then|else|elif|fi|while|until|for|do|done|case|esac|function)\b/.test(l))
-      return `control keyword: ${l}`
-    if (l.endsWith('\\')) return `line continuation: ${l}`
-  }
-  if (!/^node\s+[^|&;!(){}<>`]+$/.test(lines[s].trim())) return 'scan is not a plain command'
-  return 'ok'
-}
 const read = (rel: string): string => readFileSync(join(ROOT, rel), 'utf8')
+
+/** The preview workflow's deploy step and the settings that decide how GitHub runs its `run`. */
+function previewDeployStep(): {
+  run: string
+  workingDirectory: string | undefined
+  config: Record<string, unknown>
+} {
+  const wf = parseYaml(read('.github/workflows/website-preview-pr.yml')) as {
+    defaults?: unknown
+    env?: Record<string, unknown>
+    jobs: Record<string, { defaults?: unknown; env?: Record<string, unknown>; steps: Step[] }>
+  }
+  type Step = Record<string, unknown> & { name?: string; run?: string }
+  const job = wf.jobs.preview
+  const step = job.steps.find((x) => x.name === 'Deploy preview (prebuilt)')!
+  const envKeys = [wf.env, job.env, step.env as Record<string, unknown> | undefined].flatMap((e) =>
+    Object.keys(e ?? {})
+  )
+  return {
+    run: String(step.run),
+    workingDirectory: step['working-directory'] as string | undefined,
+    // Everything that could change the shell, skip the step or swallow its failure. All must be
+    // absent so GitHub runs the block as `bash -e {0}`, which is what runPreviewDeployStep replays.
+    config: {
+      workflowDefaults: wf.defaults,
+      jobDefaults: job.defaults,
+      shell: step.shell,
+      continueOnError: step['continue-on-error'],
+      if: step.if,
+      bashEnv: envKeys.includes('BASH_ENV'),
+      expressionInRun: String(step.run).includes('${{'),
+    },
+  }
+}
+
+/**
+ * Runs the deploy step's real `run` block the way GitHub runs a step with no `shell:` (`bash -e
+ * {0}`), in a temp workspace where the Vercel CLI, the lockfile helper and the key-leak scan are
+ * stubs. The scan stub exits `scanExit`; the `vercel deploy` stub drops a marker file. This tests
+ * the property itself (a failing scan stops the deploy), so bash, not a text pattern, decides.
+ */
+function runPreviewDeployStep(scanExit: 0 | 1): { status: number | null; deployed: boolean } {
+  const { run, workingDirectory } = previewDeployStep()
+  const tmp = mkdtempSync(join(tmpdir(), 'preview-deploy-step-'))
+  try {
+    const ws = join(tmp, 'ws')
+    const runnerTemp = join(tmp, 'runner')
+    const stub = (rel: string, body: string): void => {
+      const p = join(ws, rel)
+      mkdirSync(dirname(p), { recursive: true })
+      writeFileSync(p, body)
+      chmodSync(p, 0o755)
+    }
+    mkdirSync(runnerTemp, { recursive: true })
+    mkdirSync(join(ws, workingDirectory ?? '.'), { recursive: true })
+    stub(
+      'node_modules/.bin/vercel',
+      '#!/bin/sh\nif [ "$1" = deploy ]; then : > "$RUNNER_TEMP/deployed"; echo https://preview.invalid; fi\nexit 0\n'
+    )
+    stub('scripts/ci/use-lockfile-vercel.sh', 'exit 0\n')
+    stub('scripts/check-website-ssr-key-leak.mjs', `process.exit(${scanExit})\n`)
+    const script = join(tmp, 'step.sh')
+    writeFileSync(script, run)
+    const r = spawnSync('bash', ['-e', script], {
+      cwd: join(ws, workingDirectory ?? '.'),
+      encoding: 'utf8',
+      env: {
+        PATH: `${dirname(process.execPath)}:/usr/bin:/bin`,
+        HOME: tmp,
+        GITHUB_WORKSPACE: ws,
+        RUNNER_TEMP: runnerTemp,
+        GITHUB_OUTPUT: join(tmp, 'github-output'),
+        VERCEL_TOKEN: 'stub',
+      },
+    })
+    return { status: r.status, deployed: existsSync(join(runnerTemp, 'deployed')) }
+  } finally {
+    rmSync(tmp, { recursive: true, force: true })
+  }
+}
 const ORG = 'skillsmith-org-credential'
 
 function goodReport(cases: ReturnType<typeof buildCaseTable>) {
@@ -106,6 +159,12 @@ describe('verifyReport (the CI fixture verdict)', () => {
       verifyReport(goodReport(cases), cases, `leak ${secrets[0]}`, secrets).join('\n')
     ).toContain('--redact')
   })
+  it('caseSecret is exactly the key: KEY= stripped, and the glued letter too (hand-built)', () => {
+    for (const c of cases.filter((x) => x.org || x.live)) {
+      const key = c.text.slice(c.glued ? 'KEY=x'.length : 'KEY='.length)
+      expect({ name: c.name, secret: caseSecret(c) }).toEqual({ name: c.name, secret: key })
+    }
+  })
   it('catches a leak of a glued key in the form gitleaks captures (without the leading letter)', () => {
     const glued = cases.find((c) => c.name === 'letter-glued-key')!
     const bare = glued.text.slice('KEY=x'.length)
@@ -126,7 +185,7 @@ describe('real gitleaks over the case table', () => {
     })
     expect({ status: r.status, out: r.stdout + r.stderr }).toEqual({
       status: 0,
-      out: expect.stringContaining('OK: 12 cases'),
+      out: expect.stringContaining(`OK: ${buildCaseTable().length} cases`),
     })
   })
 })
@@ -206,8 +265,21 @@ describe('D3: canary wiring between vercel build and vercel deploy', () => {
     expect(b).toBeGreaterThan(-1)
     expect(b).toBeLessThan(s)
     expect(s).toBeLessThan(d)
-    // Inside a `set -e` block, a failing scan stops before deploy, unless its status is swallowed.
-    expect(scanStepShape(lines, s)).toBe('ok')
+    // The property itself, replayed in real bash: a passing scan reaches the deploy (positive
+    // control) and a failing scan stops before it.
+    expect(previewDeployStep().config).toEqual({
+      workflowDefaults: undefined,
+      jobDefaults: undefined,
+      shell: undefined,
+      continueOnError: undefined,
+      if: undefined,
+      bashEnv: false,
+      expressionInRun: false,
+    })
+    expect(runPreviewDeployStep(0)).toEqual({ status: 0, deployed: true })
+    const failed = runPreviewDeployStep(1)
+    expect(failed.deployed).toBe(false)
+    expect(failed.status).not.toBe(0)
     expect(lines[s]).not.toMatch(/\|\||&&|;/)
     expect(text).toContain("- 'scripts/check-website-ssr-key-leak.mjs'")
     expect(text).toContain("- '.github/workflows/website-preview-pr.yml'")
