@@ -80,11 +80,17 @@ export const LOCKF_CANTCREAT = 73
 /** Extra time a tool gets beyond its own wait before it is killed as hung. */
 export const TOOL_GRACE_MS = 2000
 
+/**
+ * The tool's own wait never runs past the caller's budget: flock takes
+ * milliseconds, and lockf takes whole seconds rounded DOWN (so under 1 s it
+ * does not wait at all). Rounding up could keep lockf waiting past the
+ * deadline, which a caller racing an outer SIGTERM cannot afford.
+ */
 export function toolArgs(tool: KernelLockTool, waitMs: number): string[] {
   if (tool === 'flock') {
-    return waitMs < 1 ? ['-n', '3'] : ['-w', (waitMs / 1000).toFixed(3), '3']
+    return waitMs < 1 ? ['-n', '3'] : ['-w', (Math.floor(waitMs) / 1000).toFixed(3), '3']
   }
-  return ['-s', '-t', String(Math.ceil(Math.max(0, waitMs) / 1000)), '3']
+  return ['-s', '-t', String(Math.floor(Math.max(0, waitMs) / 1000)), '3']
 }
 
 export type ToolOutcome =
@@ -103,7 +109,8 @@ export function errCode(err: unknown): string {
 /**
  * SIGKILL a timed-out tool's whole process group. Tools run `detached`, so
  * each is its own group leader and every descendant it forked shares the
- * group, even after it is reparented. Only called for a child that timed out.
+ * group, even after it is reparented. Called for a child that timed out, and
+ * at exit for an async tool still running (see liveAsyncTools).
  * In the sync path spawnSync has already SIGKILLed and reaped the leader, so
  * this reaches the descendants it left behind. POSIX does not reuse a PID
  * while a process group with that ID still has members, so if any remain
@@ -117,6 +124,27 @@ export function killGroup(pid: number | undefined): void {
   } catch {
     // ESRCH: the group is already gone.
   }
+}
+
+/**
+ * Async tools still running. They are detached (their own process group), so
+ * a signal sent to this process's group never reaches them. When this process
+ * exits, it kills each one's group itself, so a timed-out or still-waiting
+ * tool (and anything it forked) does not outlive it. Node emits 'exit' only
+ * for an exit it performs (process.exit, an empty event loop, a handled
+ * signal that exits), never for SIGKILL or an unhandled SIGTERM. A tool
+ * leaves the set when it exits, so a reused PID is never signalled.
+ */
+const liveAsyncTools = new Set<number>()
+let exitHookInstalled = false
+function trackAsyncTool(pid: number | undefined): void {
+  if (!pid || pid <= 0) return
+  liveAsyncTools.add(pid)
+  if (exitHookInstalled) return
+  exitHookInstalled = true
+  process.on('exit', () => {
+    for (const p of liveAsyncTools) killGroup(p)
+  })
 }
 
 const STDIO = (fd: number): ['ignore', 'ignore', 'ignore', number] => [
@@ -180,13 +208,17 @@ export function runToolAsync(
       done({ kind: 'spawn-error', detail: `${tool}: spawn threw ${errCode(err)}` })
       return
     }
+    const pid = child.pid
+    trackAsyncTool(pid)
     child.on('error', (err) => {
+      if (pid) liveAsyncTools.delete(pid)
       const code = errCode(err)
       done(
         code === 'ENOENT' ? { kind: 'absent' } : { kind: 'spawn-error', detail: `${tool}: ${code}` }
       )
     })
     child.on('exit', (code, signal) => {
+      if (pid) liveAsyncTools.delete(pid)
       if (signal) done({ kind: 'signal', signal })
       else done({ kind: 'exit', status: code ?? -1 })
     })

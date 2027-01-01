@@ -17,8 +17,9 @@
  * (2 s each, 5 s for the whole probe); a timed-out call is SIGKILLed with its
  * whole process group; the temp dir is removed on every path; and only a
  * conclusive result (accepted, or rejected/absent for every candidate) is
- * cached. An inconclusive probe degrades this call to "no tool" and the next
- * call probes again.
+ * cached. An inconclusive probe fails this acquire as an `error` carrying
+ * the probe's detail (not `no-tool`: it proves nothing about the tool), and
+ * the next call probes again.
  */
 
 import { mkdtempSync, rmSync } from 'node:fs'

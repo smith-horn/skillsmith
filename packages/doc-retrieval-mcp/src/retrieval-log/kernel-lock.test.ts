@@ -15,6 +15,8 @@
  *   N11 injected failures close the exact fd (real fstatSync -> EBADF)
  *   N12 unlink+recreate while waiting    N13 an always-0 tool is rejected
  *   N14 kernelLockStillHeld              N15 probe hardening (H17, H17b, H18, H19)
+ *   N18 other tool exit statuses          N19 the wait never outruns the deadline
+ *   N20 async tools die with this process
  */
 
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process'
@@ -49,6 +51,7 @@ import {
   type KernelLockDeps,
   type KernelLockResult,
 } from './kernel-lock.js'
+import { busyStatus, toolArgs } from './kernel-lock.run.js'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const HOLDER = join(HERE, '..', '_lib', 'kernel-lock-holder.ts')
@@ -238,7 +241,8 @@ describe.each(variants)('core$name', ({ env }) => {
     const F = join(newDir(), 'l')
     const h = await hold(F)
     const t0 = Date.now()
-    expect(tryAcquire(F, 1000)).toBe('busy')
+    // 2000 ms: lockf waits whole seconds rounded down (1 s here), flock the full 2 s.
+    expect(tryAcquire(F, 2000)).toBe('busy')
     expect(Date.now() - t0).toBeGreaterThanOrEqual(800)
     const ar = await acquireKernelLock(F, 0)
     expect(ar.ok ? 'ok' : ar.reason).toBe('busy')
@@ -523,7 +527,7 @@ describe('N11 every failure after the open closes that fd', () => {
     expect(r.ok ? 'ok' : r.reason).toBe(expected)
   })
 
-  it('a spawnSync that throws during detection degrades to no-tool (inconclusive), closing the probe fds', () => {
+  it('a spawnSync that throws during detection fails acquire as error (inconclusive), closing the probe fds', () => {
     withPath(newDir()) // a fresh cache key, so the probe runs with the injected deps
     const rec = recorder()
     const throwing: Partial<KernelLockDeps> = {
@@ -542,7 +546,11 @@ describe('N11 every failure after the open closes that fd', () => {
     expect(() => {
       r = acquireKernelLockSync(join(newDir(), 'l'), 0, throwing)
     }).not.toThrow()
-    expect(r).toEqual({ ok: false, reason: 'no-tool' })
+    expect(r).toEqual({
+      ok: false,
+      reason: 'error',
+      detail: expect.stringContaining('spawn threw'),
+    })
   })
 
   it('control: the same recorder with nothing injected keeps the fd open, then release closes it', async () => {
@@ -639,10 +647,15 @@ describe('N15 probe hardening', () => {
     20_000
   )
 
-  it('H17 a hung tool degrades acquire to no-tool', () => {
+  it('H17 a hung tool fails acquire as error with the probe detail, not no-tool', () => {
     withPath(fakeBin(`exec sleep ${MARK}3`))
     try {
-      expect(tryAcquire(join(newDir(), 'l'), 1000)).toBe('no-tool')
+      const r = acquireKernelLockSync(join(newDir(), 'l'), 1000)
+      expect(r).toEqual({
+        ok: false,
+        reason: 'error',
+        detail: expect.stringContaining('holder never locked (timeout)'),
+      })
     } finally {
       killSurvivors(`sleep ${MARK}3`)
     }
@@ -670,16 +683,66 @@ describe('N15 probe hardening', () => {
     expect(runs()).toBe(afterSecond) // the accepted result is cached
   })
 
-  it('H18 no temp dir: inconclusive, not cached; once the cause is gone the tool is accepted', () => {
+  it('H18 no temp dir: inconclusive, not cached, acquire is error not no-tool; once the cause is gone the tool is accepted', async () => {
     withPath(newDir()) // a fresh cache key, so the probe really runs
     process.env.TMPDIR = join(ROOT, 'does-not-exist', 'x')
     const det = kernelLockDetection()
     expect(det.detail).toContain('cannot create a temp dir')
     expect([det.tool, det.conclusive]).toEqual([null, false])
-    expect(tryAcquire(join(newDir(), 'l'), 1000)).toBe('no-tool')
+    const inconclusive = {
+      ok: false,
+      reason: 'error',
+      detail: expect.stringContaining('cannot create a temp dir'),
+    }
+    expect(acquireKernelLockSync(join(newDir(), 'l'), 1000)).toEqual(inconclusive)
+    expect(await acquireKernelLock(join(newDir(), 'l'), 1000)).toEqual(inconclusive)
     if (savedEnv.TMPDIR === undefined) delete process.env.TMPDIR
     else process.env.TMPDIR = savedEnv.TMPDIR
     expect(kernelLockTool()).toBe(HOST_TOOL)
+  })
+
+  it.each([
+    { variant: 'hang', body: `exec sleep ${MARK}4`, mark: `sleep ${MARK}4` },
+    { variant: 'grandchild', body: `sleep ${MARK}5 & wait`, mark: `sleep ${MARK}5` },
+  ])(
+    'H17 async ($variant) a tool hung in acquireKernelLock: bounded error, its whole group killed',
+    async ({ body, mark }) => {
+      expect(kernelLockTool()).toBe(HOST_TOOL) // cached: the hang hits acquire, not the probe
+      const bin = fakeBin(body)
+      try {
+        const t0 = Date.now()
+        const r = await acquireKernelLock(join(newDir(), 'l'), 200, {
+          // The real spawn, options untouched (detached included), of the hung shim.
+          spawn: (c, a, o) => spawn(join(bin, c), [...a], o),
+        })
+        expect(r).toEqual({
+          ok: false,
+          reason: 'error',
+          detail: expect.stringContaining('did not return within'),
+        })
+        expect(Date.now() - t0).toBeLessThanOrEqual(6000)
+        await sleep(200)
+        expect(survivors(mark)).toBe(0)
+      } finally {
+        killSurvivors(mark)
+      }
+    },
+    20_000
+  )
+
+  it('a tool that excludes but stays busy after the holder releases is rejected (conclusive)', () => {
+    const state = newDir()
+    // Per tool name: exit 0 on its first call, its busy status on every later one.
+    withPath(
+      fakeBin(
+        `n='${state}/'"$(basename "$0")"\nif [ ! -e "$n" ]; then : > "$n"; exit 0; fi\n` +
+          `if [ "$(basename "$0")" = lockf ]; then exit 75; fi\nexit 1`
+      )
+    )
+    const det = kernelLockDetection()
+    expect([det.tool, det.conclusive]).toEqual([null, true])
+    expect(det.detail).toContain('stayed busy after the holder released')
+    expect(tryAcquire(join(newDir(), 'l'), 0)).toBe('no-tool')
   })
 
   it('H19 a tool slow to lock (1 s per call) does not make the probe reject it', () => {
@@ -751,4 +814,173 @@ describe('N17 identity retries pause between attempts (governance L3)', () => {
     expect(calls).toBeGreaterThanOrEqual(3)
     expect(calls).toBeLessThanOrEqual(CEILING)
   })
+})
+
+describe('N18 a tool exit status that is neither 0 nor busy is an error, and closes the fd', () => {
+  const recorded = (): { fds: number[]; openSync: KernelLockDeps['openSync'] } => {
+    const fds: number[] = []
+    return {
+      fds,
+      openSync: (p, f, m) => {
+        const fd = openSync(p, f, m)
+        fds.push(fd)
+        return fd
+      },
+    }
+  }
+  const exitSync =
+    (status: number): KernelLockDeps['spawnSync'] =>
+    () => ({ pid: 0, status, signal: null })
+  const exitAsync =
+    (status: number): KernelLockDeps['spawn'] =>
+    () => {
+      const e = new EventEmitter()
+      setImmediate(() => e.emit('exit', status, null))
+      return e as unknown as ReturnType<KernelLockDeps['spawn']>
+    }
+
+  const statuses = [73, 7]
+  it.each(statuses.flatMap((status) => [false, true].map((async) => ({ status, async }))))(
+    'status $status (async: $async) -> error naming the status',
+    async ({ status, async }) => {
+      expect(kernelLockTool()).toBe(HOST_TOOL) // cached: the fakes reach acquire only
+      const rec = recorded()
+      const F = join(newDir(), 'l')
+      let r: KernelLockResult
+      let code: string
+      if (async) {
+        r = await acquireKernelLock(F, 500, { openSync: rec.openSync, spawn: exitAsync(status) })
+        code = fstatCode(rec.fds[0])
+      } else {
+        r = acquireKernelLockSync(F, 500, { openSync: rec.openSync, spawnSync: exitSync(status) })
+        code = fstatCode(rec.fds[0])
+      }
+      expect(code).toBe('EBADF')
+      expect(rec.fds).toHaveLength(1)
+      expect(r).toEqual({
+        ok: false,
+        reason: 'error',
+        detail: expect.stringContaining(`status ${status}`),
+      })
+    }
+  )
+
+  it("control: the tool's own busy status maps to busy (sync and async)", async () => {
+    expect(HOST_TOOL).not.toBeNull()
+    const busy = busyStatus(HOST_TOOL ?? 'flock')
+    expect(busy).toBe(HOST_TOOL === 'lockf' ? 75 : 1)
+    const rec = recorded()
+    expect(
+      acquireKernelLockSync(join(newDir(), 'l'), 0, {
+        openSync: rec.openSync,
+        spawnSync: exitSync(busy),
+      })
+    ).toEqual({ ok: false, reason: 'busy' })
+    expect(
+      await acquireKernelLock(join(newDir(), 'l'), 0, {
+        openSync: rec.openSync,
+        spawn: exitAsync(busy),
+      })
+    ).toEqual({ ok: false, reason: 'busy' })
+    expect(rec.fds.map(fstatCode)).toEqual(['EBADF', 'EBADF'])
+  })
+})
+
+describe('N19 the tool never waits past the caller deadline (finding 6)', () => {
+  it('lockf gets whole seconds rounded down, never more than the remaining budget', () => {
+    const cases: Array<[number, string]> = [
+      [0, '0'],
+      [999, '0'],
+      [1000, '1'],
+      [1999, '1'],
+      [2000, '2'],
+      [5500, '5'],
+    ]
+    for (const [ms, secs] of cases) {
+      const args = toolArgs('lockf', ms)
+      expect(args, `lockf ${ms} ms`).toEqual(['-s', '-t', secs, '3'])
+      expect(Number(args[2]) * 1000, `lockf ${ms} ms`).toBeLessThanOrEqual(ms)
+    }
+    expect(toolArgs('flock', 0)).toEqual(['-n', '3'])
+    expect(toolArgs('flock', 1500)).toEqual(['-w', '1.500', '3'])
+  })
+
+  // Every probe call is slowed so detection (3 calls) outlasts the whole budget.
+  const SLOW_MS = 600
+  const WAIT_MS = 1500
+  const PAUSE = new Int32Array(new SharedArrayBuffer(4))
+  const slowSpawnSync =
+    (calls: string[][]): KernelLockDeps['spawnSync'] =>
+    (c, a, o) => {
+      calls.push([...a])
+      Atomics.wait(PAUSE, 0, 0, SLOW_MS)
+      return spawnSync(c, [...a], o)
+    }
+  const NO_WAIT = HOST_TOOL === 'lockf' ? ['-s', '-t', '0', '3'] : ['-n', '3']
+
+  it('sync: detection time counts against waitMs, so the acquire call does not wait', () => {
+    withPath(newDir()) // a fresh cache key, so the slowed probe really runs
+    const calls: string[][] = []
+    const r = acquireKernelLockSync(join(newDir(), 'l'), WAIT_MS, {
+      spawnSync: slowSpawnSync(calls),
+    })
+    // At least three probe calls (plus one for an absent flock on macOS), then the acquire.
+    expect(calls.length).toBeGreaterThanOrEqual(4)
+    expect(calls.at(-1)).toEqual(NO_WAIT)
+    expect(r.ok).toBe(true)
+    if (r.ok) releaseKernelLock(r.fd)
+  }, 20_000)
+
+  it('async: the same', async () => {
+    withPath(newDir())
+    const probeCalls: string[][] = []
+    const acquireCalls: string[][] = []
+    const r = await acquireKernelLock(join(newDir(), 'l'), WAIT_MS, {
+      spawnSync: slowSpawnSync(probeCalls),
+      spawn: (c, a, o) => {
+        acquireCalls.push([...a])
+        return spawn(c, [...a], o)
+      },
+    })
+    expect(probeCalls.length).toBeGreaterThanOrEqual(3)
+    expect(acquireCalls).toEqual([NO_WAIT])
+    expect(r.ok).toBe(true)
+    if (r.ok) releaseKernelLock(r.fd)
+  }, 20_000)
+})
+
+describe('N20 an async tool still running when this process exits is killed with it (finding 8)', () => {
+  it('the detached tool does not outlive a process.exit()', async () => {
+    const mark = `${5983 + 1}.${process.pid}7`
+    const F = join(newDir(), 'l')
+    const helper = pathToFileURL(join(HERE, 'kernel-lock.ts')).href
+    // The "tool" is a long sleep spawned with the real spawn and acquire's own options
+    // (detached). The child exits while it waits; only the exit hook can reach it.
+    const code = [
+      `import { spawn } from 'node:child_process'`,
+      `import { acquireKernelLock } from '${helper}'`,
+      `void acquireKernelLock('${F}', 60000, { spawn: (c, a, o) => spawn('sleep', ['${mark}'], o) })`,
+      `setTimeout(() => process.exit(0), 1500)`,
+    ].join('\n')
+    const kid = spawn(
+      process.execPath,
+      ['--import', TSX_LOADER, '--input-type=module', '-e', code],
+      {
+        stdio: ['ignore', 'ignore', 'inherit'],
+      }
+    )
+    kids.push(kid)
+    try {
+      // Positive control: the tool really ran while the child was alive.
+      const end = Date.now() + 5000
+      while (survivors(`sleep ${mark}`) === 0 && Date.now() < end) await sleep(25)
+      expect(survivors(`sleep ${mark}`)).toBe(1)
+      await exited(kid)
+      expect(kid.exitCode).toBe(0)
+      await sleep(200)
+      expect(survivors(`sleep ${mark}`)).toBe(0)
+    } finally {
+      killSurvivors(`sleep ${mark}`)
+    }
+  }, 20_000)
 })

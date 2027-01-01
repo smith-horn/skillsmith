@@ -18,10 +18,16 @@
  *   kernelLockTool()                     'flock' | 'lockf' | null
  *
  * Acquire opens `file` ('a', mode 0o600) and runs `flock -n 3` / `flock -w S
- * 3` (Linux) or `lockf -s -t S 3` (macOS, S rounded up) on that fd passed as
- * the tool's fd 3. After exit 0 it checks that the locked fd is still the file
+ * 3` (Linux) or `lockf -s -t S 3` (macOS, S in whole seconds rounded down, so
+ * the tool never waits past the deadline) on that fd passed as the tool's fd
+ * 3. The deadline starts before tool detection, so detection time counts
+ * against waitMs. After exit 0 it checks that the locked fd is still the file
  * at `file` (dev and inode); if the file was unlinked or replaced while it
  * waited, it closes the fd and retries within the same deadline.
+ *
+ * Failures: `busy` (held until the deadline), `no-tool` (detection concluded
+ * that no tool works, or the `none` seam), `error` (anything else, including
+ * a detection that could not decide: its detail says why).
  */
 
 import {
@@ -124,7 +130,8 @@ function attemptSync(
       return error(`cannot open ${file}: ${errCode(err)}`)
     }
     const waitMs = Math.max(0, deadline - Date.now())
-    const failure = mapOutcome(tool, runToolSync(tool, fd, waitMs, waitMs + TOOL_GRACE_MS, d))
+    const hardMs = Math.max(1, waitMs) + TOOL_GRACE_MS
+    const failure = mapOutcome(tool, runToolSync(tool, fd, waitMs, hardMs, d))
     if (failure) return failure
     const step = afterLocked(fd, file, d)
     handedOver = step !== 'retry' && step.ok
@@ -151,7 +158,8 @@ async function attemptAsync(
       return error(`cannot open ${file}: ${errCode(err)}`)
     }
     const waitMs = Math.max(0, deadline - Date.now())
-    const outcome = await runToolAsync(tool, fd, waitMs, waitMs + TOOL_GRACE_MS, d)
+    const hardMs = Math.max(1, waitMs) + TOOL_GRACE_MS
+    const outcome = await runToolAsync(tool, fd, waitMs, hardMs, d)
     const failure = mapOutcome(tool, outcome)
     if (failure) return failure
     const step = afterLocked(fd, file, d)
@@ -167,6 +175,18 @@ async function attemptAsync(
 const deadlineFor = (waitMs: number): number =>
   Date.now() + (Number.isFinite(waitMs) && waitMs > 0 ? waitMs : 0)
 
+/**
+ * The tool to use, or the failure to return. Only a conclusive detection is
+ * `no-tool`: an inconclusive one (a hung or killed probe call, no temp dir)
+ * says nothing about whether a tool exists, so it is an `error` with the
+ * probe's detail, never advice to install a tool the host may already have.
+ */
+function toolOrFailure(d: KernelLockDeps): KernelLockTool | Failure {
+  const det = detectKernelLockTool(d)
+  if (det.tool) return det.tool
+  return det.conclusive ? NO_TOOL : error(det.detail)
+}
+
 /** Take the kernel lock on `file`, waiting up to `waitMs`. Blocks the thread. */
 export function acquireKernelLockSync(
   file: string,
@@ -174,9 +194,9 @@ export function acquireKernelLockSync(
   deps?: Partial<KernelLockDeps>
 ): KernelLockResult {
   const d = withDefaults(deps)
-  const tool = detectKernelLockTool(d).tool
-  if (!tool) return NO_TOOL
-  const deadline = deadlineFor(waitMs)
+  const deadline = deadlineFor(waitMs) // before detection: its time counts against waitMs
+  const tool = toolOrFailure(d)
+  if (typeof tool !== 'string') return tool
   for (;;) {
     const step = attemptSync(tool, file, deadline, d)
     if (step !== 'retry') return step
@@ -196,9 +216,9 @@ export async function acquireKernelLock(
   deps?: Partial<KernelLockDeps>
 ): Promise<KernelLockResult> {
   const d = withDefaults(deps)
-  const tool = detectKernelLockTool(d).tool
-  if (!tool) return NO_TOOL
-  const deadline = deadlineFor(waitMs)
+  const deadline = deadlineFor(waitMs) // before detection: its time counts against waitMs
+  const tool = toolOrFailure(d)
+  if (typeof tool !== 'string') return tool
   for (;;) {
     const step = await attemptAsync(tool, file, deadline, d)
     if (step !== 'retry') return step
