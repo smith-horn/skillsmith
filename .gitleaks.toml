@@ -99,8 +99,11 @@ regex = '''sk_live_[A-Za-z0-9_-]{32,}'''
 tags = ["api", "skillsmith"]
 
 # SMI-7372 D1/D2: Skillsmith organization credential (sk_org_ + 43 base64url chars).
-# The 32 floor matches skillsmith-api-key and catches every issued key (43-char body)
-# while missing word-embedded identifiers such as disk_org_cleanup_utility_tool.
+# The 32 floor matches skillsmith-api-key and catches every issued key (43-char body).
+# It is a length floor, not a word boundary: the rule has no left boundary, so a key glued
+# to a preceding letter (e.g. xsk_org_<43>) is caught deliberately, and a long identifier
+# such as risk_org_chart_quarterly_review_summary_v2 would be flagged (accepted
+# over-detection). disk_org_cleanup_utility_tool is missed only because its body is short.
 # Lowercase on purpose: issued keys are lowercase and the resolver hashes the exact
 # string, so an upper-cased key is unusable. Scanners detect usable keys.
 [[rules]]

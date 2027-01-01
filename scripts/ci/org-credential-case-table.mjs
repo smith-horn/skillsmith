@@ -35,8 +35,22 @@ function bodyWith(ch, index) {
  * @property {string} text        the text that is scanned (one line)
  * @property {boolean} org        scanners that detect usable org keys must flag it
  * @property {boolean} [live]     the personal-key rule must flag it (positive control for the engine)
+ * @property {boolean} [glued]    the key is glued to a preceding letter (no left boundary)
  * @property {boolean} [shortOrg] true for the cases whose body is below the D1 floor of 32
  */
+
+/**
+ * The key a scanner captures from a case: the text from its first sk_org_/sk_live_ prefix onward.
+ * A glued case's leading letter is not part of the key gitleaks reports, so a leak check must not
+ * look for it.
+ * @param {OrgCase} c
+ * @returns {string}
+ */
+export function caseSecret(c) {
+  const i = c.text.search(/sk_(?:org|live)_/)
+  if (i < 0) throw new Error(`org-credential case ${c.name} has no sk_org_/sk_live_ prefix`)
+  return c.text.slice(i)
+}
 
 /** @returns {OrgCase[]} */
 export function buildCaseTable() {
@@ -50,8 +64,17 @@ export function buildCaseTable() {
     { name: 'underscore-start', text: `KEY=sk_org_${bodyWith('_', 0)}`, org: true },
     { name: 'underscore-middle', text: `KEY=sk_org_${bodyWith('_', 21)}`, org: true },
     { name: 'underscore-end', text: `KEY=sk_org_${bodyWith('_', 42)}`, org: true },
-    // Word-embedded identifier, from the tracked tree (redact-credentials.test.ts): not a key.
-    { name: 'disk-org-identifier', text: 'disk_org_cleanup_utility_tool', org: false },
+    // Short-body identifier, from the tracked tree (redact-credentials.test.ts): not a key because
+    // its body is under the 32 floor. The rule has no left boundary, so this is a length negative,
+    // not a word-embedding one.
+    { name: 'short-body-identifier', text: 'disk_org_cleanup_utility_tool', org: false },
+    // A key glued to a preceding letter has no left boundary to save it: caught deliberately.
+    {
+      name: 'letter-glued-key',
+      text: `KEY=x${'sk_org_'}${randomIssuedBody()}`,
+      org: true,
+      glued: true,
+    },
     // Upper-case prefix is unusable (the resolver hashes the exact string), so scanners miss it by D1.
     { name: 'upper-case-prefix', text: `KEY=SK_ORG_${randomIssuedBody()}`, org: false },
     // A personal live key must not match the org rule; the personal-key rule must flag it.
