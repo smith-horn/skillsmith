@@ -61,6 +61,9 @@ const OTHER_READERS: Case[] = [
   [`x | grep -l foo`, 1],
   [`x | grep --quiet foo`, 1],
   [`x | grep --silent foo`, 1],
+  // An assignment prefix still runs the reader (governance finding, 2ef5bc7ce).
+  [`x | LC_ALL=C grep -q y`, 1],
+  [`x | A=1 B=2 head`, 1],
   [`x | grep -qs foo`, 1],
   [`x | egrep -q foo`, 1],
   [`x | sed q`, 1],
@@ -172,9 +175,10 @@ const GROUPS: [string, Case[]][] = [
 describe('findEarlyExitPipes case table (SMI-7365)', () => {
   it('carries every case of the reviewed prototype table', () => {
     // 63 original cases plus 40 added across the two review rounds, plus 3 pinning
-    // the -s / --silent decision (SMI-7365, owner decision 2027-01-01).
+    // the -s / --silent decision (SMI-7365, owner decision 2027-01-01), plus 2
+    // for assignment prefixes.
     const total = GROUPS.reduce((n, [, cs]) => n + cs.length, 0)
-    expect(total).toBe(106)
+    expect(total).toBe(108)
     // Both verdicts are present, so a scanner that always answers one way fails.
     const all = GROUPS.flatMap(([, cs]) => cs)
     expect(all.some(([, want]) => want === 0)).toBe(true)

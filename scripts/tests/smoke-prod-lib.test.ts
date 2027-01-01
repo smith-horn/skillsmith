@@ -285,8 +285,9 @@ describe('smoke-prod/lib.sh — smoke_trunc_bytes (SMI-7363)', () => {
 describe('smoke-prod scripts never pipe into an early-exit reader (SMI-7363, SMI-7365)', () => {
   // The scanner is a small shell lexer plus per-reader argv rules; its case
   // table is early-exit-pipe-scanner.test.ts. It is a text scanner, not a
-  // shell: the behaviour tests (with_retry above, smoke_skip_marker_present
-  // below) are what prove the shipped scripts; this keeps known shapes out.
+  // shell: the behaviour tests cover with_retry (above) and
+  // smoke_skip_marker_present (below); the other here-string sites rest on
+  // measured equivalence (SMI-7365). This keeps known shapes out.
   it('finds none in scripts/smoke-prod.sh or scripts/smoke-prod/*.sh', () => {
     const files = [
       SMOKE_PROD_SH,

@@ -28,9 +28,11 @@
  *
  * Residuals (not seen): pipes hidden in strings, heredocs, aliases, functions
  * or `eval`; `env -S '…'`; `xargs head`; `sh -c '…'`; a subshell reader
- * `( head )`; an awk program read with `-f`; readers outside the list above.
- * The behaviour tests prove the shipped scripts; this guard keeps the known
- * shapes out.
+ * `( head )`; a compound reader (`{ head; }`, `! grep -q`, `if grep -q …`); a
+ * pipe inside a double-quoted substitution (`x="$(cat f | head -n1)"`); an awk
+ * program read with `-f`; readers outside the list above. Behaviour tests
+ * cover with_retry and the skip-marker helper; the other here-string sites
+ * rest on measured equivalence (SMI-7365). This guard keeps the known shapes out.
  */
 
 export interface Token {
@@ -382,6 +384,11 @@ function readerExitsEarly(reader: string, args: string[]): boolean {
 function readerIndex(ws: string[]): number {
   let k = 0
   while (k < ws.length) {
+    // A NAME=value assignment prefix (`LC_ALL=C grep -q`) runs the next word.
+    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(ws[k] ?? '')) {
+      k++
+      continue
+    }
     const wrap = WRAPPERS[basename(ws[k] ?? '')]
     if (!wrap) return k
     const skip = wrap(ws.slice(k + 1))
