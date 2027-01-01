@@ -39,6 +39,19 @@ function bodyWith(ch, index) {
  * @property {boolean} [shortOrg] true for the cases whose body is below the D1 floor of 32
  */
 
+/**
+ * The key a scanner captures from a case: the text from its first sk_org_/sk_live_ prefix onward.
+ * A glued case's leading letter is not part of the key gitleaks reports, so a leak check must not
+ * look for it.
+ * @param {OrgCase} c
+ * @returns {string}
+ */
+export function caseSecret(c) {
+  const i = c.text.search(/sk_(?:org|live)_/)
+  if (i < 0) throw new Error(`org-credential case ${c.name} has no sk_org_/sk_live_ prefix`)
+  return c.text.slice(i)
+}
+
 /** @returns {OrgCase[]} */
 export function buildCaseTable() {
   return [

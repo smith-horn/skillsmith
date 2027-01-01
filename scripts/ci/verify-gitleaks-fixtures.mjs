@@ -14,7 +14,7 @@ import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
-import { buildCaseTable } from './org-credential-case-table.mjs'
+import { buildCaseTable, caseSecret } from './org-credential-case-table.mjs'
 
 const ORG_RULE = 'skillsmith-org-credential'
 const LIVE_RULE = 'skillsmith-api-key'
@@ -90,7 +90,7 @@ function main() {
       process.exit(2)
     }
     const report = JSON.parse(readFileSync(reportPath, 'utf8') || '[]')
-    const secrets = cases.filter((c) => c.org || c.live).map((c) => c.text.slice('KEY='.length))
+    const secrets = cases.filter((c) => c.org || c.live).map(caseSecret)
     const problems = verifyReport(report, cases, `${run.stdout}${run.stderr}`, secrets)
     if (problems.length > 0) {
       console.error('[verify-gitleaks-fixtures] FAILED:')

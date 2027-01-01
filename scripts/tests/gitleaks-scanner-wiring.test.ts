@@ -9,10 +9,35 @@ import { spawnSync } from 'node:child_process'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { buildCaseTable } from '../ci/org-credential-case-table.mjs'
+import { buildCaseTable, caseSecret } from '../ci/org-credential-case-table.mjs'
 import { verifyReport } from '../ci/verify-gitleaks-fixtures.mjs'
 
 const ROOT = fileURLToPath(new URL('../..', import.meta.url))
+
+/**
+ * Is `set -e` in force at workflow line `s`? Walks back to the scan's own literal `run: |` block
+ * (a folded `run: >` joins its lines into one command, and a `- ` list item is a step boundary),
+ * then replays that block: `set -e…` turns errexit on, `set +e…` turns it off, and heredoc bodies
+ * are skipped because they are data, not commands.
+ */
+function errexitAtScan(lines: string[], s: number): { ok: boolean; why: string } {
+  let r = s - 1
+  while (r >= 0 && !/^\s*run:\s*\|/.test(lines[r]) && !/^\s*-\s/.test(lines[r])) r -= 1
+  if (r < 0 || !/^\s*run:\s*\|/.test(lines[r])) return { ok: false, why: 'no literal run block' }
+  let errexit = false
+  let heredoc: string | null = null
+  for (const l of lines.slice(r + 1, s)) {
+    if (heredoc) {
+      if (l.trim() === heredoc) heredoc = null
+      continue
+    }
+    if (/^\s*set\s+-[a-z]*e/.test(l)) errexit = true
+    if (/^\s*set\s+\+[a-z]*e/.test(l)) errexit = false
+    const h = l.match(/<<-?\s*['"]?([A-Za-z_][A-Za-z0-9_]*)['"]?/)
+    if (h) heredoc = h[1]
+  }
+  return { ok: errexit, why: errexit ? 'errexit' : 'no errexit in force' }
+}
 const read = (rel: string): string => readFileSync(join(ROOT, rel), 'utf8')
 const ORG = 'skillsmith-org-credential'
 
@@ -31,7 +56,7 @@ function goodReport(cases: ReturnType<typeof buildCaseTable>) {
 
 describe('verifyReport (the CI fixture verdict)', () => {
   const cases = buildCaseTable()
-  const secrets = cases.filter((c) => c.org || c.live).map((c) => c.text.slice('KEY='.length))
+  const secrets = cases.filter((c) => c.org || c.live).map(caseSecret)
   it('passes the exact expected report (positive control)', () => {
     expect(verifyReport(goodReport(cases), cases, 'clean output', secrets)).toEqual([])
   })
@@ -67,6 +92,16 @@ describe('verifyReport (the CI fixture verdict)', () => {
     expect(
       verifyReport(goodReport(cases), cases, `leak ${secrets[0]}`, secrets).join('\n')
     ).toContain('--redact')
+  })
+  it('catches a leak of a glued key in the form gitleaks captures (without the leading letter)', () => {
+    const glued = cases.find((c) => c.name === 'letter-glued-key')!
+    const bare = glued.text.slice('KEY=x'.length)
+    expect(bare.startsWith('sk_org_')).toBe(true)
+    // Positive control: a clean run reports nothing for the same inputs.
+    expect(verifyReport(goodReport(cases), cases, 'clean output', secrets)).toEqual([])
+    expect(verifyReport(goodReport(cases), cases, `leak ${bare}`, secrets).join('\n')).toContain(
+      '--redact'
+    )
   })
 })
 
@@ -159,13 +194,7 @@ describe('D3: canary wiring between vercel build and vercel deploy', () => {
     expect(b).toBeLessThan(s)
     expect(s).toBeLessThan(d)
     // Inside a `set -e` block, a failing scan stops before deploy, unless its status is swallowed.
-    let r = s
-    while (r >= 0 && !/^\s*run:\s*[|>]/.test(lines[r])) r -= 1
-    expect(r, 'scan line has no enclosing `run: |` block').toBeGreaterThan(-1)
-    expect(
-      lines.slice(r + 1, s).some((l) => /^\s*set -e/.test(l)),
-      '`set -e` must sit between the enclosing `run:` line and the scan line'
-    ).toBe(true)
+    expect(errexitAtScan(lines, s)).toEqual({ ok: true, why: 'errexit' })
     expect(lines[s]).not.toMatch(/\|\||&&|;/)
     expect(text).toContain("- 'scripts/check-website-ssr-key-leak.mjs'")
     expect(text).toContain("- '.github/workflows/website-preview-pr.yml'")
