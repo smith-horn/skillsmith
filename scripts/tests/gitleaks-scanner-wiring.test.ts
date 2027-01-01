@@ -15,28 +15,41 @@ import { verifyReport } from '../ci/verify-gitleaks-fixtures.mjs'
 const ROOT = fileURLToPath(new URL('../..', import.meta.url))
 
 /**
- * Is `set -e` in force at workflow line `s`? Walks back to the scan's own literal `run: |` block
- * (a folded `run: >` joins its lines into one command, and a `- ` list item is a step boundary),
- * then replays that block: `set -e…` turns errexit on, `set +e…` turns it off, and heredoc bodies
- * are skipped because they are data, not commands.
+ * Fail-closed shape check for the scan's own step. It does not emulate bash; it pins a layout simple
+ * enough to verify by eye, and rejects every other layout, even a correct one (change the workflow
+ * and this check together). Returns 'ok' or the reason it refused:
+ * - the scan sits in a literal `run: |` block of its own step (a folded `run: >` joins its lines
+ *   into one command; a `- ` list item is a step boundary), and that step has no `shell:` override;
+ * - the block's first command is `set -e…` (optionally `pipefail`);
+ * - no later line before the scan is a standalone `set`, contains `<<`, leaves a bracket
+ *   unbalanced, starts with a control keyword, or continues onto the next line;
+ * - the scan is a plain `node …` command with no `| & ; ! ( ) { } < >` or backtick.
  */
-function errexitAtScan(lines: string[], s: number): { ok: boolean; why: string } {
+function scanStepShape(lines: string[], s: number): string {
   let r = s - 1
-  while (r >= 0 && !/^\s*run:\s*\|/.test(lines[r]) && !/^\s*-\s/.test(lines[r])) r -= 1
-  if (r < 0 || !/^\s*run:\s*\|/.test(lines[r])) return { ok: false, why: 'no literal run block' }
-  let errexit = false
-  let heredoc: string | null = null
-  for (const l of lines.slice(r + 1, s)) {
-    if (heredoc) {
-      if (l.trim() === heredoc) heredoc = null
-      continue
-    }
-    if (/^\s*set\s+-[a-z]*e/.test(l)) errexit = true
-    if (/^\s*set\s+\+[a-z]*e/.test(l)) errexit = false
-    const h = l.match(/<<-?\s*['"]?([A-Za-z_][A-Za-z0-9_]*)['"]?/)
-    if (h) heredoc = h[1]
+  while (r >= 0 && !/^\s*run:\s*\|[-+]?\s*$/.test(lines[r]) && !/^\s*-\s/.test(lines[r])) r -= 1
+  if (r < 0 || !/^\s*run:\s*\|/.test(lines[r])) return 'no literal run block'
+  let step = r - 1
+  while (step >= 0 && !/^\s*-\s/.test(lines[step])) step -= 1
+  if (lines.slice(Math.max(step, 0), r).some((l) => /^\s*shell:/.test(l))) return 'shell override'
+  const body = lines
+    .slice(r + 1, s)
+    .map((l) => l.trim())
+    .filter((l) => l !== '' && !l.startsWith('#'))
+  if (body.length === 0 || !/^set\s+-[A-Za-z]*e[A-Za-z]*(\s+pipefail)?$/.test(body[0]))
+    return 'first command is not set -e'
+  const count = (l: string, ch: string): number => l.split(ch).length - 1
+  for (const l of body.slice(1)) {
+    if (/^set\b/.test(l)) return `standalone set: ${l}`
+    if (l.includes('<<')) return `heredoc/here-string/shift: ${l}`
+    if (count(l, '(') !== count(l, ')') || count(l, '{') !== count(l, '}'))
+      return `unbalanced bracket: ${l}`
+    if (/^(if|then|else|elif|fi|while|until|for|do|done|case|esac|function)\b/.test(l))
+      return `control keyword: ${l}`
+    if (l.endsWith('\\')) return `line continuation: ${l}`
   }
-  return { ok: errexit, why: errexit ? 'errexit' : 'no errexit in force' }
+  if (!/^node\s+[^|&;!(){}<>`]+$/.test(lines[s].trim())) return 'scan is not a plain command'
+  return 'ok'
 }
 const read = (rel: string): string => readFileSync(join(ROOT, rel), 'utf8')
 const ORG = 'skillsmith-org-credential'
@@ -194,7 +207,7 @@ describe('D3: canary wiring between vercel build and vercel deploy', () => {
     expect(b).toBeLessThan(s)
     expect(s).toBeLessThan(d)
     // Inside a `set -e` block, a failing scan stops before deploy, unless its status is swallowed.
-    expect(errexitAtScan(lines, s)).toEqual({ ok: true, why: 'errexit' })
+    expect(scanStepShape(lines, s)).toBe('ok')
     expect(lines[s]).not.toMatch(/\|\||&&|;/)
     expect(text).toContain("- 'scripts/check-website-ssr-key-leak.mjs'")
     expect(text).toContain("- '.github/workflows/website-preview-pr.yml'")
