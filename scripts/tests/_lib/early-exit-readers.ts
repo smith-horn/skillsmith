@@ -238,8 +238,11 @@ export function awkExitsEarly(args: string[]): boolean {
   return (progs.length > 0 ? progs : [operand ?? '']).some((prog) => {
     const code = prog
       .replace(/"(?:\\.|[^"\\])*"/g, '""')
+      // A '[' only ever starts a bracket class here, so the alternatives are
+      // disjoint and the match is linear (CodeQL js/redos on '/' + '[]'*n). An
+      // unclosed '[' is left unstripped; awk rejects such a program anyway.
       .replace(
-        /(^|[(,{;!~&|\n]|\b(?:if|while|return)\b)(\s*)\/(?:\\.|\[(?:\\.|[^\]\\])*\]|[^/\\\n])*\//g,
+        /(^|[(,{;!~&|\n]|\b(?:if|while|return)\b)(\s*)\/(?:\\.|\[(?:\\.|[^\]\\])*\]|[^/\\\n[])*\//g,
         '$1$2//'
       )
       .replace(/#[^\n]*/g, '')

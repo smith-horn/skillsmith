@@ -301,6 +301,19 @@ const GROUPS: [string, Case[]][] = [
   ['awk options (gate F3)', AWK_FORMS],
 ]
 
+describe('findEarlyExitPipes stays linear on adversarial awk regexps (CodeQL js/redos)', () => {
+  it('gives up quickly on an unterminated literal of 30 bracket pairs, and keeps the verdict', () => {
+    // Backtracking only explodes when the literal fails to match, so it is left
+    // unterminated (awk would reject it; the scanner must still answer fast).
+    const lit = '/' + '[]'.repeat(30) + 'x'
+    const started = Date.now()
+    const early = findEarlyExitPipes(`x | awk '${lit} {exit}'`)
+    const late = findEarlyExitPipes(`x | awk '${lit} {print}'`)
+    expect(Date.now() - started).toBeLessThan(500)
+    expect([early.length, late.length]).toEqual([1, 0])
+  })
+})
+
 describe('findEarlyExitPipes case table (SMI-7365)', () => {
   it('carries every case of the reviewed prototype table', () => {
     // 63 original cases plus 40 added across the two review rounds, plus 3 pinning
