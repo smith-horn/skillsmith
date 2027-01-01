@@ -9,7 +9,8 @@
  *
  * Subcommands (all accept `--repo-key <key>`; `record` and `ack` also take `--server <name>`):
  *   record  → `--tool <name> --error <text> [--timestamp <iso>]`; records a disconnect, prints
- *             `recorded` or `skipped` (lock-timeout — fail-soft, caller's systemMessage still fires)
+ *             `recorded` or `skipped` (lock not taken or lost: busy, no-tool, error or
+ *             lock-lost — the skip log names which; fail-soft, caller's systemMessage still fires)
  *   ack     → prints the rendered SessionStart banner line, or nothing if there's nothing to report
  *
  * Always exits 0 and degrades safely: unknown/missing repo key or server → no-op, print nothing.

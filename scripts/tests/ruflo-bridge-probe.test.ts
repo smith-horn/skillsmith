@@ -504,7 +504,7 @@ describe('SMI-7032: PROBE_COMMAND names a command that can actually load the pro
         expect(run.dockerCalls).toBe('')
         expect(run.stateUnchanged).toBe(true)
         // Every pre-existing path under the sandbox root keeps its bytes
-        // (sha256), mode and size; the only additions are the log dir + file,
+        // (sha256), mode and size; the only additions are the log dir + file, the lock file,
         // plus the TOOLCHAIN's own caches under TMPDIR (tsx's per-uid dir and
         // node's compile cache, written because TMPDIR points into the sandbox;
         // measured: the only other additions in a real run).
@@ -513,9 +513,12 @@ describe('SMI-7032: PROBE_COMMAND names a command that can actually load the pro
         const added = [...run.after.keys()]
           .filter((p) => !run.before.has(p) && !toolchainCache.test(p))
           .sort()
-        expect(added).toHaveLength(2)
+        // SMI-7368: plus the kernel lock file, which is created on acquire and
+        // never deleted (an empty file; it carries no state).
+        expect(added).toHaveLength(3)
         expect(added[0]).toBe('/state/logs')
         expect(added[1]).toMatch(/^\/state\/logs\/ruflo-bridge-probe-\d{4}-\d{2}-\d{2}\.log$/)
+        expect(added[2]).toBe('/state/ruflo-bridge.state.flock')
       } finally {
         rmSync(sandbox, { recursive: true, force: true })
         rmSync(shimDir, { recursive: true, force: true })

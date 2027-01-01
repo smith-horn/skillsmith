@@ -16,11 +16,11 @@
  *   record <repoKey> <server> <tool> <errorExcerpt>  — one recordDisconnect() call
  *   ack <repoKey> <server>                            — one readAndAck() call; prints JSON or "null"
  *   hold-lock <repoKey> <server> <holdMs>             — acquires withLock() and sleeps holdMs before releasing
+ *   interval <repoKey> <server> <logFile> <holdMs>    — withLock() with enter/exit lines appended to logFile
  */
 
-import { existsSync } from 'node:fs'
+import { appendFileSync, existsSync, writeFileSync } from 'node:fs'
 import { recordDisconnect, readAndAck, withLock } from '../retrieval-log/mcp-disconnect-state.js'
-import { writeFileSync } from 'node:fs'
 
 function sleepSyncMs(ms: number): void {
   const sab = new Int32Array(new SharedArrayBuffer(4))
@@ -54,6 +54,15 @@ if (mode === 'record') {
   const [holdMs] = rest
   withLock(() => {
     sleepSyncMs(Number(holdMs))
+  })
+} else if (mode === 'interval') {
+  // M1: log enter/exit around a fixed hold inside the lock. The log is append-only,
+  // so overlapping holders would interleave their lines.
+  const [intervalLog, holdMs] = rest
+  withLock(() => {
+    appendFileSync(intervalLog, `enter ${process.pid}\n`)
+    sleepSyncMs(Number(holdMs))
+    appendFileSync(intervalLog, `exit ${process.pid}\n`)
   })
 } else {
   process.stderr.write(`unknown mode: ${mode}\n`)

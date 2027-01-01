@@ -15,11 +15,12 @@
  * for the full "odd one out" framing)
  *
  * `readAndAck` (the legacy accessor, unchanged, still in the main file)
- * collapses FOUR outcomes into one `null`: no state file, a corrupt state
- * file, a fully-acknowledged entry, and a lock-acquisition timeout. This
- * module adds {@link readAndAckResult}, which reports all four as distinct
- * statuses, PLUS {@link renderDisconnectBannerResult}, the banner that
- * renders three of them (silent only on genuine absence). Two rules govern
+ * collapses every outcome but a fresh entry into one `null`: no state file,
+ * a corrupt state file, a fully-acknowledged entry, and any failure to take
+ * or keep the lock (busy, no-tool, error, lock-lost). This module adds
+ * {@link readAndAckResult}, which reports each as a distinct status, PLUS
+ * {@link renderDisconnectBannerResult}, the banner that renders all but
+ * genuine absence. Two rules govern
  * this, both from adversarial review rather than the original ticket:
  *
  * **RULE 1 — a `malformed` or `unreadable` read must NEVER ack.** Acking
@@ -38,18 +39,23 @@
  * **RULE 2 — a lock-acquisition timeout is its own status, never folded
  * into `missing`.** "Another process holds the lock" is not "nothing has
  * happened": a caller that treats the two alike will tell a developer there
- * is no disconnect when in truth it could not look. `withLock`'s own
- * `{ acquired: false }` outcome — reached only when
- * `lockAcquireTimeoutMs()`'s budget expires — maps to `{ status:
- * 'lock-timeout' }` here, a fifth value outside the four-status
- * {@link StateReadResult} union `state-read.ts` defines for every OTHER
- * sibling reader (those are pure reads with no lock to time out on).
+ * is no disconnect when in truth it could not look. `withLock`'s
+ * `{ acquired: false }` carries a reason (SMI-7368). `busy` — another
+ * process held the kernel lock for all of `lockAcquireTimeoutMs()` — maps
+ * to `{ status: 'lock-timeout' }`: contention, nothing broken. `no-tool`,
+ * `error` and `lock-lost` map to `{ status: 'lock-unavailable', cause }`
+ * (cause `no-tool`, or `error` for the other two), because a missing lock
+ * tool is permanent and must not read like contention. Both are values
+ * outside the four-status {@link StateReadResult} union `state-read.ts`
+ * defines for every OTHER sibling reader (those are pure reads with no lock).
  */
 
 import { homedir } from 'node:os'
 
+import type { KernelLockDeps } from './kernel-lock.js'
 import {
   MCP_DISCONNECT_DISABLE_VAR,
+  describeLockFailure,
   logSkippedWrite,
   renderDisconnectBanner,
   resolveMcpDisconnectLogPath,
@@ -63,15 +69,26 @@ import {
 import { readRawState, type StateReadResult } from './state-read.js'
 
 /**
- * The consumer-facing result of {@link readAndAckResult}. Four of the five
- * values are the shared {@link StateReadResult} shape every sibling reader
- * in this sweep uses; `lock-timeout` is this module's own addition (RULE 2
- * above) — no other state module in this repo takes a lock on its read
- * path, so no other module needs this fifth value.
+ * The consumer-facing result of {@link readAndAckResult}. Four of the values
+ * are the shared {@link StateReadResult} shape every sibling reader in this
+ * sweep uses; the lock statuses are this module's own addition (RULE 2
+ * above) — no other state module in this repo takes a lock on its read path.
+ * `lock-timeout` means contention only (another process holds the lock;
+ * nothing is broken). `lock-unavailable` means the lock could not be used at
+ * all: `no-tool` (no `flock`/`lockf` fd form on this host: permanent) or
+ * `error` (the tool failed, or the lock file was replaced before the ack).
+ * `inconclusive` marks an `error` from a lock-tool check that could not
+ * decide (a hung or killed probe call, no temp dir): a retry may succeed.
  */
 export type McpDisconnectReadResult =
   | StateReadResult<McpDisconnectEntry>
   | { status: 'lock-timeout' }
+  | {
+      status: 'lock-unavailable'
+      cause: 'no-tool' | 'error'
+      detail?: string
+      inconclusive?: true
+    }
 
 /**
  * Complete field-by-field validator — every field {@link renderDisconnectBanner}
@@ -132,8 +149,12 @@ function validateMcpDisconnectEntry(candidate: unknown): string | null {
  * object belongs) is reported as `malformed` rather than silently treated
  * as "no entry for this server," since that too is corruption worth naming.
  */
-export function readAndAckResult(repoKey: string, server: McpServerName): McpDisconnectReadResult {
-  const outcome = withLock((): McpDisconnectReadResult => {
+export function readAndAckResult(
+  repoKey: string,
+  server: McpServerName,
+  deps?: Partial<KernelLockDeps>
+): McpDisconnectReadResult {
+  const outcome = withLock((lock): McpDisconnectReadResult => {
     const raw = readRawState<Record<string, unknown>>(resolveMcpDisconnectStatePath())
     if (!raw.ok) {
       if (raw.kind === 'missing') return { status: 'missing' }
@@ -164,13 +185,22 @@ export function readAndAckResult(repoKey: string, server: McpServerName): McpDis
     // Cast justified by the field-by-field validation immediately above —
     // `updatedState` is `raw.state` with exactly one already-validated
     // entry replaced, so it is a genuine `McpDisconnectState` at this point.
+    lock.assertHeld() // lock file replaced since acquire -> skip the ack (lock-lost)
     writeState(updatedState as McpDisconnectState)
     return { status: 'ok', entry: snapshot }
-  })
+  }, deps)
   if (!outcome.acquired) {
-    // RULE 2 — reported as its own status below, never as `missing`.
-    logSkippedWrite(`lock timeout reading/acking ${repoKey}/${server} (result reader)`)
-    return { status: 'lock-timeout' }
+    // RULE 2 — each failure is its own status, never `missing`, and none acks.
+    logSkippedWrite(
+      `${describeLockFailure(outcome)} reading/acking ${repoKey}/${server} (result reader)`
+    )
+    if (outcome.reason === 'busy') return { status: 'lock-timeout' }
+    if (outcome.reason === 'no-tool') return { status: 'lock-unavailable', cause: 'no-tool' }
+    // `error`, and `lock-lost` (the lock file was replaced before the ack)
+    const detail = outcome.reason === 'lock-lost' ? 'lock-lost' : outcome.detail
+    return outcome.inconclusive
+      ? { status: 'lock-unavailable', cause: 'error', detail, inconclusive: true }
+      : { status: 'lock-unavailable', cause: 'error', detail }
   }
   return outcome.result
 }
@@ -194,6 +224,10 @@ function displayPath(p: string): string {
  * 2): nothing is broken — another process simply held the lock — so its
  * next action is "retry," never a repair instruction; wording it like a
  * fault would send a developer chasing a problem that doesn't exist.
+ * `lock-unavailable` is the opposite case and is worded as one: `no-tool`
+ * names the missing `flock`/`lockf` fd form (permanent), `error` gives the
+ * detail. An `inconclusive` error (the lock-tool check could not decide) is
+ * transient like contention, so its next action is "retry", not "inspect".
  */
 export function renderDisconnectBannerResult(
   server: McpServerName,
@@ -216,6 +250,30 @@ export function renderDisconnectBannerResult(
     return (
       `**[mcp-disconnect]** \`${server}\` disconnect state could not be read ` +
       `(${result.detail}) — next: inspect ${displayPath(resolveMcpDisconnectStatePath())} — ${log} — ${disable}`
+    )
+  }
+  if (result.status === 'lock-unavailable') {
+    // RULE 2: a lock that cannot be used is not contention. A missing tool is
+    // permanent, so it names the tool and says what is lost; an error gives
+    // the detail.
+    if (result.cause === 'no-tool') {
+      return (
+        `**[mcp-disconnect]** \`${server}\` disconnect state could not be read — ` +
+        `no kernel lock tool (\`flock\` or \`lockf\` with the fd form) is available, so ` +
+        `disconnects cannot be recorded until one is installed — ${log} — ${disable}`
+      )
+    }
+    if (result.inconclusive) {
+      return (
+        `**[mcp-disconnect]** \`${server}\` disconnect state could not be read — ` +
+        `the lock tool check was inconclusive (${result.detail ?? 'unknown error'}) — ` +
+        `next: retry — ${log} — ${disable}`
+      )
+    }
+    return (
+      `**[mcp-disconnect]** \`${server}\` disconnect state could not be read — ` +
+      `the lock failed (${result.detail ?? 'unknown error'}) — next: inspect ` +
+      `${displayPath(resolveMcpDisconnectStatePath())} — ${log} — ${disable}`
     )
   }
   // result.status === 'lock-timeout' — RULE 2: nothing is broken, so the

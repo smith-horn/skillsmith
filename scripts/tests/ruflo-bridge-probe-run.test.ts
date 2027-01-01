@@ -40,6 +40,10 @@ async function run(opts: {
   generate?: Gen
   statusFails?: boolean
   lockFree?: boolean
+  /** What acquireBridgeLock reports instead of a held lock. */
+  lockFail?: { ok: false; reason: 'busy' | 'no-tool' | 'error'; detail?: string }
+  /** writeEntryIfOwned's answer (false = the lock file was replaced). */
+  writeOwned?: boolean
   startAgo?: number
   acquireTakes?: number
   pin?: unknown
@@ -55,14 +59,16 @@ async function run(opts: {
     acquireBridgeLock: async (timeoutMs: number) => {
       r.acquireTimeouts.push(timeoutMs)
       t += opts.acquireTakes ?? 0
-      return opts.lockFree === false ? null : { token: 'h' }
+      if (opts.lockFail) return opts.lockFail
+      if (opts.lockFree === false) return { ok: false, reason: 'busy' }
+      return { ok: true, handle: { fd: 3, file: 'f' } }
     },
     releaseBridgeLock: () => {},
     readState: () => (opts.prior ? { k: opts.prior } : {}),
     shouldProbe: opts.prior ? realShouldProbe : () => true,
     writeEntryIfOwned: (_k: string, entry: { verdict: string; reason: string }) => {
       r.entries.push(entry)
-      return true
+      return opts.writeOwned !== false
     },
     callMemoryBridgeStatus: async (_l: string, _ms: number, generateMs?: () => number) => {
       r.statusCalls += 1
@@ -130,6 +136,38 @@ describe('runProbe: the lock wait is inside the one deadline', () => {
     const r = await run({ acquireTakes: 30_000, prior: old })
     expect(r.statusCalls).toBeGreaterThan(0)
     expect(r.entries.map((e) => e.verdict)).toEqual(['healthy'])
+  })
+})
+
+describe('runProbe: a lock that was not acquired is logged by its own cause (B5)', () => {
+  const NOT_PROBED = (r: Run) => {
+    expect(r.code).toBe(0)
+    expect(r.statusCalls).toBe(0)
+    expect(r.entries).toEqual([])
+  }
+  it('B5a busy: logs "another probe is live", exits 0 without probing', async () => {
+    const r = await run({ lockFail: { ok: false, reason: 'busy' } })
+    NOT_PROBED(r)
+    expect(r.log.join('\n')).toContain('another probe is live')
+  })
+  it('B5b no-tool: logs the missing tool, not "another probe is live"; exits 0 without probing', async () => {
+    const r = await run({ lockFail: { ok: false, reason: 'no-tool' } })
+    NOT_PROBED(r)
+    expect(r.log.join('\n')).toContain('no kernel lock tool')
+    expect(r.log.join('\n')).not.toContain('another probe is live')
+  })
+  it('B5c error: logs the detail, not "another probe is live"; exits 0 without probing', async () => {
+    const r = await run({
+      lockFail: { ok: false, reason: 'error', detail: 'flock exited with status 7' },
+    })
+    NOT_PROBED(r)
+    expect(r.log.join('\n')).toContain('flock exited with status 7')
+    expect(r.log.join('\n')).not.toContain('another probe is live')
+  })
+  it('B6 (caller): a write refused because the lock file was replaced is logged as lock-lost', async () => {
+    const r = await run({ writeOwned: false })
+    expect(r.log.join('\n')).toContain('lock-lost')
+    expect(r.code).toBe(0)
   })
 })
 

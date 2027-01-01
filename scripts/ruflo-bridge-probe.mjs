@@ -12,9 +12,9 @@
 // and reason atomically to `~/.skillsmith/ruflo-bridge.state`.
 //
 // Invoked from `.husky/post-merge`, OUTSIDE its lockfile conditional (D1.1),
-// bounded to SIGKILL at 65s — strictly inside this module's own 120s
-// lock-stale window; LOCK_STALE_MS and the kill deadline are related by
-// construction, see ruflo-bridge-state.ts. The hook wraps this with GNU
+// bounded to SIGKILL at 65s. The bridge lock is a kernel lock (SMI-7368), so
+// the kernel frees it when that SIGKILL ends the process; there is no stale
+// window to keep the kill inside, see ruflo-bridge-state.ts. The hook wraps this with GNU
 // `timeout -k 5 60` (or `gtimeout`) when available, falling back to a
 // job-control SIGTERM/SIGKILL watchdog with the same 60s/65s timing when
 // neither is on PATH — measured: stock macOS has NEITHER by default, so a
@@ -187,12 +187,24 @@ export async function runProbe(d) {
   // The lock wait is inside the one deadline: a live holder past it means this
   // process logs and exits before the hook's SIGTERM, instead of being killed
   // mid-wait with nothing written (the holder writes the state).
-  const handle = await d.acquireBridgeLock(budget.remaining())
-  if (!handle) {
-    log('lock not acquired within budget — another probe is live; exiting without probing')
+  const lock = await d.acquireBridgeLock(budget.remaining())
+  if (!lock.ok) {
+    // SMI-7368: each failure names its own cause. A missing tool or a failing
+    // lock file is permanent, not contention, and must not read as "another
+    // probe is live". All three exit 0 without probing (the hook must not fail).
+    if (lock.reason === 'busy') {
+      log('lock not acquired within budget — another probe is live; exiting without probing')
+    } else if (lock.reason === 'no-tool') {
+      log(
+        'no kernel lock tool (flock or lockf with the fd form) is available — cannot take the bridge lock; exiting without probing'
+      )
+    } else {
+      log(`kernel lock error: ${lock.detail ?? 'unknown'} — exiting without probing`)
+    }
     d.flushLog(logLines)
     return 0
   }
+  const handle = lock.handle
 
   try {
     const prior = d.readState()[key] ?? null
@@ -310,7 +322,7 @@ export async function runProbe(d) {
 
     const wrote = d.writeEntryIfOwned(key, entry, handle)
     if (!wrote) {
-      log('write refused — this probe no longer owns the lock (a replacement took over)')
+      log('lock-lost: the lock file was replaced while this probe ran; the verdict was not written')
     }
     return exitCode
   } finally {

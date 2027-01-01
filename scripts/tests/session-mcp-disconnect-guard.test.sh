@@ -225,21 +225,62 @@ done
 
 # ----------------------------------------------------------------------
 # Test 12 (pr-reviewer PR-12 finding): fail-soft on a genuine lock-acquisition
-# timeout, distinct from Test 11's directory-creation failure -- here the lock
-# dir already exists with a live owner (our own PID, guaranteed alive), so
-# the guard's underlying `record` call cannot acquire it within the timeout
-# and must skip persistence while still emitting systemMessage.
+# timeout, distinct from Test 11's directory-creation failure -- here another
+# process holds the kernel lock on the lock file, so the guard's underlying
+# `record` call cannot acquire it within the timeout and must skip persistence
+# (logging why) while still emitting systemMessage.
+#
+# The holder is `flock -o <file> sleep 30` / `lockf -k <file> sleep 30`: the
+# lock is on the holder's own descriptor (flock -o closes it in the child), so
+# killing the holder frees the lock at once. Readiness is not a sleep: wait
+# (up to ~5 s) until the lock file exists AND a non-blocking acquire exits
+# with the tool's busy status.
 # ----------------------------------------------------------------------
 {
   HOME_DIR=$(tmp_home)
-  mkdir -p "$HOME_DIR/.skillsmith/mcp-disconnect.state.lock"
-  echo "$$" > "$HOME_DIR/.skillsmith/mcp-disconnect.state.lock/owner"
+  mkdir -p "$HOME_DIR/.skillsmith"
+  LOCK_FILE="$HOME_DIR/.skillsmith/mcp-disconnect.state.flock"
+  if command -v flock >/dev/null 2>&1; then
+    flock -o "$LOCK_FILE" sleep 30 &
+  else
+    lockf -k "$LOCK_FILE" sleep 30 &
+  fi
+  HOLDER_PID=$!
+  # Held only when the non-blocking acquire exits with the tool's own busy
+  # status (flock 1, lockf 75): any other failure is not proof of a holder.
+  lock_is_held() {
+    [ -e "$LOCK_FILE" ] || return 1
+    local rc=0
+    if command -v flock >/dev/null 2>&1; then
+      flock -n "$LOCK_FILE" true || rc=$?
+      [ "$rc" -eq 1 ]
+    else
+      lockf -s -t 0 "$LOCK_FILE" true || rc=$?
+      [ "$rc" -eq 75 ]
+    fi
+  }
+  HELD=no
+  tries=0
+  while [ "$tries" -lt 50 ]; do
+    if lock_is_held; then
+      HELD=yes
+      break
+    fi
+    sleep 0.1
+    tries=$((tries + 1))
+  done
+  assert_eq "lock-timeout-holder-ready" "yes" "$HELD"
   OUT=$(run_hook "mcp__skillsmith__search" "transport closed" \
     "SKILLSMITH_MCP_DISCONNECT_HOME=$HOME_DIR" \
     "SKILLSMITH_MCP_DISCONNECT_LOCK_ACQUIRE_TIMEOUT_MS=200")
   assert_contains "lock-timeout-still-warns" '"systemMessage"' "$OUT"
   COUNT=$(state_total_count "$HOME_DIR/.skillsmith/mcp-disconnect.state" "skillsmith")
   assert_eq "lock-timeout-does-not-persist" "0" "$COUNT"
+  SKIP_LOG=$(cat "$HOME_DIR"/.skillsmith/logs/mcp-disconnect-*.log 2>/dev/null || true)
+  assert_contains "lock-timeout-skip-logged" "skipped write: lock timeout recording disconnect" "$SKIP_LOG"
+  pkill -P "$HOLDER_PID" 2>/dev/null || true
+  kill "$HOLDER_PID" 2>/dev/null || true
+  wait "$HOLDER_PID" 2>/dev/null || true
   rm -rf "$HOME_DIR"
 }
 

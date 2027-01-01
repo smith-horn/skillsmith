@@ -8,9 +8,10 @@
  * fires on every merging pull, per worktree, against one singleton served
  * service (D1.3 of the spec below). That makes two of its invocations able to
  * genuinely race, so the lock here is real (acquired before the probe, held
- * through classification and the atomic write, token-validated at rename
- * time), in the `mcp-disconnect-state.ts` manner rather than the sibling
- * modules' fire-and-forget pattern.
+ * through classification and the atomic write, revalidated at rename
+ * time), rather than the sibling modules' fire-and-forget pattern. SMI-7368
+ * (ADR-187): the lock is a kernel file lock (`kernel-lock.ts`), not a
+ * directory plus owner PID, so there is no stale-holder reclaim to get wrong.
  *
  * Two axes, never collapsed into one (the defect this delta's correction-of-
  * record section names, and A5.5.2 round-4 finding 3): the detector's VERDICT
@@ -42,9 +43,16 @@
  * moved.
  */
 
-import { mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { mkdirSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
+
+import {
+  acquireKernelLock,
+  kernelLockStillHeld,
+  releaseKernelLock,
+  type KernelLockDeps,
+} from './kernel-lock.js'
 
 /** Re-export the shared main-repo key resolver — callers import from here, not autoheal-state. */
 export { resolveMainRepoKey } from './autoheal-state.js'
@@ -76,18 +84,6 @@ export const LIVENESS_DAYS_VAR = 'SKILLSMITH_RUFLO_LIVENESS_DAYS'
 
 /** D1.3: debounce window on the entry's own `evaluatedAt` before a new probe re-runs. */
 export const DEBOUNCE_MS = 24 * 60 * 60 * 1000
-
-/**
- * D1.3: the lock is held before the probe and through the atomic write.
- * Reclaim requires BOTH this age AND the recorded holder being independently
- * confirmed dead (liveness-verified, `mcp-disconnect-state.ts`'s pattern) —
- * age alone never reclaims a live holder. Must stay strictly ABOVE the
- * writer's SIGKILL deadline (65s, via `.husky/post-merge`'s `timeout -k 5 60`
- * / `gtimeout` / job-control-watchdog fallback — see that hook): the kill
- * deadline and this threshold are related by construction, not chosen
- * independently, and changing either requires re-checking the other (D1.3).
- */
-export const LOCK_STALE_MS = 120_000
 
 // ---- Entry/state shape (SMI-6744 A5.5.2(b)/(c) delta) ---------------------
 // Split into `ruflo-bridge-state.entry.ts` to stay under this repo's
@@ -122,8 +118,12 @@ export function resolveBridgeLogPath(now: Date): string {
 export function resolveBridgePayloadPath(): string {
   return join(resolveBridgeStateDir(), 'ruflo-bridge-payload.json')
 }
-function resolveLockDirPath(): string {
-  return `${resolveBridgeStatePath()}.lock`
+/**
+ * The kernel lock file. The pre-SMI-7368 `<state>.lock` directory is never
+ * read, reclaimed or removed: a leftover one blocks nothing.
+ */
+export function resolveBridgeLockPath(): string {
+  return `${resolveBridgeStatePath()}.flock`
 }
 
 // ---- Reader: two-axis result, never collapsing a parse failure into "no entry" ----
@@ -175,154 +175,52 @@ export function readState(path: string = resolveBridgeStatePath()): BridgeState 
   return raw.ok ? raw.state : {}
 }
 
-// ---- Writer: single-flight lock, ownership token, atomic write -----------
+// ---- Writer: single-flight kernel lock, atomic write ----------------------
 
+/** A held lock: the fd and the lock file path it must still be. */
 export interface BridgeLockHandle {
-  token: string
-  lockDir: string
+  fd: number
+  file: string
 }
 
-function isProcessAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0)
-    return true
-  } catch (err) {
-    return (err as NodeJS.ErrnoException)?.code === 'EPERM' // exists, owned by another user
-  }
-}
-
-function readOwner(lockDir: string): { pid: number; token: string } | null {
-  try {
-    const raw = readFileSync(join(lockDir, 'owner'), 'utf8').trim()
-    const sp = raw.indexOf(' ')
-    if (sp < 0) return null
-    const pid = Number(raw.slice(0, sp))
-    const token = raw.slice(sp + 1)
-    if (!Number.isFinite(pid) || !token) return null
-    return { pid, token }
-  } catch {
-    return null
-  }
-}
-
-function tryAcquireOnce(lockDir: string, token: string): boolean {
-  try {
-    mkdirSync(lockDir)
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException)?.code !== 'EEXIST') throw err
-    return false
-  }
-  try {
-    writeFileSync(join(lockDir, 'owner'), `${process.pid} ${token}`)
-  } catch {
-    // Non-fatal: a failed owner-file write just means a future stale-reclaim
-    // check can't verify liveness and will correctly refuse to reclaim (fail
-    // toward "don't steal it"), matching mcp-disconnect-state.ts's precedent.
-  }
-  return true
-}
-
-/** D1.3: age AND an independently-confirmed-dead holder — age alone never reclaims a live holder. */
-function maybeReclaimStale(lockDir: string, staleMs: number): void {
-  let ageMs: number
-  try {
-    ageMs = Date.now() - statSync(lockDir).mtimeMs
-  } catch {
-    return // lock vanished between our failed mkdir and this stat — fine, the next loop retries mkdir
-  }
-  if (ageMs <= staleMs) return
-  const owner = readOwner(lockDir)
-  if (!owner || isProcessAlive(owner.pid)) return // can't verify liveness, or still alive — never reclaim
-
-  // Rename-then-validate, because read-then-delete is a TOCTOU the code gate
-  // found: between reading the owner above and removing the directory, another
-  // contender can reclaim the lock and install its own LIVE one, and the
-  // delete then destroys that replacement rather than the stale holder we
-  // judged.
-  //
-  // A rename is atomic, so of two contenders exactly one wins it and the loser
-  // gets ENOENT instead of deleting a lock it never judged. That alone does not
-  // close the replacement case — we could still have moved a live replacement
-  // rather than the stale holder — so the moved directory is validated in
-  // quarantine, where no other caller can reach it, and **restored** if it
-  // turns out not to be the holder we decided about. A holder whose lock is
-  // briefly absent fails safe: its own pre-rename ownership check reads no
-  // owner and aborts the write, which is the direction we want it to err in.
-  const quarantine = `${lockDir}.stale.${process.pid}.${Date.now().toString(36)}`
-  try {
-    renameSync(lockDir, quarantine)
-  } catch {
-    return // another caller moved or removed it first — the next loop retries mkdir
-  }
-  const moved = readOwner(quarantine)
-  if (moved && moved.pid !== owner.pid) {
-    // We moved a replacement, not the stale holder. Put it back and leave the
-    // field to whoever owns it now.
-    try {
-      renameSync(quarantine, lockDir)
-    } catch {
-      // Restore lost a race against a fresh mkdir. The live path is occupied
-      // again either way, so dropping the quarantined copy is correct.
-      try {
-        rmSync(quarantine, { recursive: true, force: true })
-      } catch {
-        /* nothing further to do — the next loop retries mkdir */
-      }
-    }
-    return
-  }
-  try {
-    rmSync(quarantine, { recursive: true, force: true })
-  } catch {
-    // quarantined and out of the live path; a leftover directory there blocks
-    // nothing, and the next loop retries mkdir regardless
-  }
-}
+export type BridgeLockResult =
+  | { ok: true; handle: BridgeLockHandle }
+  | { ok: false; reason: 'busy' }
+  | { ok: false; reason: 'no-tool' }
+  | { ok: false; reason: 'error'; detail: string }
 
 /**
  * Acquire the single-flight probe lock. `timeoutMs` bounds how long this call
- * waits for a live holder to finish — NOT the stale-reclaim threshold, which
- * is `staleMs` (defaults to {@link LOCK_STALE_MS}). The git hook's own
- * 60s-timeout/65s-SIGKILL wrapper around the whole writer process is the
- * outer bound that makes a stuck acquire harmless to the caller.
+ * waits for a live holder to finish. A failure says why: `busy` (another probe
+ * holds it), `no-tool` (no flock/lockf on this machine) or `error` (the tool
+ * or the lock file failed). The git hook's own 60s-timeout/65s-SIGKILL wrapper
+ * around the whole writer process is the outer bound.
  */
 export async function acquireBridgeLock(
   timeoutMs = 65_000,
-  pollMs = 20,
-  staleMs = LOCK_STALE_MS
-): Promise<BridgeLockHandle | null> {
-  const lockDir = resolveLockDirPath()
-  mkdirSync(dirname(lockDir), { recursive: true })
-  const token = `${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}`
-  const deadline = Date.now() + timeoutMs
-  for (;;) {
-    if (tryAcquireOnce(lockDir, token)) {
-      // Re-verify ownership immediately (TOCTOU: a racer could have reclaimed
-      // and re-acquired in the gap between our mkdir and this read).
-      const owner = readOwner(lockDir)
-      if (owner && owner.token === token) return { token, lockDir }
-      return null
+  deps?: Partial<KernelLockDeps>
+): Promise<BridgeLockResult> {
+  const file = resolveBridgeLockPath()
+  try {
+    mkdirSync(dirname(file), { recursive: true })
+  } catch (err) {
+    return {
+      ok: false,
+      reason: 'error',
+      detail: `cannot create the state directory: ${(err as NodeJS.ErrnoException)?.code ?? err}`,
     }
-    maybeReclaimStale(lockDir, staleMs)
-    if (Date.now() >= deadline) return null
-    await sleep(pollMs)
   }
+  const r = await acquireKernelLock(file, timeoutMs, deps)
+  return r.ok ? { ok: true, handle: { fd: r.fd, file } } : r
 }
 
-/** Whether `handle` is still the recorded owner — call immediately before the atomic rename (D1.3). */
+/** Whether `handle` is still the file at its path -- call immediately before the atomic rename. */
 export function bridgeLockStillHeld(handle: BridgeLockHandle): boolean {
-  const owner = readOwner(handle.lockDir)
-  return owner !== null && owner.token === handle.token
+  return kernelLockStillHeld(handle.fd, handle.file)
 }
 
 export function releaseBridgeLock(handle: BridgeLockHandle): void {
-  if (bridgeLockStillHeld(handle)) {
-    try {
-      rmSync(handle.lockDir, { recursive: true, force: true })
-    } catch {
-      // best-effort
-    }
-  }
+  releaseKernelLock(handle.fd)
 }
 
 /**
@@ -345,12 +243,10 @@ export function shouldProbe(
 
 /**
  * Atomic (temp + rename) write of a single entry, preserving other keys —
- * BUT aborts without writing if `handle`'s token no longer holds (D1.3's
- * takeover defence: a holder paused past {@link LOCK_STALE_MS} can be
- * displaced by a replacement, and must not be able to overwrite the
- * replacement's write on resume). The token is re-read immediately before
- * the rename, not merely at call entry, to keep the race window as small as
- * possible. No "keep-worst" special-casing — D1.3 withdrew that design
+ * BUT aborts without writing if `handle` is no longer the lock file at its
+ * path (SMI-7368: the file was unlinked or replaced, so another process may
+ * hold the new one and must not be overwritten). The identity is re-checked
+ * immediately before the rename, not merely at call entry. No "keep-worst" special-casing — D1.3 withdrew that design
  * (it was unnecessary once the lock spans probe-through-write, and harmful:
  * it would latch a false degradation with no clearing rule). The first
  * successful write past the debounce window always writes what it measured,
@@ -403,10 +299,6 @@ export {
 } from './ruflo-bridge-state.render.js'
 
 // ---- internal helpers --------------------------------------------------
-
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms))
-}
 
 function ymdLocal(d: Date): string {
   const y = d.getFullYear()

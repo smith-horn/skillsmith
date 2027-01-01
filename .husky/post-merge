@@ -146,10 +146,10 @@ fi
 # has gone 15+ days with no package-lock.json change at all — nesting the
 # probe inside it would starve it for just as long. Host-resolved key (D3 —
 # `resolveMainRepoKey()` inside the probe, never a container-side
-# computation), single-flight lock (`~/.skillsmith/ruflo-bridge.state.lock`),
-# 24h debounce on the entry's own `evaluatedAt`. SIGKILL at 65s, strictly
-# inside the probe's own 120s lock-stale window — the two are related by
-# construction; changing one means re-checking the other.
+# computation), single-flight kernel lock (`~/.skillsmith/ruflo-bridge.state.flock`,
+# SMI-7368), 24h debounce on the entry's own `evaluatedAt`. SIGKILL at 65s;
+# the kernel frees the lock when that kill ends the probe, so no stale
+# window bounds the deadline.
 #
 # Husky invokes this hook under `sh -e` regardless of the shebang above (see
 # the `set +e` note at the top of this file, SMI-6967) -- that `set +e` is
@@ -182,9 +182,8 @@ if [ "${SKILLSMITH_RUFLO_PROBE_DISABLE:-}" != "1" ] && command -v node > /dev/nu
     "$_RUFLO_BRIDGE_TIMEOUT_BIN" -k 5 60 $_RUFLO_BRIDGE_CMD >/dev/null 2>&1
   else
     # Job-control fallback (no GNU timeout/gtimeout available): launch in its
-    # own process group, watchdog SIGTERMs at 60s and SIGKILLs at 65s — same
-    # 65s-inside-120s relationship as the GNU-timeout path above, just
-    # enforced by hand. `set -m` makes `$!` a process-group leader so `kill
+    # own process group, watchdog SIGTERMs at 60s and SIGKILLs at 65s — the
+    # same deadlines as the GNU-timeout path above, just enforced by hand. `set -m` makes `$!` a process-group leader so `kill
     # -SIG "-$PID"` reaches the whole group, not only the shell wrapper.
     set -m
     $_RUFLO_BRIDGE_CMD >/dev/null 2>&1 &
