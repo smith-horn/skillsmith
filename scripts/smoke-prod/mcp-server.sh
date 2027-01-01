@@ -104,7 +104,7 @@ check_mcp_server_version_exits_zero() {
     report_fail "mcp-server-published" "check_mcp_server_version_exits_zero" "skillsmith-mcp --version (cached install)" "exit 0" "exit $rc: $snippet" "$ms"
     return 1
   fi
-  if ! printf '%s' "$out" | grep -qE '[0-9]+\.[0-9]+\.[0-9]+'; then
+  if ! grep -qE '[0-9]+\.[0-9]+\.[0-9]+' <<<"$out"; then
     report_fail "mcp-server-published" "check_mcp_server_version_exits_zero" "skillsmith-mcp --version (cached install)" "semver" "${out:0:80}" "$ms"
     return 1
   fi

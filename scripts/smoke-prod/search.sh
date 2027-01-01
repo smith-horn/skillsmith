@@ -255,7 +255,7 @@ check_recommend_fallback_2char() {
       ;;
     401)
       # SMI-5370-style structured trial-exhausted 401 == function alive.
-      if printf '%s' "$body" | grep -Eq '"signupUrl"|"trialUsed"|Free trial'; then
+      if grep -Eq '"signupUrl"|"trialUsed"|Free trial' <<<"$body"; then
         smoke_warn "check_recommend_fallback_2char: trial-exhausted 401 (structured) -- soft pass"
         report_pass "edge-fn-fuzzy-search" "check_recommend_fallback_2char" "$url" "$ms"
         return 0

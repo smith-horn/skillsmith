@@ -220,7 +220,7 @@ check_private_registry_get_requires_jwt() {
     return 1
   fi
 
-  if ! printf '%s' "$headers" | grep -qi '^cache-control: *no-store$'; then
+  if ! grep -qi '^cache-control: *no-store$' <<<"$headers"; then
     report_fail "edge-fn-private-registry-get" "check_private_registry_get_requires_jwt" "$url" "401 + Cache-Control: no-store" "401 (Cache-Control: no-store missing)" "$ms"
     return 1
   fi
@@ -287,7 +287,7 @@ check_registry_sync_requires_team_tier() {
     code=$(printf '%s' "$body" | python3 -c "import sys,json; d=json.load(sys.stdin).get('details') or {}; print(d.get('code',''))" 2>/dev/null || echo "")
   else
     code=""
-    if printf '%s' "$body" | grep -q '"code"[[:space:]]*:[[:space:]]*"tier_not_entitled"'; then
+    if grep -q '"code"[[:space:]]*:[[:space:]]*"tier_not_entitled"' <<<"$body"; then
       code="tier_not_entitled"
     fi
   fi

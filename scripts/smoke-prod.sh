@@ -61,11 +61,12 @@ while [ $# -gt 0 ]; do
 done
 
 # ---- skip-smoke marker -------------------------------------------------
-if [ -n "${SMOKE_PR_BODY:-}" ] && printf '%s' "$SMOKE_PR_BODY" | grep -q '\[skip-smoke\]'; then
+if [ -n "${SMOKE_PR_BODY:-}" ] && smoke_skip_marker_present "$SMOKE_PR_BODY"; then
   smoke_log "PR body contains [skip-smoke] — exit 2"
   exit 2
 fi
-if git log -1 --pretty=%B 2>/dev/null | grep -q '\[skip-smoke\]'; then
+msg=$(git log -1 --pretty=%B 2>/dev/null) || msg=""
+if smoke_skip_marker_present "$msg"; then
   smoke_log "merge commit contains [skip-smoke] — exit 2"
   exit 2
 fi

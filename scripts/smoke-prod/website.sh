@@ -863,7 +863,7 @@ check_skills_search_edge_fn() {
       ;;
     401)
       # SMI-5370: a structured trial-exhausted 401 == function alive (see header).
-      if printf '%s' "$body" | grep -Eq '"signupUrl"|"trialUsed"|Free trial'; then
+      if grep -Eq '"signupUrl"|"trialUsed"|Free trial' <<<"$body"; then
         smoke_warn "check_skills_search_edge_fn: trial-exhausted 401 (structured) -- soft pass"
         report_pass "website-skills-page" "check_skills_search_edge_fn" "$url" "$ms"
         return 0
@@ -1009,7 +1009,7 @@ check_status_page_renders() {
 # environment, python3 already is (used extensively above).
 check_status_rss_feed_well_formed() {
   local url="${SMOKE_WEBSITE_URL}/status.rss.xml"
-  local t0 t1 ms resp status body content_type parse_ok
+  local t0 t1 ms resp status body hdrs content_type parse_ok
   t0=$(now_ms)
   resp=$(with_retry http_body GET "$url") || true
   t1=$(now_ms)
@@ -1022,8 +1022,8 @@ check_status_rss_feed_well_formed() {
     return 1
   fi
 
-  content_type=$(curl --silent --max-time "$SMOKE_HTTP_TIMEOUT" -D - -o /dev/null "$url" 2>/dev/null \
-    | tr -d '\r' | awk -F': ' 'tolower($1)=="content-type"{print $2; exit}')
+  hdrs=$(curl --silent --max-time "$SMOKE_HTTP_TIMEOUT" -D - -o /dev/null "$url" 2>/dev/null) || true
+  content_type=$(awk -F': ' '{sub(/\r$/, "")} tolower($1)=="content-type"{print $2; exit}' <<<"$hdrs")
   if ! assert_contains "$content_type" "xml" "status-rss-content-type"; then
     report_fail "website-status-page" "check_status_rss_feed_well_formed" "$url" "*/xml content-type" "$content_type" "$ms"
     return 1

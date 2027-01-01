@@ -114,6 +114,15 @@ smoke_trunc_bytes() {
   printf '%s' "${1:0:$2}"
 }
 
+# smoke_skip_marker_present TEXT
+# Returns 0 when TEXT contains the literal [skip-smoke] marker. A here-string,
+# not `printf | grep -q`: grep -q exits at the first match, and under
+# pipefail a writer still writing then fails with SIGPIPE (141), so a large
+# body with the marker near the top read as "no marker" (SMI-7365).
+smoke_skip_marker_present() {
+  grep -q '\[skip-smoke\]' <<<"$1"
+}
+
 # ---- assertions ----------------------------------------------------------
 
 assert_eq() {

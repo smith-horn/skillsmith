@@ -95,7 +95,7 @@ check_api_proxy_header_fidelity() {
 
   # Backward direction: the rate limiter's response headers must survive the
   # trip back through the proxy.
-  if ! printf '%s' "$headers" | grep -iq '^x-ratelimit-limit:'; then
+  if ! grep -iq '^x-ratelimit-limit:' <<<"$headers"; then
     report_fail "$surface" "$check" "$url" \
       "x-ratelimit-limit header present" "missing (response headers dropped)" "$ms"
     return 1

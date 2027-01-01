@@ -49,6 +49,13 @@
  *     now takes the first line with a parameter expansion; one test drives
  *     with_retry with a body larger than the pipe buffer, and a static guard
  *     keeps `| head` out of the smoke-prod scripts.
+ *
+ * SMI-7365 NO PIPE INTO ANY EARLY-EXIT READER: the guard now uses a small
+ *     shell lexer (_lib/early-exit-pipe-scanner.ts, case table in
+ *     early-exit-pipe-scanner.test.ts) and also bans pipes into `grep -q/-m/-l`,
+ *     `sed …q` and `awk …exit`; the 12 sites it found use here-strings. The
+ *     `[skip-smoke]` decision moved into lib.sh's smoke_skip_marker_present,
+ *     tested here with a fake reader that exits before reading.
  */
 import { describe, it, expect } from 'vitest'
 import { execFileSync, spawnSync } from 'node:child_process'
@@ -56,6 +63,7 @@ import { readFileSync, readdirSync, writeFileSync, rmSync } from 'node:fs'
 import { dirname, resolve, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { tmpdir } from 'node:os'
+import { findEarlyExitPipes } from './_lib/early-exit-pipe-scanner.js'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const SMOKE_PROD_DIR = resolve(__dirname, '..', 'smoke-prod')
@@ -274,64 +282,104 @@ describe('smoke-prod/lib.sh — smoke_trunc_bytes (SMI-7363)', () => {
   })
 })
 
-describe('smoke-prod scripts never pipe into head (SMI-7363)', () => {
-  // Scans the whole source, not line by line: a pipe split across lines
-  // (`... |` then `head -n1` on the next line, or a `\` continuation) is the
-  // same SIGPIPE hazard. Also catches `|&`, wrapper words (`command head`,
-  // `env -i head`, `stdbuf -o0 head`), path-qualified, quoted and `\head`.
-  // Comment-only lines are blanked first, keeping line numbers for the report.
-  // This is a text heuristic, not a shell parser: the behaviour test above is
-  // what proves with_retry survives; this keeps the known shapes out.
-  const SEP = String.raw`(?:\s|\\\n)`
-  const WRAP = String.raw`(?:(?:command|exec|builtin|env|nohup|stdbuf|time)${SEP}+(?:-\S*${SEP}+)*)*`
-  const HEAD_PIPE = new RegExp(
-    String.raw`\|&?${SEP}*${WRAP}\\?["']?(?:[^\s|;&()'"]*/)?head["']?(?=[\s;|&)]|$)`,
-    'g'
-  )
-  const findHeadPipes = (src: string): number[] => {
-    const code = src
-      .split('\n')
-      .map((line) => (line.trimStart().startsWith('#') ? '' : line))
-      .join('\n')
-    return [...code.matchAll(HEAD_PIPE)].map((m) => code.slice(0, m.index).split('\n').length)
-  }
-  it('the scanner catches the shapes it guards against', () => {
-    expect(findHeadPipes(`first=$(printf '%s' "$out" | head -n1)`)).toEqual([1])
-    expect(findHeadPipes(`x=$(printf '%s' "$b" | tr -d '\\n' |head -c 500)`)).toEqual([1])
-    expect(findHeadPipes(`a=1\nfirst=$(printf '%s' "$out" |\n  head -n1)`)).toEqual([2])
-    expect(findHeadPipes(`first=$(printf '%s' "$out" \\\n  | head -n1)`)).toEqual([2])
-    expect(findHeadPipes(`first=$(printf '%s' "$out" | \\\n  head -n1)`)).toEqual([1])
-    for (const bypass of [
-      `x=$(printf '%s' "$out" | command head -n1)`,
-      `x=$(printf '%s' "$out" | /usr/bin/head -n1)`,
-      `x=$(printf '%s' "$out" | "head" -n1)`,
-      `x=$(printf '%s' "$out" | \\head -n1)`,
-      `x=$(printf '%s' "$out" | env -i head -n1)`,
-      `x=$(printf '%s' "$out" | stdbuf -o0 head -n1)`,
-      `x=$(printf '%s' "$out" |& head -n1)`,
-    ]) {
-      expect(findHeadPipes(bypass), bypass).toEqual([1])
-    }
-    expect(findHeadPipes(`status=\${resp%%$'\\n'*}`)).toEqual([])
-    expect(findHeadPipes(`  # a comment may say | head -n1`)).toEqual([])
-    expect(findHeadPipes(`x | headers_parse; curl --head "$u"; y | tail -n1`)).toEqual([])
-  })
-
-  it('finds no `| head` in scripts/smoke-prod.sh or scripts/smoke-prod/*.sh', () => {
+describe('smoke-prod scripts never pipe into an early-exit reader (SMI-7363, SMI-7365)', () => {
+  // The scanner is a small shell lexer plus per-reader argv rules; its case
+  // table is early-exit-pipe-scanner.test.ts. It is a text scanner, not a
+  // shell: the behaviour tests (with_retry above, smoke_skip_marker_present
+  // below) are what prove the shipped scripts; this keeps known shapes out.
+  it('finds none in scripts/smoke-prod.sh or scripts/smoke-prod/*.sh', () => {
     const files = [
       SMOKE_PROD_SH,
       ...readdirSync(SMOKE_PROD_DIR)
         .filter((f) => f.endsWith('.sh'))
         .map((f) => join(SMOKE_PROD_DIR, f)),
     ]
-    // Presence control: lib.sh and website.sh are both in the scanned set.
+    // Presence controls: the scanned set is the whole smoke tree, not an
+    // empty or wrong directory, and the scanner flags a known shape in this run.
+    expect(files.length).toBeGreaterThanOrEqual(14)
+    expect(files).toContain(SMOKE_PROD_SH)
     expect(files).toContain(LIB_SH)
     expect(files).toContain(join(SMOKE_PROD_DIR, 'website.sh'))
+    expect(findEarlyExitPipes(`x=$(printf '%s' "$b" | grep -q y)`)).toHaveLength(1)
     const offenders = files.flatMap((f) => {
       const lines = readFileSync(f, 'utf-8').split('\n')
-      return findHeadPipes(lines.join('\n')).map((n) => `${f}:${n}: ${lines[n - 1].trim()}`)
+      return findEarlyExitPipes(lines.join('\n')).map(
+        (h) => `${f}:${h.line}: ${h.reader}: ${(lines[h.line - 1] ?? '').trim()}`
+      )
     })
     expect(offenders.join('\n')).toBe('')
+  })
+})
+
+describe('smoke-prod/lib.sh — smoke_skip_marker_present (SMI-7365)', () => {
+  const runLib = (body: string, env: Record<string, string> = {}) =>
+    spawnSync('bash', ['-c', body], {
+      encoding: 'utf-8',
+      env: { ...process.env, LIB_SH, ...env },
+      maxBuffer: 4 * 1024 * 1024,
+    })
+
+  it('returns 0 only when the text holds the literal [skip-smoke] marker', () => {
+    const r = runLib(`
+      set -euo pipefail
+      . "$LIB_SH"
+      for t in "$(printf 'fix: thing\\n\\n[skip-smoke] docs only')" "[skip-smoke]" \\
+               "skip-smoke" "[skip smoke]" "s" ""; do
+        if smoke_skip_marker_present "$t"; then printf '1'; else printf '0'; fi
+      done
+    `)
+    expect({ status: r.status, stderr: r.stderr }).toEqual({ status: 0, stderr: '' })
+    expect(r.stdout).toBe('110000')
+  })
+
+  // Deterministic red test. A fake grep (a shell function, so no PATH lookup
+  // or hash table is involved) returns 0 at once without reading stdin. With
+  // a 1 MB argument the pipe form's writer always blocks on the full pipe
+  // and then takes EPIPE, so under pipefail the pipe form returns 141; the
+  // here-string form has no writer process and returns the reader's own 0.
+  // The inline pipe form is the instrument's own known-positive control.
+  it("returns the reader's own status when the reader exits before reading", () => {
+    const r = runLib(`
+      set -euo pipefail
+      . "$LIB_SH"
+      big=$(head -c 1000000 /dev/zero | tr '\\0' x)
+      grep() { return 0; }
+      set +e
+      printf '%s' "$big" | grep -q '\\[skip-smoke\\]'
+      pipe=$?
+      smoke_skip_marker_present "$big"
+      helper=$?
+      set -e
+      printf 'pipe=%s helper=%s' "$pipe" "$helper"
+    `)
+    expect({ status: r.status, stderr: r.stderr }).toEqual({ status: 0, stderr: '' })
+    expect(r.stdout).toBe('pipe=141 helper=0')
+  })
+
+  // Stress evidence only, not the red proof (SIGPIPE timing can let the old
+  // form pass on some platforms): a 300 KB multi-line body with the marker
+  // on line 1, real grep, 10 runs.
+  it('finds the marker on line 1 of a 300 KB body on every run', () => {
+    const r = runLib(`
+      set -euo pipefail
+      . "$LIB_SH"
+      filler=$(head -c 300000 /dev/zero | tr '\\0' x | fold -w 100)
+      body="[skip-smoke] first line"$'\\n'"$filler"
+      hits=0
+      for _ in 1 2 3 4 5 6 7 8 9 10; do
+        if smoke_skip_marker_present "$body"; then hits=$((hits + 1)); fi
+      done
+      printf 'lines=%s hits=%s' "$(printf '%s\\n' "$body" | wc -l | tr -d ' ')" "$hits"
+    `)
+    expect({ status: r.status, stderr: r.stderr }).toEqual({ status: 0, stderr: '' })
+    expect(r.stdout).toBe('lines=3001 hits=10')
+  })
+
+  it('smoke-prod.sh decides both skip checks through the helper', () => {
+    const src = codeOnly(readFileSync(SMOKE_PROD_SH, 'utf-8'))
+    expect(src.match(/smoke_skip_marker_present "\$SMOKE_PR_BODY"/g) ?? []).toHaveLength(1)
+    expect(src.match(/smoke_skip_marker_present "\$msg"/g) ?? []).toHaveLength(1)
+    expect(src).not.toMatch(/skip-smoke\\\]'/)
   })
 })
 
