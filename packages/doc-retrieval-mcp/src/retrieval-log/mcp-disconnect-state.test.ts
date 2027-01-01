@@ -678,9 +678,59 @@ describe('M5 readAndAckResult reports each failure as itself; the state file is 
     }
     const result = readAndAckResult('/fake/repo', 'skillsmith', failOpen)
     expect(result).toMatchObject({ status: 'lock-unavailable', cause: 'error' })
+    expect(result).not.toHaveProperty('inconclusive')
     const banner = renderDisconnectBannerResult('skillsmith', result)
     expect(banner).toContain('EACCES')
+    expect(banner).toContain('next: inspect')
+    expect(banner).not.toContain('next: retry')
     expect(banner).not.toContain('held the lock')
+    expect(readFileSync(resolveMcpDisconnectStatePath()).equals(before)).toBe(true)
+  })
+
+  it('M5d an inconclusive lock-tool check -> lock-unavailable/error, inconclusive, "next: retry" (not inspect)', () => {
+    freshHome()
+    const before = seed()
+    const savedTmp = process.env.TMPDIR
+    // A fresh PATH is a fresh detection-cache key, so the probe really runs; with
+    // no temp dir it cannot decide.
+    process.env.PATH = `${tmpDir('mcp-disconnect-m5d-path')}:${savedPath}`
+    process.env.TMPDIR = join(tmpDir('mcp-disconnect-m5d-tmp'), 'does-not-exist')
+    try {
+      const result = readAndAckResult('/fake/repo', 'skillsmith')
+      expect(result).toMatchObject({
+        status: 'lock-unavailable',
+        cause: 'error',
+        inconclusive: true,
+        detail: expect.stringContaining('cannot create a temp dir'),
+      })
+      const banner = renderDisconnectBannerResult('skillsmith', result)
+      expect(banner).toContain('inconclusive')
+      expect(banner).toContain('next: retry')
+      expect(banner).not.toContain('inspect')
+      expect(banner).not.toContain('held the lock')
+    } finally {
+      if (savedTmp === undefined) delete process.env.TMPDIR
+      else process.env.TMPDIR = savedTmp
+    }
+    expect(readFileSync(resolveMcpDisconnectStatePath()).equals(before)).toBe(true)
+  })
+
+  it('M5e a tool exit status (not busy) -> lock-unavailable/error, "next: inspect" (not retry)', () => {
+    freshHome()
+    const before = seed() // also caches detection for this PATH, so the fake reaches acquire
+    const exit7: Partial<KernelLockDeps> = {
+      spawnSync: () => ({ pid: 0, status: 7, signal: null }),
+    }
+    const result = readAndAckResult('/fake/repo', 'skillsmith', exit7)
+    expect(result).toMatchObject({
+      status: 'lock-unavailable',
+      cause: 'error',
+      detail: expect.stringContaining('status 7'),
+    })
+    expect(result).not.toHaveProperty('inconclusive')
+    const banner = renderDisconnectBannerResult('skillsmith', result)
+    expect(banner).toContain('next: inspect')
+    expect(banner).not.toContain('next: retry')
     expect(readFileSync(resolveMcpDisconnectStatePath()).equals(before)).toBe(true)
   })
 })
@@ -718,6 +768,10 @@ describe('M6 the lock file is replaced after acquire and before the write', () =
     }
     const result = readAndAckResult('/fake/repo', 'skillsmith', swapAtStat)
     expect(result).toMatchObject({ status: 'lock-unavailable', cause: 'error' })
+    expect(result).not.toHaveProperty('inconclusive')
+    const banner = renderDisconnectBannerResult('skillsmith', result)
+    expect(banner).toContain('next: inspect')
+    expect(banner).not.toContain('next: retry')
     expect(readFileSync(state).equals(before)).toBe(true)
   })
 })

@@ -233,7 +233,8 @@ done
 # The holder is `flock -o <file> sleep 30` / `lockf -k <file> sleep 30`: the
 # lock is on the holder's own descriptor (flock -o closes it in the child), so
 # killing the holder frees the lock at once. Readiness is not a sleep: wait
-# (up to ~5 s) until the lock file exists AND a non-blocking acquire fails.
+# (up to ~5 s) until the lock file exists AND a non-blocking acquire exits
+# with the tool's busy status.
 # ----------------------------------------------------------------------
 {
   HOME_DIR=$(tmp_home)
@@ -245,12 +246,17 @@ done
     lockf -k "$LOCK_FILE" sleep 30 &
   fi
   HOLDER_PID=$!
+  # Held only when the non-blocking acquire exits with the tool's own busy
+  # status (flock 1, lockf 75): any other failure is not proof of a holder.
   lock_is_held() {
     [ -e "$LOCK_FILE" ] || return 1
+    local rc=0
     if command -v flock >/dev/null 2>&1; then
-      ! flock -n "$LOCK_FILE" true
+      flock -n "$LOCK_FILE" true || rc=$?
+      [ "$rc" -eq 1 ]
     else
-      ! lockf -s -t 0 "$LOCK_FILE" true
+      lockf -s -t 0 "$LOCK_FILE" true || rc=$?
+      [ "$rc" -eq 75 ]
     fi
   }
   HELD=no

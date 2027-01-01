@@ -77,11 +77,18 @@ import { readRawState, type StateReadResult } from './state-read.js'
  * nothing is broken). `lock-unavailable` means the lock could not be used at
  * all: `no-tool` (no `flock`/`lockf` fd form on this host: permanent) or
  * `error` (the tool failed, or the lock file was replaced before the ack).
+ * `inconclusive` marks an `error` from a lock-tool check that could not
+ * decide (a hung or killed probe call, no temp dir): a retry may succeed.
  */
 export type McpDisconnectReadResult =
   | StateReadResult<McpDisconnectEntry>
   | { status: 'lock-timeout' }
-  | { status: 'lock-unavailable'; cause: 'no-tool' | 'error'; detail?: string }
+  | {
+      status: 'lock-unavailable'
+      cause: 'no-tool' | 'error'
+      detail?: string
+      inconclusive?: true
+    }
 
 /**
  * Complete field-by-field validator — every field {@link renderDisconnectBanner}
@@ -190,11 +197,10 @@ export function readAndAckResult(
     if (outcome.reason === 'busy') return { status: 'lock-timeout' }
     if (outcome.reason === 'no-tool') return { status: 'lock-unavailable', cause: 'no-tool' }
     // `error`, and `lock-lost` (the lock file was replaced before the ack)
-    return {
-      status: 'lock-unavailable',
-      cause: 'error',
-      detail: outcome.reason === 'lock-lost' ? 'lock-lost' : outcome.detail,
-    }
+    const detail = outcome.reason === 'lock-lost' ? 'lock-lost' : outcome.detail
+    return outcome.inconclusive
+      ? { status: 'lock-unavailable', cause: 'error', detail, inconclusive: true }
+      : { status: 'lock-unavailable', cause: 'error', detail }
   }
   return outcome.result
 }
@@ -220,7 +226,8 @@ function displayPath(p: string): string {
  * fault would send a developer chasing a problem that doesn't exist.
  * `lock-unavailable` is the opposite case and is worded as one: `no-tool`
  * names the missing `flock`/`lockf` fd form (permanent), `error` gives the
- * detail.
+ * detail. An `inconclusive` error (the lock-tool check could not decide) is
+ * transient like contention, so its next action is "retry", not "inspect".
  */
 export function renderDisconnectBannerResult(
   server: McpServerName,
@@ -254,6 +261,13 @@ export function renderDisconnectBannerResult(
         `**[mcp-disconnect]** \`${server}\` disconnect state could not be read — ` +
         `no kernel lock tool (\`flock\` or \`lockf\` with the fd form) is available, so ` +
         `disconnects cannot be recorded until one is installed — ${log} — ${disable}`
+      )
+    }
+    if (result.inconclusive) {
+      return (
+        `**[mcp-disconnect]** \`${server}\` disconnect state could not be read — ` +
+        `the lock tool check was inconclusive (${result.detail ?? 'unknown error'}) — ` +
+        `next: retry — ${log} — ${disable}`
       )
     }
     return (

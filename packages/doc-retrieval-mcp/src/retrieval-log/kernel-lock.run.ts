@@ -136,6 +136,10 @@ export function killGroup(pid: number | undefined): void {
  * leaves the set when it exits, so a reused PID is never signalled.
  */
 const liveAsyncTools = new Set<number>()
+/** How many async tools are live right now (read-only; for tests and diagnostics). */
+export function liveAsyncToolCount(): number {
+  return liveAsyncTools.size
+}
 let exitHookInstalled = false
 function trackAsyncTool(pid: number | undefined): void {
   if (!pid || pid <= 0) return

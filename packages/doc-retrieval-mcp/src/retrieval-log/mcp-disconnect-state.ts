@@ -184,7 +184,13 @@ function lockAcquireTimeoutMs(): number {
 
 export type LockFailureReason = 'busy' | 'no-tool' | 'error' | 'lock-lost'
 
-export type LockFailure = { acquired: false; reason: LockFailureReason; detail?: string }
+/** `inconclusive`: an `error` from a tool check that could not decide (retry, not repair). */
+export type LockFailure = {
+  acquired: false
+  reason: LockFailureReason
+  detail?: string
+  inconclusive?: true
+}
 
 export type WithLockResult<T> = { acquired: true; result: T } | LockFailure
 
@@ -233,9 +239,10 @@ export function withLock<T>(
   }
   const taken = acquireKernelLockSync(lockFile, lockAcquireTimeoutMs(), deps)
   if (!taken.ok) {
-    return taken.reason === 'error'
-      ? { acquired: false, reason: 'error', detail: taken.detail }
-      : { acquired: false, reason: taken.reason }
+    if (taken.reason !== 'error') return { acquired: false, reason: taken.reason }
+    return taken.inconclusive
+      ? { acquired: false, reason: 'error', detail: taken.detail, inconclusive: true }
+      : { acquired: false, reason: 'error', detail: taken.detail }
   }
   const lock: HeldLock = {
     assertHeld() {

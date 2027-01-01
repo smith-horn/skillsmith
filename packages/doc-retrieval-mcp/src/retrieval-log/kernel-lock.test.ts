@@ -17,6 +17,7 @@
  *   N14 kernelLockStillHeld              N15 probe hardening (H17, H17b, H18, H19)
  *   N18 other tool exit statuses          N19 the wait never outruns the deadline
  *   N20 async tools die with this process
+ *   N21 a detected tool gone at acquire time   N22 the async-tool exit listener
  */
 
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process'
@@ -51,7 +52,7 @@ import {
   type KernelLockDeps,
   type KernelLockResult,
 } from './kernel-lock.js'
-import { busyStatus, toolArgs } from './kernel-lock.run.js'
+import { busyStatus, liveAsyncToolCount, toolArgs } from './kernel-lock.run.js'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const HOLDER = join(HERE, '..', '_lib', 'kernel-lock-holder.ts')
@@ -483,9 +484,10 @@ describe('N11 every failure after the open closes that fd', () => {
       },
     },
     {
+      // The tool was detected, so a vanished one is an error (finding B, N21).
       name: "async: the child emits 'error' ENOENT",
       async: true,
-      expected: 'no-tool',
+      expected: 'error',
       deps: {
         spawn: eventsFake((e) =>
           e.emit('error', Object.assign(new Error('x'), { code: 'ENOENT' }))
@@ -550,6 +552,7 @@ describe('N11 every failure after the open closes that fd', () => {
       ok: false,
       reason: 'error',
       detail: expect.stringContaining('spawn threw'),
+      inconclusive: true,
     })
   })
 
@@ -655,6 +658,7 @@ describe('N15 probe hardening', () => {
         ok: false,
         reason: 'error',
         detail: expect.stringContaining('holder never locked (timeout)'),
+        inconclusive: true,
       })
     } finally {
       killSurvivors(`sleep ${MARK}3`)
@@ -693,6 +697,7 @@ describe('N15 probe hardening', () => {
       ok: false,
       reason: 'error',
       detail: expect.stringContaining('cannot create a temp dir'),
+      inconclusive: true,
     }
     expect(acquireKernelLockSync(join(newDir(), 'l'), 1000)).toEqual(inconclusive)
     expect(await acquireKernelLock(join(newDir(), 'l'), 1000)).toEqual(inconclusive)
@@ -975,6 +980,121 @@ describe('N20 an async tool still running when this process exits is killed with
       const end = Date.now() + 5000
       while (survivors(`sleep ${mark}`) === 0 && Date.now() < end) await sleep(25)
       expect(survivors(`sleep ${mark}`)).toBe(1)
+      await exited(kid)
+      expect(kid.exitCode).toBe(0)
+      await sleep(200)
+      expect(survivors(`sleep ${mark}`)).toBe(0)
+    } finally {
+      killSurvivors(`sleep ${mark}`)
+    }
+  }, 20_000)
+})
+
+describe('N21 a detected tool that is gone at acquire time is an error, not no-tool (finding B)', () => {
+  const vanished = /was detected but is no longer on PATH/
+  const emptyBin = (): string => newDir() // nothing in it: every tool name there is ENOENT
+
+  it('sync: spawnSync ENOENT -> error naming the vanished tool, fd closed, nothing new cached', () => {
+    expect(kernelLockTool()).toBe(HOST_TOOL) // cached with the real tool
+    const bin = emptyBin()
+    const fds: number[] = []
+    const r = acquireKernelLockSync(join(newDir(), 'l'), 500, {
+      openSync: (p, f, m) => {
+        const fd = openSync(p, f, m)
+        fds.push(fd)
+        return fd
+      },
+      spawnSync: (c, a, o) => spawnSync(join(bin, c), [...a], o),
+    })
+    expect(r).toEqual({ ok: false, reason: 'error', detail: expect.stringMatching(vanished) })
+    expect(r).not.toHaveProperty('inconclusive')
+    expect(fds.map(fstatCode)).toEqual(['EBADF'])
+    const noReprobe: Partial<KernelLockDeps> = {
+      spawnSync: () => {
+        throw new Error('the probe must not run again')
+      },
+    }
+    expect(kernelLockDetection(noReprobe).tool).toBe(HOST_TOOL)
+  })
+
+  it("async: the child emits 'error' ENOENT -> the same error, fd closed, nothing new cached", async () => {
+    expect(kernelLockTool()).toBe(HOST_TOOL)
+    const bin = emptyBin()
+    const fds: number[] = []
+    const r = await acquireKernelLock(join(newDir(), 'l'), 500, {
+      openSync: (p, f, m) => {
+        const fd = openSync(p, f, m)
+        fds.push(fd)
+        return fd
+      },
+      spawn: (c, a, o) => spawn(join(bin, c), [...a], o),
+    })
+    expect(r).toEqual({ ok: false, reason: 'error', detail: expect.stringMatching(vanished) })
+    expect(r).not.toHaveProperty('inconclusive')
+    expect(fds.map(fstatCode)).toEqual(['EBADF'])
+    const noReprobe: Partial<KernelLockDeps> = {
+      spawnSync: () => {
+        throw new Error('the probe must not run again')
+      },
+    }
+    expect(kernelLockDetection(noReprobe).tool).toBe(HOST_TOOL)
+  })
+})
+
+describe('N22 the async-tool exit listener (finding D)', () => {
+  it('a tool that exits normally leaves the live set (positive control: it was in it while it ran)', async () => {
+    expect(kernelLockTool()).toBe(HOST_TOOL)
+    const F = join(newDir(), 'l')
+    const holder = acquireKernelLockSync(F, 0)
+    expect(holder.ok).toBe(true)
+    if (!holder.ok) return
+    const before = liveAsyncToolCount()
+    const pending = acquireKernelLock(F, 3000)
+    await sleep(300)
+    const during = liveAsyncToolCount()
+    releaseKernelLock(holder.fd)
+    const r = await pending
+    const after = liveAsyncToolCount()
+    expect(r.ok).toBe(true)
+    if (r.ok) releaseKernelLock(r.fd)
+    expect(during).toBe(before + 1)
+    expect(after).toBe(before)
+  }, 15_000)
+
+  it('many async acquires install at most one exit listener', async () => {
+    expect(kernelLockTool()).toBe(HOST_TOOL)
+    const before = process.listenerCount('exit')
+    const results: boolean[] = []
+    for (let i = 0; i < 10; i++) {
+      const r = await acquireKernelLock(join(newDir(), 'l'), 500)
+      results.push(r.ok)
+      if (r.ok) releaseKernelLock(r.fd)
+    }
+    expect(results).toEqual(Array(10).fill(true)) // a real tool ran each time
+    expect(process.listenerCount('exit') - before).toBeLessThanOrEqual(1)
+  })
+
+  it("a process.exit() kills the tool's whole group, not just the tool: a grandchild dies too", async () => {
+    const mark = `${5983 + 2}.${process.pid}8`
+    const F = join(newDir(), 'l')
+    const helper = pathToFileURL(join(HERE, 'kernel-lock.ts')).href
+    // The "tool" forks a GRANDCHILD sleep in its own (detached) process group.
+    const code = [
+      `import { spawn } from 'node:child_process'`,
+      `import { acquireKernelLock } from '${helper}'`,
+      `void acquireKernelLock('${F}', 60000, { spawn: (c, a, o) => spawn('sh', ['-c', 'sleep ${mark} & wait'], o) })`,
+      `setTimeout(() => process.exit(0), 1500)`,
+    ].join('\n')
+    const kid = spawn(
+      process.execPath,
+      ['--import', TSX_LOADER, '--input-type=module', '-e', code],
+      { stdio: ['ignore', 'ignore', 'inherit'] }
+    )
+    kids.push(kid)
+    try {
+      const end = Date.now() + 5000
+      while (survivors(`sleep ${mark}`) === 0 && Date.now() < end) await sleep(25)
+      expect(survivors(`sleep ${mark}`)).toBe(1) // positive control: the grandchild ran
       await exited(kid)
       expect(kid.exitCode).toBe(0)
       await sleep(200)

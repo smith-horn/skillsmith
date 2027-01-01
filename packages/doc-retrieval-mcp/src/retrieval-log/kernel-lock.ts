@@ -26,8 +26,12 @@
  * waited, it closes the fd and retries within the same deadline.
  *
  * Failures: `busy` (held until the deadline), `no-tool` (detection concluded
- * that no tool works, or the `none` seam), `error` (anything else, including
- * a detection that could not decide: its detail says why).
+ * that no tool works, or the `none` seam), `error` (anything else: its detail
+ * says why). An `error` from a detection that could not decide also carries
+ * `inconclusive: true`, so a caller can advise a retry instead of a repair.
+ * A tool that detection accepted but that is no longer on PATH at acquire time
+ * is an `error` too, never `no-tool`: detection found it, so "install a tool"
+ * would be wrong advice.
  */
 
 import {
@@ -59,7 +63,7 @@ export type KernelLockResult =
   | { ok: true; fd: number }
   | { ok: false; reason: 'busy' }
   | { ok: false; reason: 'no-tool' }
-  | { ok: false; reason: 'error'; detail: string }
+  | { ok: false; reason: 'error'; detail: string; inconclusive?: true }
 
 type Failure = Exclude<KernelLockResult, { ok: true }>
 
@@ -82,7 +86,8 @@ function mapOutcome(tool: KernelLockTool, o: ToolOutcome): Failure | null {
     case 'timeout':
       return error(`${tool} did not return within ${o.ms} ms`)
     case 'absent':
-      return NO_TOOL
+      // Detection accepted this tool, so it existed: not no-tool (finding B).
+      return error(`${tool} was detected but is no longer on PATH`)
     case 'spawn-error':
       return error(o.detail)
   }
@@ -184,7 +189,8 @@ const deadlineFor = (waitMs: number): number =>
 function toolOrFailure(d: KernelLockDeps): KernelLockTool | Failure {
   const det = detectKernelLockTool(d)
   if (det.tool) return det.tool
-  return det.conclusive ? NO_TOOL : error(det.detail)
+  if (det.conclusive) return NO_TOOL
+  return { ok: false, reason: 'error', detail: det.detail, inconclusive: true }
 }
 
 /** Take the kernel lock on `file`, waiting up to `waitMs`. Blocks the thread. */
