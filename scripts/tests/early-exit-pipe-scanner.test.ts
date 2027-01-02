@@ -204,6 +204,10 @@ const REDIRECTIONS: Case[] = [
   [`x | 2>&1 head`, 1],
   [`x | &>log head`, 1],
   [`x | >|out head`, 1],
+  // A digit glued to | is an argument, then a pipe (measured in bash): only a
+  // word ending in > takes the | as a clobber.
+  [`seq 1 2| head -n1`, 1],
+  [`echo a 2| head -n1`, 1],
   [`x | 2>/dev/null grep -q y`, 1],
   [`x | sed 2>/dev/null q`, 1], // the redirection is not sed's script
   [`x | head>out`, 1],
@@ -341,9 +345,10 @@ describe('findEarlyExitPipes case table (SMI-7365)', () => {
     // the -s / --silent decision (SMI-7365, owner decision 2027-01-01), plus 2
     // for assignment prefixes, plus 96 from the pre-merge gate (F1 heredocs 17,
     // F3 redirections 22, grep prefixes 16, sed 29, awk 12), plus 7 from the
-    // confirmation round (arithmetic shifts 5, glued here-strings 2).
+    // confirmation round (arithmetic shifts 5, glued here-strings 2), and 2 from the retro gate
+    // (a digit glued to a pipe).
     const total = GROUPS.reduce((n, [, cs]) => n + cs.length, 0)
-    expect(total).toBe(211)
+    expect(total).toBe(213)
     // Both verdicts are present, so a scanner that always answers one way fails.
     const all = GROUPS.flatMap(([, cs]) => cs)
     expect(all.some(([, want]) => want === 0)).toBe(true)

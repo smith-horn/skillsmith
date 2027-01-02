@@ -235,6 +235,8 @@ export function lex(src: string): Token[] {
   // following `<`, `>`, `&` or `|` belongs to the same operator.
   const inRedirection = (): boolean =>
     word !== null && word.open && /^(\d+|\{[A-Za-z_][A-Za-z0-9_]*\}|&)?[<>]*$/.test(word.v)
+  // A function, because the loop's narrowing of `word` misses closure writes.
+  const wordText = (): string => word?.v ?? ''
   while (i < src.length) {
     const c = src.charAt(i)
     const next = src.charAt(i + 1)
@@ -285,8 +287,8 @@ export function lex(src: string): Token[] {
     // A redirection operator starts a new word (`head>out` is `head` `>out`).
     if ((c === '<' || c === '>') && word !== null && !inRedirection()) flush()
     // `2>&1`, `&>log`, `>|file`: the `&` or `|` is part of the redirection.
-    const redirAmp = c === '&' && (next === '>' || (word !== null && inRedirection()))
-    const clobber = c === '|' && word !== null && inRedirection() && word.v.endsWith('>')
+    const redirAmp = c === '&' && (next === '>' || inRedirection())
+    const clobber = c === '|' && inRedirection() && wordText().endsWith('>')
     if (redirAmp || clobber) {
       plain(c)
       i++
