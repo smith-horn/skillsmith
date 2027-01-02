@@ -182,6 +182,17 @@ const HEREDOCS: Case[] = [
   [`y=$((1<<2))\nx | head`, 1], // a shift, not a heredoc: the next line is code
   [`(( n <<= 1 ))\nx | head`, 1],
   [`cat <<<'it'; x | head`, 1], // a here-string has no body
+  // Confirmation round: a shift by a name is still arithmetic, not a heredoc.
+  [`echo $((a<<b))\necho 1 | head -n1`, 1],
+  [`echo $(( a << b ))\nx | head`, 1],
+  [`((x = a << b))\nx | head`, 1],
+  [`((x=a<<b)); y=$(( (a) << c ))\nx | head`, 1],
+  [`y=$((a<<b)); cat <<EOF\nx | head\nEOF\nz | head`, 1], // a heredoc after the arithmetic still is one
+  // A here-string glued to a word is a separate word. Measured in the
+  // confirmation round: `grep -q<<<y` cannot pin this, because a glued
+  // `-q<<<y` still reads as a -q cluster.
+  [`x | head<<<y`, 1], // glued, the reader would be named head<<<y
+  [`x | grep -c<<<l y`, 0], // glued, -c<<<l would read as a cluster with l
 ]
 
 // Pre-merge gate F3: redirections, += prefixes and backticks.
@@ -301,7 +312,7 @@ const GROUPS: [string, Case[]][] = [
   ['awk options (gate F3)', AWK_FORMS],
 ]
 
-describe('findEarlyExitPipes stays linear on adversarial awk regexps (CodeQL js/redos)', () => {
+describe('findEarlyExitPipes stays linear on adversarial awk and sed programs (CodeQL js/redos)', () => {
   it('gives up quickly on an unterminated literal of 30 bracket pairs, and keeps the verdict', () => {
     // Backtracking only explodes when the literal fails to match, so it is left
     // unterminated (awk would reject it; the scanner must still answer fast).
@@ -312,6 +323,16 @@ describe('findEarlyExitPipes stays linear on adversarial awk regexps (CodeQL js/
     expect(Date.now() - started).toBeLessThan(500)
     expect([early.length, late.length]).toEqual([1, 0])
   })
+
+  it('gives up quickly on an unterminated sed s or y command of 40 backslashes', () => {
+    const tail = '\\'.repeat(40)
+    const started = Date.now()
+    const verdicts = [`x | sed 's/${tail}'`, `x | sed 'y/${tail}'`, `x | sed 's/q/x/'`].map(
+      (src) => findEarlyExitPipes(src).length
+    )
+    expect(Date.now() - started).toBeLessThan(500)
+    expect(verdicts).toEqual([0, 0, 0])
+  })
 })
 
 describe('findEarlyExitPipes case table (SMI-7365)', () => {
@@ -319,9 +340,10 @@ describe('findEarlyExitPipes case table (SMI-7365)', () => {
     // 63 original cases plus 40 added across the two review rounds, plus 3 pinning
     // the -s / --silent decision (SMI-7365, owner decision 2027-01-01), plus 2
     // for assignment prefixes, plus 96 from the pre-merge gate (F1 heredocs 17,
-    // F3 redirections 22, grep prefixes 16, sed 29, awk 12).
+    // F3 redirections 22, grep prefixes 16, sed 29, awk 12), plus 7 from the
+    // confirmation round (arithmetic shifts 5, glued here-strings 2).
     const total = GROUPS.reduce((n, [, cs]) => n + cs.length, 0)
-    expect(total).toBe(204)
+    expect(total).toBe(211)
     // Both verdicts are present, so a scanner that always answers one way fails.
     const all = GROUPS.flatMap(([, cs]) => cs)
     expect(all.some(([, want]) => want === 0)).toBe(true)

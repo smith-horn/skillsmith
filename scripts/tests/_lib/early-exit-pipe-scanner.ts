@@ -22,6 +22,7 @@
  *   (`<<WORD`, `<<-WORD`, `<<'WORD'`, `<<"WORD"`, `<<\WORD`) becomes one
  *   redirection word, and its body, from the next line through the
  *   terminator line (leading tabs stripped for `<<-`), is skipped as data.
+ *   Inside `$((…))` and `((…))`, `<<` is a shift and starts nothing.
  * - A per-pipe parse. After each `|` or `|&` (and any newlines), the next
  *   simple command's redirection words are dropped wherever they appear
  *   (`2>/dev/null head`, `> out head`), its `NAME=value` and `NAME+=value`
@@ -39,6 +40,7 @@
  * Residuals (not seen): pipes hidden in strings, aliases, functions or
  * `eval`; pipes in a heredoc body, including real ones inside `$(…)` in an
  * unquoted heredoc; a heredoc whose delimiter starts with a digit or `$`,
+ * or that sits in a `$(…)` nested inside arithmetic (`$(( $(cat <<EOF`),
  * which is not recognised, so its body is lexed as code and can desync the
  * lexer for everything after it (an apostrophe in it opens a `'…'` run that
  * may never close); `env -S '…'`; `xargs head`; `sh -c '…'`; a subshell
@@ -136,9 +138,10 @@ function braceExpansionEnd(src: string, start: number): number {
 
 // A heredoc's delimiter word after `<<` at src[start]: `-` strips leading
 // tabs from the body and terminator; quotes are removed. Null when what
-// follows is not a delimiter bash would take here: an arithmetic shift
-// (`$((1<<2))`) or `<<=`. A delimiter must start with a letter, `_`, a quote
-// or a backslash (a digit-led delimiter is a residual).
+// follows is not a delimiter: `<<=`, or a word that does not start with a
+// letter, `_`, a quote or a backslash (a digit-led delimiter is a residual).
+// The lexer never calls this inside `$((…))` or `((…))`, where `<<` is a
+// shift (`$((a<<b))`).
 function heredocDelimiter(
   src: string,
   start: number
@@ -201,6 +204,9 @@ export function lex(src: string): Token[] {
   let line = 1
   let word: WordState | null = null
   const heredocs: { delim: string; strip: boolean }[] = []
+  // Open parentheses inside `$((…))` or `((…))`, 0 outside. Bash reads `((`
+  // as arithmetic, where `<<` is a shift, not a heredoc or here-string.
+  let arith = 0
   const flush = (): void => {
     if (word !== null) {
       toks.push({ t: 'w', v: word.v, lit: word.lit, line: word.line })
@@ -259,7 +265,7 @@ export function lex(src: string): Token[] {
       while (i < src.length && src.charAt(i) !== '\n') i++
       continue
     }
-    if (c === '<' && next === '<') {
+    if (c === '<' && next === '<' && arith === 0) {
       if (src.charAt(i + 2) === '<') {
         if (!inRedirection()) flush()
         plain('<<<')
@@ -297,11 +303,14 @@ export function lex(src: string): Token[] {
       continue
     }
     if (c === '|' || c === '&' || c === ';' || c === '(' || c === ')' || c === '`') {
+      if (c === '(') arith = arith > 0 ? arith + 1 : next === '(' ? 1 : 0
+      else if (c === ')' && arith > 0) arith--
       op(c)
       i++
       continue
     }
     if (c === '$' && next === '(') {
+      arith = arith > 0 ? arith + 1 : src.charAt(i + 2) === '(' ? 1 : 0
       op('(')
       i += 2
       continue

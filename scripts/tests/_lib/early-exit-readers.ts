@@ -188,8 +188,10 @@ export function sedExitsEarly(args: string[]): boolean {
   }
   return scripts.some((s) => {
     const code = s
-      .replace(/s(.)(?:\\.|(?!\1).)*\1(?:\\.|(?!\1).)*\1[gpIiMme0-9w]*/g, ' ')
-      .replace(/y(.)(?:\\.|(?!\1).)*\1(?:\\.|(?!\1).)*\1/g, ' ')
+      // The two alternatives never both match a backslash, so an unterminated
+      // command fails in linear time (CodeQL js/redos).
+      .replace(/s(.)(?:\\.|(?!\1)[^\\\n])*\1(?:\\.|(?!\1)[^\\\n])*\1[gpIiMme0-9w]*/g, ' ')
+      .replace(/y(.)(?:\\.|(?!\1)[^\\\n])*\1(?:\\.|(?!\1)[^\\\n])*\1/g, ' ')
       .replace(/(^|[;\n])\s*#[^\n]*/g, '$1')
     return SED_Q.test(code)
   })
