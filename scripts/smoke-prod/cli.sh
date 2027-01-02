@@ -42,12 +42,12 @@ check_cli_help_lists_known_commands() {
     report_fail "cli-published" "check_cli_help_lists_known_commands" "npx ${SMOKE_CLI_PKG}@latest --help" "exit 0" "exit $rc: $snippet" "$ms"
     return 1
   fi
-  if ! printf '%s' "$out" | grep -q '^Commands:'; then
+  if ! grep -q '^Commands:' <<<"$out"; then
     report_fail "cli-published" "check_cli_help_lists_known_commands" "npx ${SMOKE_CLI_PKG}@latest --help" "Commands: section" "missing-commands-section" "$ms"
     return 1
   fi
   # At least one indented command-name token after "Commands:".
-  if ! printf '%s' "$out" | awk '/^Commands:/{flag=1;next} flag && /^[[:space:]]+[a-z]/{found=1; exit} END{exit !found}'; then
+  if ! awk '/^Commands:/{flag=1;next} flag && /^[[:space:]]+[a-z]/{found=1; exit} END{exit !found}' <<<"$out"; then
     report_fail "cli-published" "check_cli_help_lists_known_commands" "npx ${SMOKE_CLI_PKG}@latest --help" "≥1 command listed" "no-commands-after-section" "$ms"
     return 1
   fi
@@ -74,7 +74,7 @@ check_cli_version_exits_zero() {
     report_fail "cli-published" "check_cli_version_exits_zero" "npx ${SMOKE_CLI_PKG}@latest --version" "exit 0" "exit $rc: $snippet" "$ms"
     return 1
   fi
-  if ! printf '%s' "$out" | grep -qE '[0-9]+\.[0-9]+\.[0-9]+'; then
+  if ! grep -qE '[0-9]+\.[0-9]+\.[0-9]+' <<<"$out"; then
     report_fail "cli-published" "check_cli_version_exits_zero" "npx ${SMOKE_CLI_PKG}@latest --version" "semver" "${out:0:80}" "$ms"
     return 1
   fi

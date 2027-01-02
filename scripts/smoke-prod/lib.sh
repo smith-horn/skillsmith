@@ -114,6 +114,22 @@ smoke_trunc_bytes() {
   printf '%s' "${1:0:$2}"
 }
 
+# smoke_skip_marker_present TEXT
+# Returns 0 when TEXT contains the literal [skip-smoke] marker. A here-string,
+# not `printf | grep -q`: grep -q exits at the first match, and under
+# pipefail a writer still writing then fails with SIGPIPE (141), so a large
+# body with the marker near the top read as "no marker" (SMI-7365).
+smoke_skip_marker_present() {
+  grep -q '\[skip-smoke\]' <<<"$1"
+}
+
+# smoke_head_commit_message
+# Prints HEAD's full commit message (subject and body: the marker may be in
+# either). Prints nothing, and returns 0, outside a git repository.
+smoke_head_commit_message() {
+  git log -1 --pretty=%B 2>/dev/null || true
+}
+
 # ---- assertions ----------------------------------------------------------
 
 assert_eq() {
