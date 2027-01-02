@@ -287,7 +287,7 @@ export function lex(src: string): Token[] {
     // A redirection operator starts a new word (`head>out` is `head` `>out`).
     if ((c === '<' || c === '>') && word !== null && !inRedirection()) flush()
     // `2>&1`, `&>log`, `>|file`: the `&` or `|` is part of the redirection.
-    const redirAmp = c === '&' && (next === '>' || (word !== null && inRedirection()))
+    const redirAmp = c === '&' && (next === '>' || inRedirection())
     const clobber = c === '|' && inRedirection() && wordText().endsWith('>')
     if (redirAmp || clobber) {
       plain(c)
